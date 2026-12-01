@@ -15,10 +15,10 @@
 </p>
 
 <p align="center">
-  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="960" alt="pagh booting in QEMU: the shell, the paint app drawing a house, the nano+ editor and the settings panel with live themes"></a>
+  <a href="docs/demo.mp4"><img src="docs/demo.gif" width="960" alt="pagh desktop in QEMU: the userspace compositor with a terminal window showing uname, ls /mnt and /etc/os-release"></a>
   <br>
-  <sub><i>24 с реальной загрузки QEMU/OVMF, записанные с framebuffer — boot, shell, paint, nano+, темы
-  (запись 2.18.12: консольный вариант A; desktop-вариант B — <a href="docs/desktop-b.md">docs/desktop-b.md</a>). <a href="docs/demo.mp4">MP4</a></i></sub>
+  <sub><i>18 с реальной записи QEMU/OVMF с framebuffer — загрузка и desktop-вариант B: композитор
+  и терминальное окно (запись 2.24.0; GIF показывает desktop-часть, <a href="docs/demo.mp4">MP4</a> — загрузку целиком).</i></sub>
 </p>
 
 <p align="center">

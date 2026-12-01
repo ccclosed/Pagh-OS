@@ -1,13 +1,19 @@
 # Демо-медиа и однокомандный бандл
 
-`docs/demo.gif` / `docs/demo.mp4` — **настоящие снимки framebuffer** этого ядра под QEMU/OVMF: каждый кадр — это `screendump` гостевого framebuffer 1280×800, а ввод инжектится через QEMU monitor (`sendkey`, `mouse_move`/`mouse_button`). Ничего не композитится и не постановочно готовится на хосте: консоль, окна, canvas `paint` и курсор рисует само ядро.
+`docs/demo.gif` / `docs/demo.mp4` — **настоящие снимки framebuffer** этого ядра под QEMU/OVMF: каждый кадр — это `screendump` гостевого framebuffer 1280×800, а ввод инжектится через QEMU monitor (`sendkey`) и QMP (`input-send-event`). Ничего не композитится и не постановочно готовится на хосте: обои, окна, терминал и курсор рисует само ядро и userspace-композитор.
 
-Запись длится 24 с, 15 fps, от загрузки до панели `settings` с темой `synth` и живыми обоями.
+MP4 — 18 с, 10 fps, от меню Limine до терминала в desktop-режиме. GIF — desktop-часть
+тех же кадров, 16 с, 8 fps, 960×600 (меньше и без скачка палитры «Limine → desktop» на
+первом кадре).
 
-**Что именно записано.** Это **консольный вариант A** на ядре 2.18.12 (shell, `paint`,
-`nano+`, `settings`); медиа не переснималось после появления desktop-варианта B
-(userspace-композитор, [`desktop-b.md`](desktop-b.md)), и текущий demo-бандл грузит уже
-desktop. Кадры не постановочные — устарел только сюжет, а не способ съёмки.
+**Что именно записано.** **Desktop-вариант B** на ядре 2.24.0: автозапуск
+`/mnt/etc/autorun` поднимает композитор (`/mnt/pd`, fbdev + evdev), тот открывает
+`/mnt/pagh-terminal` — реальный пользовательский клиент, не демо-фолбэк. В окне
+терминальной сессии набираются `uname -a`, `ls /mnt`, `cat /etc/os-release` и
+`cat /etc/motd`; видно версию `2.24.0`, содержимое системного диска и набор
+пользовательских бинарников (`pd`, `pagh-files`, `pagh-terminal`). Раньше здесь был
+консольный вариант A 2.18.12 (shell, `paint`, `nano+`, `settings`) — он устарел вместе
+с сюжетом, а способ съёмки остался тем же.
 
 **Канал релиза.** Demo — третий, нестабильный канал: тег содержит `-demo` (сейчас
 `2.24.0-demo`) либо образ собран из ветки `integration/demo`, и такая запись **обязана**
@@ -18,40 +24,67 @@ production-ready; Latest остаётся за stable `vX.Y.Z` из `main` (пр
 
 ## Как это записывалось
 
-1. Собрать и застейджить ядро как обычно:
+1. Собрать release-ядро и статические клиенты:
 
    ```sh
    python3 tools/build.py stage --release
+   rust-apps/pagh-desktop/build-static.sh
+   tools/build-rust-app.sh rust-apps/pagh-files
+   tools/build-rust-app.sh rust-apps/pagh-terminal
    ```
 
-2. Загрузить его headless с сокетом QEMU monitor и инжектить ввод, сбрасывая кадры:
+2. Сделать пустой 64-MiB диск, один раз загрузиться с ним, чтобы ядро само
+   отформатировало ext2+WAL, и инжектить бинарники и рецепт через `debugfs`:
+
+   ```sh
+   qemu-img create -f raw /tmp/demo-disk.img 64M
+   # boot once with -drive file=/tmp/demo-disk.img ... until "ext2 mounted at /mnt"
+   debugfs -w -R "write <bin> /pd" /tmp/demo-disk.img
+   debugfs -w -R "sif /pd mode 0100755" /tmp/demo-disk.img
+   # same for pagh-files, pagh-terminal; then
+   # /etc/autorun = rust-apps/pagh-desktop/desktop-autorun
+   #                с заменой "--autostart files" на "--autostart terminal"
+   ```
+
+3. Загрузить headless с monitor- и QMP-сокетами; каждый кадр — `screendump -f png`,
+   ввод — `sendkey <key> 20` (короткий hold, иначе клавиши на 10 fps теряются) и
+   `input-send-event` с относительными осями для USB-мыши:
 
    ```sh
    qemu-system-x86_64 -machine pc -cpu max -m 1024M \
      -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \
      -drive if=pflash,format=raw,file=OVMF_VARS.fd \
      -drive file=fat:rw:iso_root,format=raw \
-     -drive file=disk.img,format=raw,if=none,id=hd0 \
+     -drive file=/tmp/demo-disk.img,format=raw,if=none,id=hd0 \
      -device virtio-blk-pci,drive=hd0 \
-     -netdev user,id=net0 -device e1000,netdev=net0 \
      -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0 \
      -vga std -display none -serial file:serial.log \
-     -monitor unix:/tmp/pagh_mon.sock,server,nowait -no-reboot
+     -monitor unix:/tmp/pagh_mon.sock,server,nowait \
+     -qmp unix:/tmp/pagh_qmp.sock,server,nowait -no-reboot
    ```
 
-   Кадры берутся из monitor-команды `screendump … -f png`; последовательность прогоняет `clear`, `ls /mnt`, `paint` (штрихи мышью), `ifconfig` (к этому моменту DHCP-lease уже живой), `nano /mnt/pagh-log.txt`, затем `settings` (перебор темы и обоев). Кадры, снятые в момент перерисовки ядра (копирование shadow-buffer→VGA занимает несколько миллисекунд), отбрасываются, поэтому видео показывает только полностью отрисованные кадры.
+   Загрузка снимается с частотой 1 fps до маркера `pagh-desktop:` в serial, затем
+   10 fps; на 10 fps воспроизводится сжатая загрузка. **Горячих клавиш в записи нет:**
+   `ctrl-alt-t` доходит и до kernel-shell, чей line discipline убивает foreground-джобу
+   SIGINT'ом вместе с композитором; терминал поэтому стартует через `--autostart`.
 
-3. Закодировать:
+4. Закодировать:
 
    ```sh
-   ffmpeg -framerate 15 -i o%05d.png -c:v libopenh264 -b:v 6M -pix_fmt yuv420p docs/demo.mp4
-   ffmpeg -framerate 15 -i o%05d.png -vf "fps=12,scale=960:-1:flags=lanczos,split[a][b];\
-     [a]palettegen=max_colors=192:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3" \
-     -loop 0 docs/demo.gif
+   # MP4: вся запись, 1280×800
+   ffmpeg -framerate 10 -i o%05d.png -c:v libopenh264 -b:v 6M -s 1280x800 \
+     -pix_fmt yuv420p -r 10 docs/demo.mp4
+
+   # GIF: desktop-часть (кадры с 20-го), 960×600
+   ffmpeg -start_number 20 -framerate 10 -i o%05d.png -frames:v 160 \
+     -vf "fps=8,scale=960:-1:flags=lanczos,split[a][b];\
+          [a]palettegen=max_colors=64:stats_mode=diff[p];\
+          [b][p]paletteuse=dither=none" -loop 0 docs/demo.gif
    ```
 
-`paint` в записи управляется **USB HID-мышью** (`-device qemu-xhci
--device usb-mouse`), потому что синтетические PS/2-дельты теряются на скриптовых скоростях. Запись сделана на ядре с исправлением Y-знака USB-HID (`1a54396`), поэтому хостовой компенсации не нужно; штатная PS/2-мышь под QEMU в любом случае не затронута.
+   GIF нельзя кодировать одной палитрой вместе с загрузкой: палитра, выбранная по
+   разнице кадров двух разных сцен, раздувает файл в сотни раз (24 МиB против 63 КиB),
+   поэтому GIF начинается с desktop-части.
 
 ## Бандл `pagh-demo-x86_64.tar.gz`
 
