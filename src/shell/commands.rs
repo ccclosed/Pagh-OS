@@ -2932,22 +2932,30 @@ pub(super) fn cmd_disk(_ctx: &mut ShellCtx, args: &[&str]) {
     crate::shell::disk::cmd(args);
 }
 
-/// `mount …`: честная заглушка — операции в ядре ещё нет.
+/// `mount …`: честная заглушка — shell не монтирует, и это не «нет mount(2)».
 ///
-/// Смонтировать/размонтировать произвольную ФС можно только сисколлами
-/// `mount(2)`/`umount2(2)`; их в этом ядре пока нет (отложены до USB S1 вместе с
-/// hot-plug накопителей). Блочные устройства уже обслуживает команда `disk`
-/// (`list`/`setup`/`mount <n>`/`format <n>`), поэтому заглушка не пытается
-/// изобразить операцию, а называет рабочую альтернативу и не трогает VFS.
+/// `mount(2)` (nr 165) и `umount2(2)` (nr 166) в ядре есть, но это root-only
+/// контракт для USB pagh-томов (`usbNpM` → `/usbNpM`), и вызывает их
+/// root-композитор после `ADD` из `/dev/uevent`, а не shell: произвольную ФС
+/// ядро не монтирует (только pagh-ext2 с WAL), а у shell нет отдельной
+/// пользовательской идентичности. Блочные устройства обслуживает `disk`
+/// (`list`/`setup`/`mount <n>`/`format <n>`), поэтому заглушка не изображает
+/// операцию, а называет рабочую альтернативу и не трогает VFS.
 pub(super) fn cmd_mount(_ctx: &mut ShellCtx, _args: &[&str]) {
-    shell_println("mount: not implemented: this kernel has no mount(2) yet (deferred to USB S1)");
+    shell_println(
+        "mount: the shell command is not implemented; mount(2) (nr 165) exists for USB pagh volumes",
+    );
+    shell_println(
+        "mount: the root compositor mounts usbNpM at /usbNpM after an ADD from /dev/uevent",
+    );
     shell_println("mount: use `disk list` / `disk mount <n>` for block devices");
 }
 
-/// `umount …`: та же заглушка, что [`cmd_mount`] — `umount2(2)` не реализован.
+/// `umount …`: та же заглушка, что [`cmd_mount`] — `umount2(2)` (nr 166) зовёт
+/// root-композитор, не shell; `MNT_FORCE` допустим только для dead-устройства.
 pub(super) fn cmd_umount(_ctx: &mut ShellCtx, _args: &[&str]) {
     shell_println(
-        "umount: not implemented: this kernel has no umount2(2) yet (deferred to USB S1)",
+        "umount: the shell command is not implemented; umount2(2) (nr 166) is called by the root compositor",
     );
     shell_println("umount: use `disk` to inspect the mounted ext2 volume");
 }
