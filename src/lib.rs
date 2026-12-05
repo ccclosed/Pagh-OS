@@ -20,6 +20,7 @@ mod boot_menu;
 mod debug;
 mod drivers;
 mod fs;
+pub mod ipc;
 mod log;
 mod logfile;
 mod memory;
