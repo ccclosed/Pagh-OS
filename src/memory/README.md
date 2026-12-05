@@ -8,11 +8,12 @@
 
 | Файл | Роль |
 |---|---|
-| `mod.rs` | Корень модуля: `heap`, `layout`, `pmm`, `vmm` |
+| `mod.rs` | Корень модуля: `heap`, `layout`, `pmm`, `pte_walk`, `vmm` |
 | `layout.rs` | Единственный источник правды о фиксированных виртуальных регионах: стеки ядра per-PID, user-стек, mmap-база, размер кучи; хелперы границ образа ядра |
 | `pmm.rs` | Physical Memory Manager — битовый аллокатор кадров 4 KiB + счётчики COW |
 | `cow.rs` | Чистый (host-testable) учёт владения COW-кадрами: счётчик шарящих адресных пространств, `CowRefs` |
 | `pat.rs` | Чистая (host-testable) политика PAT/write-combining: CPUID-бит PAT, кодирование `IA32_PAT` (entry 4/5 = WC), флаги WC/fallback листа `/dev/fb0`, сохранение кэш-политики в `mprotect` |
+| `pte_walk.rs` | Чистая (host-testable) половина обхода таблиц страниц: уровень листа 4 KiB/2 MiB/1 GiB (`leaf_for_entry`), маски базы/смещения, `AND` флагов вдоль пути (`effective_flags`). Используется `vmm::page_flags_in`; хост-свойство `p70` |
 | `vmm.rs` | Virtual Memory Manager — 4-уровневый paging, map/unmap/translate, единый release листов, clone/fork/drop user-space, MMIO, управление CR3. `premap_kernel_stack_tables()` (шаг загрузки после `heap`) заранее создаёт PT региона стеков ядра: таблицы верхней половины общие на все PML4 и не освобождаются, поэтому иначе первый стек в каждом 2 MiB-блоке непредсказуемо «стоил» бы одного кадра при спавне задачи |
 | `heap.rs` | Ядровая куча, `#[global_allocator]` (обёртка над `good_memory_allocator` с маскировкой прерываний) |
 
@@ -30,7 +31,7 @@
 - `cow`: `CowRefs::{new, acquire, release, refs, tracked_frames}` — чистый учёт без локов
   и paging; `pmm` оборачивает один экземпляр в `Spinlock`.
 - `vmm`: `init(hhdm_offset)`, `kernel_pml4_phys()`, `phys_to_virt()/virt_to_phys()`,
-  `virt_to_phys_in(pml4, virt)`, `map()/unmap()`, `release_user_leaf()`, `set_user_leaf_flags()`,
+  `virt_to_phys_in(pml4, virt)`, `page_flags_in(pml4, virt)`, `map()/unmap()`, `release_user_leaf()`, `set_user_leaf_flags()`,
   `map_mmio(phys, len)`, `load_cr3(phys)`, `new_user_pml4()`, `clone_user_space()`,
   `fork_user_space_cow()`, `cow_copy_page()`, `drop_user_space()`.
 - `heap`: `init()`, `stats() -> (size, used, free)`.
@@ -57,6 +58,11 @@
 - Промежуточные таблицы выделяются из PMM и обнуляются; получают `PRESENT|WRITABLE`,
   `USER_ACCESSIBLE` — только если лист его запросил (с апгрейдом существующих).
 - Транслируются и 1 GiB, и 2 MiB huge pages.
+- `page_flags_in(pml4, virt)` обходит таблицы *переданного* PML4 (не активного CR3) и
+  возвращает эффективные флаги листа либо `None` для непокрытого/повреждённого пути.
+  Обрабатывает huge pages на PDPT/PD, `HUGE_PAGE` в PML4/PT отвергает, а флаги
+  пересекает по всему пути (`memory/pte_walk.rs`, host-свойство `p70`). `page_flags(virt)`
+  — тот же обход для активного CR3.
 - `map` при ремапе-перезаписи чужого кадра логирует утечку, но не падает; **живой COW-лист
   он не перезаписывает** — возвращает `VmError::CowShared` (иначе можно молча потерять
   refcount и получить writable-алиас общего кадра; см. `SECURITY.md`).
