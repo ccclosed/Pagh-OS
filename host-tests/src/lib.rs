@@ -248,6 +248,13 @@ pub mod cow;
 #[path = "../../src/memory/pat.rs"]
 pub mod pat;
 
+// `pte_walk` is the pure half of the x86_64 page-table walk (hybrid IPC S2):
+// leaf level for a 4 KiB/2 MiB/1 GiB entry, page base/offset masks, and the
+// `AND` across the path. The unsafe HHDM dereference stays in
+// `memory/vmm.rs::page_flags_in`; this side is property-tested as P70.
+#[path = "../../src/memory/pte_walk.rs"]
+pub mod pte_walk;
+
 // `dirent` is the pure `getdents64` record packer (Feature: linux-binary-compat).
 // `core` + `alloc` only and self-contained, so the standalone `#[path]` include
 // resolves with no extra wiring (P32).
@@ -970,10 +977,14 @@ mod properties {
 
     // Плоский ABI гибридного IPC (этап S1, `src/ipc/abi.rs`): round trip
     // SQE/CQE и Map/Dma/Irq-запросов, размеры/выравнивание, отказ на неизвестных
-    // опкодах/флагах и отсутствие паник на произвольных байтах. Ядро этот модуль
-    // уже компилирует, но сисколлов ещё нет — проверяется только ABI. Номер P69
-    // — следующий свободный после P61–P68.
+    // опкодах/флагах и отсутствие паник на произвольных байтах.
     mod p69;
+
+    // Чистая половина обхода таблиц страниц для чужого PML4 (этап S2,
+    // `src/memory/pte_walk.rs`, используемая `vmm::page_flags_in`): уровень
+    // листа 4 КиБ/2 МиБ/1 ГиБ, границы страницы и `AND`-семантика флагов вдоль
+    // пути. Номер P70 — следующий свободный после P69.
+    mod p70;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the

@@ -633,6 +633,19 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         // приводится к типу ветки `Result`.
         sysno::EXIT => misc::sys_exit(a[0]),
         sysno::EXIT_GROUP => misc::sys_exit_group(a[0]),
+        // ── гибридный IPC (этап S2): объявленные, но пока безопасные заглушки ──
+        // Набор уже в `SUPPORTED_SYSCALLS`, поэтому запрос доходит сюда и
+        // получает честный `-ENOSYS`, а не попадает под nosys-диагностику
+        // чужого процесса. Реальные обработчики приходят следующими шагами
+        // `docs/hybrid-integration-plan.md`.
+        sysno::SYS_SCHEME_CREATE => Err(Errno::ENOSYS),
+        sysno::SYS_OPENAT => Err(Errno::ENOSYS),
+        sysno::SYS_CALL => Err(Errno::ENOSYS),
+        sysno::SYS_FMAP => Err(Errno::ENOSYS),
+        sysno::SYS_FUNMAP => Err(Errno::ENOSYS),
+        sysno::SYS_DMA_ALLOC => Err(Errno::ENOSYS),
+        sysno::SYS_IRQ_SUBSCRIBE => Err(Errno::ENOSYS),
+        sysno::SYS_IRQ_ACK => Err(Errno::ENOSYS),
         // Растяжка дрейфа `abi::SUPPORTED_SYSCALLS`: у числа, принятого гейтом,
         // обязана быть реальная ветка выше. Дойти сюда — значит перечисленный
         // список покрытия и этот match разошлись, поэтому назвать номер, а не
@@ -901,6 +914,14 @@ fn wd_sys_name(nr: u64) -> &'static str {
         270 => "pselect6",
         271 => "ppoll",
         281 => "epoll_pwait",
+        sysno::SYS_SCHEME_CREATE => "ipc_scheme_create",
+        sysno::SYS_OPENAT => "ipc_openat",
+        sysno::SYS_CALL => "ipc_call",
+        sysno::SYS_FMAP => "ipc_fmap",
+        sysno::SYS_FUNMAP => "ipc_funmap",
+        sysno::SYS_DMA_ALLOC => "ipc_dma_alloc",
+        sysno::SYS_IRQ_SUBSCRIBE => "ipc_irq_subscribe",
+        sysno::SYS_IRQ_ACK => "ipc_irq_ack",
         _ => "?",
     }
 }
