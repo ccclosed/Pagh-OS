@@ -504,14 +504,14 @@ Pagh — самостоятельная ОС с Linux-совместимым sys
 ```text
 NAME="Pagh-OS"
 ID=pagh
-VERSION="2.24.0"
-VERSION_ID="2.24.0"
-PRETTY_NAME="Pagh-OS 2.24.0"
+VERSION="2.25.0"
+VERSION_ID="2.25.0"
+PRETTY_NAME="Pagh-OS 2.25.0"
 ARCH=x86_64
 ```
 
 Поэтому os-release-совместимые инструменты видят правильное имя; например,
-`lxrun /mnt/usr/bin/fastfetch` печатает строку `OS: Pagh-OS 2.24.0 x86_64`.
+`lxrun /mnt/usr/bin/fastfetch` печатает строку `OS: Pagh-OS 2.25.0 x86_64`.
 Системная конфигурация `/etc/fastfetch/config.jsonc` (её засеивает
 `provision.rs` вместе с ASCII-логотипом `/etc/fastfetch/pagh-logo.txt`) заменяет
 пингвина на figlet-логотип `PAGH` и оформляет строку `Kernel` как
@@ -967,6 +967,9 @@ src/
 │   │   ├── inode.rs    #   inode read/write + block mapping
 │   │   └── dir.rs      #   directory entry iteration / insert / remove
 │   └── journal.rs      # write-ahead-log (WAL) journal: begin/log/commit/recover
+├── ipc/
+│   ├── mod.rs          # гибридный IPC, этап S1: реэкспорт ABI (без сисколлов/unsafe)
+│   └── abi.rs          # #[repr(C)] SQE/CQE + Map/Dma/Irq-запросы, константы, чистый кодек
 ├── net/
 │   ├── mod.rs          # stack state, poll loop, DHCP glue, UDP/TCP echo, nc client, resolve, ping
 │   ├── wire.rs         # own wire types: addresses, internet checksum, Eth/ARP/IP/ICMP/UDP/TCP codecs
@@ -1143,9 +1146,10 @@ RAM-mock-устройства (без зависимости от железа).
 cd host-tests && cargo test          # или: python3 tools/host_tests.py (то же, с host-triple)
 ```
 
-Прогон на `dev` 2026-11-21 (`origin/dev` = `7e8c4e07`): **850 passed / 0 failed**.
+Прогон ветки гибридного IPC (2.25.0, этап S1): **920 passed / 0 failed**;
+исторический прогон `dev` 2026-11-21 (`origin/dev` = `7e8c4e07`) — 850 passed / 0 failed.
 
-Host-набор несёт нумерованные модули свойств `p01`–`p67` плюс именованные модули для
+Host-набор несёт нумерованные модули свойств `p01`–`p69` плюс именованные модули для
 областей, добавленных позже (`tty_job`, `kill_target`, `ext2_links`, `link_walk_paths`,
 `nvme_io`, `at_random`, `signal_stop`, семейство `procfs_*`, …). Сверх перечисленных ниже
 свойств ядра он покрывает добавленную позже логику Linux-compat и пакетов: классификатор

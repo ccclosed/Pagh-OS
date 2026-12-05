@@ -74,6 +74,14 @@ pub mod vtfb_abi;
 #[path = "../../src/drivers/vt_mouse_abi.rs"]
 pub mod vt_mouse_abi;
 
+// Плоский ABI гибридного IPC (этап S1): `#[repr(C)]`-раскладка SQE/CQE и
+// Map/Dma/Irq-запросов, константы опкодов/флагов и чистая валидация. Ядро
+// компилирует ровно этот файл (`src/ipc/abi.rs`); host-свойство P69 проверяет
+// round trip, размеры/выравнивание и отказ на неизвестном/произвольном входе.
+// Никаких сисколлов и `unsafe` здесь нет — это граница шага 1.
+#[path = "../../src/ipc/abi.rs"]
+pub mod ipc_abi;
+
 // Ancillary data (`cmsg`) AF_UNIX SCM_RIGHTS: разметка msghdr/cmsghdr,
 // разбор control-буфера отправки и план доставки fd на приёме. Модуль
 // `core`+`alloc`-only, поэтому host-свойства исполняют ровно тот исходник,
@@ -959,6 +967,13 @@ mod properties {
     // паника, поэтому свойства фиксируют round trip, маску, кламп и склейку
     // потока через границу `write(2)`.
     mod p68;
+
+    // Плоский ABI гибридного IPC (этап S1, `src/ipc/abi.rs`): round trip
+    // SQE/CQE и Map/Dma/Irq-запросов, размеры/выравнивание, отказ на неизвестных
+    // опкодах/флагах и отсутствие паник на произвольных байтах. Ядро этот модуль
+    // уже компилирует, но сисколлов ещё нет — проверяется только ABI. Номер P69
+    // — следующий свободный после P61–P68.
+    mod p69;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the
