@@ -11,11 +11,12 @@
 
 | Файл | Роль |
 |---|---|
-| `mod.rs` | Корень: реэкспорт субмодулей (`compat`, `fd`, `fd_alloc`, `fpu`, `process`, `scheduler`, `stack`, `stack_map`, `stat`, `switch`) |
+| `mod.rs` | Корень: реэкспорт субмодулей (`compat`, `fd`, `fd_alloc`, `fpu`, `process`, `scheduler`, `space`, `stack`, `stack_map`, `stat`, `switch`) |
 | `scheduler.rs` | Round-Robin: `Tcb`, ready-queue, вытеснение по тику (`scheduler_tick_irq`), кооперативный yield, exit/reap, idle-задача, tripwire'ы повреждения фрейма; остановленное состояние — `STOPPED_TASKS` (pid → сохранённые rsp+cr3) и `STOP_REQUESTED` (обе точки requeue паркуют фрейм вместо ротации); на тике перед решением о requeue вызывается `signal::tick_action(current_rsp)` — доставка сигнала задаче, которая не заходит в syscall (`Kill` → drop + reap со своим cr3, `Park` → парковка, `Delivered` → фрейм перезаписан на месте) |
 | `switch.rs` | Контекст-свитч на asm: раскладка сохранённого фрейма, `yield_switch()`, `irq32_stub`, `kernel_thread_trampoline`, `scheduler_exit_thread` |
 | `process.rs` | Создание user-процессов: ring-3 стартовые фреймы, `create_user_process`, `run_linux_binary`, `exec_linux_image`, `fork_linux_process`, `spawn_linux_thread` |
 | `compat.rs` | Per-pid реестр `CompatState` (`COMPAT_STATES`): fd-таблица, VM-состояние, TLS, tid/tgid/ppid/**pgid**, cwd, umask, rlimits, exit-коды, зомби (`EXITED_CHILDREN`), сигнальное состояние (pending/blocked/dispositions) и флаг **`tty_job`** — «терминал передан этому процессу как заданию» (терминальный SIGTTIN/SIGTTOU применяется только к job'ам; наследуется fork/clone) |
+| `space.rs` | Чистая политика адресного пространства `Compat_Process` (гибридный IPC S3): что считается опубликованным PML4 и как его заменяют `fork`/`exec` или делят `CLONE_VM`-потоки; `core`-only, шарится в host-tests (P71) |
 | `fd.rs` | Ядровая fd-таблица: `OpenObject` (консоль, файл, dir, pipes, сокеты, epoll, eventfd), `FdTable` с per-fd open/status flags (для `fdinfo`), `PipeEndpoint`, plumbing AF_UNIX-слушателей; `holds_read_end`/`holds_inet_tcp` — на каждой уступке CPU отвечают блокирующему чтению, жив ли ещё его дескриптор |
 | `fd_alloc.rs` | Чистая bookkeeping fd-слотов (`FdSlots<T>`, `lowest_free_index`); core+alloc, шарится в host-tests |
 | `fpu.rs` | FPU/SSE per-task: eager FXSAVE/FXRSTOR (`FxArea`, 512 B, align 64) |
@@ -33,6 +34,7 @@
   `run_linux_binary(path, argv, envp) -> Result<u64, RunError>`, `fork_linux_process(regs, clear_child_tid)`,
   `spawn_linux_thread(regs, user_rsp)`, `RunError::{ArgsTooLarge, NotFound, LoadFailed, StackFailed}`.
 - `compat`: `CompatState`, `install_compat/remove_compat/with_current_compat`,
+  `compat_pml4(pid)` (опубликованный PML4 клиента для гибридного IPC),
   `fork_current_compat/clone_current_compat`, `finish_compat_exit`, `reap_child/has_child`,
   `compat_is_raw(pid)`, `compat_lock_held()`, `thread_group_pids(tgid)` (снапшот живых
   тредов группы — источник `/proc/<pid>/task`, тот же набор, из которого `/proc/<pid>/status`
@@ -112,6 +114,13 @@
   `Arc`-ом сигнальной таблицы; `/proc/<pid>/task` (`src/vfs/procfs.rs`, срез 6) листает
   живые треды группы через `compat::thread_group_pids(tgid)`, а `task/<tid>` — это тот
   же VFS-объект, что `/proc/<tid>` (контракт `docs/procfs.md` §13).
+- Адресное пространство (гибридный IPC S3): `CompatState.pml4` публикует физический
+  PML4 процесса, `compat::compat_pml4(pid)` отдаёт его только для ненулевого
+  выровненного неядерного адреса (иначе `None` — отказ, а не обход физического нуля).
+  Слот заполняют `run_linux_binary`, `fork_current_compat` (свежий PML4 ребёнка),
+  `clone_current_compat` (общий PML4 потока, сверенный с активным CR3) и
+  `exec_linux_image` (PML4 нового образа). `Tcb.cr3` для поиска пространства по pid
+  не годится: он живёт только в ready/stopped/pending-reap задачах.
 - Креденшелы: `CompatState.creds` (шесть id, `Creds::ROOT` по умолчанию) — единственный
   владелец личности процесса; fork/clone наследуют, execve сохраняет (setuid-бинарей
   нет). Проверки прав — в syscall-слое (`arch/.../linux/cred.rs` +

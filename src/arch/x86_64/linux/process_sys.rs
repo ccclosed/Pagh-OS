@@ -512,7 +512,12 @@ pub fn sys_clone(
             }
             let child =
                 crate::task::process::spawn_linux_thread(regs, stack).map_err(|_| Errno::ENOMEM)?;
-            if !crate::task::compat::clone_current_compat(child, tls_value, clear) {
+            if !crate::task::compat::clone_current_compat(
+                child,
+                tls_value,
+                clear,
+                crate::memory::vmm::current_pml4_phys(),
+            ) {
                 // У родителя нет compat-состояния: никогда не оставлять
                 // полузапущенного ребёнка в ротации.
                 crate::task::scheduler::remove_ready_pids(&[child]);

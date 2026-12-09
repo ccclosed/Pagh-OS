@@ -694,6 +694,14 @@ fn run_linux_binary_inner(
         // сессии shell, креденшелы `su` для `lxrun` из непривилегированной
         // сессии. Всё остальное (fork/clone/execve) наследует их.
         state.creds = creds;
+        // Опубликовать адресное пространство клиента для гибридного IPC (S3):
+        // реестр схем и `capture_user` ищут PML4 по pid через
+        // `compat::compat_pml4`, потому что `Tcb.cr3` в обработчике недоступен.
+        // Невыровненный кадр — отказ до регистрации состояния и постановки в
+        // очередь: публиковать «почти PML4» нельзя.
+        state.pml4 = crate::task::space::published(elf.pml4_phys).ok_or(RunError::LoadFailed(
+            "run: PML4 is not a page-aligned frame",
+        ))?;
         // Состояние procfs: argv, склеенные NUL для /proc/self/cmdline
         // (начальный стек хранит копию, но она живёт в памяти пользователя),
         // загруженные PT_LOAD сегменты для /proc/self/maps и путь интерпретатора.
@@ -818,7 +826,14 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
         )
         .map_err(|_| RunError::StackFailed)?;
         let pid = scheduler::current_pid();
-        compat::with_current_compat(|st| {
+        let space_published = compat::with_current_compat(|st| {
+            // Опубликовать PML4 нового образа (S3). Слот заменяется, а не
+            // дополняется: старый PML4 остаётся живым только для потоков-соседей
+            // CLONE_VM и снимается их reaper'ом. Отказ политики (невыровненный
+            // кадр или совпадение со старым) оставляет слот пустым — fail-closed:
+            // IPC по этому pid получит `None`, а не чужое пространство.
+            let slot = crate::task::space::execed(st.pml4, elf.pml4_phys);
+            st.pml4 = slot.unwrap_or(0);
             st.vm = Arc::new(crate::sync::spinlock::Spinlock::new(VmRegionSet::new(
                 elf.initial_brk,
                 USER_MMAP_BASE,
@@ -851,8 +866,16 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
                 .as_ref()
                 .map(|(p, _, _)| p.clone())
                 .unwrap_or_default();
+            slot.is_some()
         })
         .ok_or(RunError::LoadFailed("execve without compat state"))?;
+        if !space_published {
+            crate::error!(
+                "[linux] execve pid={} did not publish pml4=0x{:x}: hybrid IPC will refuse this pid",
+                pid,
+                elf.pml4_phys
+            );
+        }
         // SAFETY: загрузчик построил валидный PML4 с разделяемыми ядерными отображениями верхней половины.
         let old_cr3 = vmm::current_pml4_phys();
         unsafe {
@@ -1051,7 +1074,7 @@ fn fork_linux_process_inner(
         let krsp = unsafe { build_clone_frame(child_top, regs, regs.rcx, user_rsp) };
         // Зарегистрировать CompatState ребёнка ДО постановки в очередь, чтобы его
         // первый же syscall уже шёл с полной семантикой Linux.
-        if !compat::fork_current_compat(child, clear_child_tid) {
+        if !compat::fork_current_compat(child, clear_child_tid, child_pml4) {
             return Err(Errno::EINVAL);
         }
         // Ребёнок наследует управляющий терминал родителя: консольная сессия —

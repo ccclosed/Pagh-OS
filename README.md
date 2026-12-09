@@ -968,7 +968,7 @@ src/
 │   │   └── dir.rs      #   directory entry iteration / insert / remove
 │   └── journal.rs      # write-ahead-log (WAL) journal: begin/log/commit/recover
 ├── ipc/
-│   ├── mod.rs          # гибридный IPC, этап S1: реэкспорт ABI (без сисколлов/unsafe)
+│   ├── mod.rs          # гибридный IPC S1–S3: реэкспорт ABI (реестра схем/unsafe ещё нет)
 │   └── abi.rs          # #[repr(C)] SQE/CQE + Map/Dma/Irq-запросы, константы, чистый кодек
 ├── net/
 │   ├── mod.rs          # stack state, poll loop, DHCP glue, UDP/TCP echo, nc client, resolve, ping
@@ -1146,10 +1146,10 @@ RAM-mock-устройства (без зависимости от железа).
 cd host-tests && cargo test          # или: python3 tools/host_tests.py (то же, с host-triple)
 ```
 
-Прогон ветки гибридного IPC (2.25.0, этап S1): **920 passed / 0 failed**;
+Прогон ветки гибридного IPC (2.25.0, этапы S1–S3): **931 passed / 0 failed**;
 исторический прогон `dev` 2026-11-21 (`origin/dev` = `7e8c4e07`) — 850 passed / 0 failed.
 
-Host-набор несёт нумерованные модули свойств `p01`–`p69` плюс именованные модули для
+Host-набор несёт нумерованные модули свойств `p01`–`p71` плюс именованные модули для
 областей, добавленных позже (`tty_job`, `kill_target`, `ext2_links`, `link_walk_paths`,
 `nvme_io`, `at_random`, `signal_stop`, семейство `procfs_*`, …). Сверх перечисленных ниже
 свойств ядра он покрывает добавленную позже логику Linux-compat и пакетов: классификатор

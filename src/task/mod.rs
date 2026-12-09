@@ -5,6 +5,7 @@ pub mod fd_alloc;
 pub mod fpu;
 pub mod process;
 pub mod scheduler;
+pub mod space;
 pub mod stack;
 pub mod stack_map;
 pub mod stat;
