@@ -742,6 +742,12 @@ pub fn clone_user_space(src_pml4: u64, dst_pml4: u64) -> Result<(), VmError> {
                     if !e1.flags().contains(PageTableFlags::PRESENT) {
                         continue;
                     }
+                    // IPC-отображение сервера живёт только на время вызова:
+                    // копия адресного пространства не должна унаследовать его
+                    // пинн (см. IPC_BIT).
+                    if e1.flags().contains(IPC_BIT) {
+                        continue;
+                    }
                     if dst1.is_none() {
                         let p4 = walker.table_mut(dst_pml4);
                         // Уровни названы по ЗАПИСИ, через которую идёт обход:
@@ -904,6 +910,50 @@ pub fn page_flags_in(pml4: u64, virt: u64) -> Option<PageTableFlags> {
     Some(PageTableFlags::from_bits_truncate(eff))
 }
 
+/// Сырые флаги листа, покрывающего `virt`, в адресном пространстве с корнем
+/// `pml4` (не обязательно активном).
+///
+/// В отличие от [`page_flags_in`] это флаги САМОЙ конечной записи, без `AND` по
+/// пути: программные маркеры (`COW_BIT`/`RO_BIT`/`SHARED_BIT`/`MMIO_BIT`/
+/// `VT_RO_BIT`) живут только на листе, и `AND` с промежуточными уровнями их бы
+/// стёр. `HUGE_PAGE` тоже возвращается как есть (на уровне PD/PDPT), чтобы
+/// вызывающий отличил huge-лист от обычного: у huge-листа нет PT-уровня.
+///
+/// `None` — любая запись пути отсутствует или корень повреждён. Для 4 КиБ-листа
+/// возвращается запись PT; для huge — запись PD/PDPT.
+pub fn leaf_flags_in(pml4: u64, virt: u64) -> Option<PageTableFlags> {
+    let walker = PageTableWalker::new();
+    let idx4 = ((virt >> 39) & 0x1ff) as usize;
+    let idx3 = ((virt >> 30) & 0x1ff) as usize;
+    let idx2 = ((virt >> 21) & 0x1ff) as usize;
+    let idx1 = ((virt >> 12) & 0x1ff) as usize;
+    let e4 = &walker.table(pml4)[idx4];
+    if !e4.flags().contains(PageTableFlags::PRESENT)
+        || e4.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return None;
+    }
+    let e3 = &walker.table(e4.addr().as_u64())[idx3];
+    if !e3.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    if e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return Some(e3.flags());
+    }
+    let e2 = &walker.table(e3.addr().as_u64())[idx2];
+    if !e2.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    if e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return Some(e2.flags());
+    }
+    let e1 = &walker.table(e2.addr().as_u64())[idx1];
+    if !e1.flags().contains(PageTableFlags::PRESENT) {
+        return None;
+    }
+    Some(e1.flags())
+}
+
 /// Программный бит PTE (свободный бит 9), помечающий COW-разделённый лист:
 /// кадр разделён с другим адресным пространством, и его владение подсчитано в
 /// PMM (`pmm::cow_ref`/`cow_unref`). Ставится на ОБЕИХ сторонах
@@ -958,6 +1008,17 @@ const _: () = assert!(MMIO_BIT.bits() == crate::memory::pat::PTE_MMIO);
 /// `mprotect`, а `munmap`/exit лишь отпускают ссылку (`cow_unref`).
 pub(crate) const VT_RO_BIT: PageTableFlags = PageTableFlags::BIT_53;
 
+/// Программный бит PTE (свободный бит 54), помечающий лист, временно
+/// отображённый в адресное пространство сервера гибридного IPC
+/// (`capture_user`, этап S4).
+///
+/// Кадр принадлежит клиенту и удерживается пинном (`memory::pin`). Снос этого
+/// адресного пространства обязан только отпустить пинн, но НИКОГДА не
+/// освобождать кадр здесь: решает владелец захвата (клиент мог уже умереть, а
+/// мог всё ещё отображать кадр). Бит также заставляет `fork`/`exec`-клонирование
+/// НЕ наследовать временное отображение: оно живёт только на время вызова.
+pub(crate) const IPC_BIT: PageTableFlags = PageTableFlags::BIT_54;
+
 /// Результат отцепления одного пользовательского листа через [`release_user_leaf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeafRelease {
@@ -980,6 +1041,13 @@ pub enum LeafRelease {
 fn release_leaf_frame(frame: u64, flags: PageTableFlags) -> bool {
     if flags.contains(MMIO_BIT) {
         // Физический кадр устройства: PMM им не владеет, возвращать нечего.
+        false
+    } else if flags.contains(IPC_BIT) {
+        // Временное отображение сервера: отпустить пинн и никогда не
+        // освобождать кадр здесь. Если пинн был последним и клиент уже ушёл,
+        // `unpin_frame` сам вернёт кадр в PMM; если клиент жив, кадр остаётся
+        // за ним.
+        crate::memory::pin::unpin_frame(frame);
         false
     } else if flags.contains(VT_RO_BIT) || flags.contains(SHARED_BIT) {
         // MAP_SHARED: ушла наша ссылка отображения; кадр живёт, пока его держит
@@ -1317,6 +1385,12 @@ pub fn fork_user_space_cow(parent_pml4: u64, child_pml4: u64) -> Result<(), VmEr
                     }
                     let frame = e1.addr();
                     let flags = e1.flags();
+                    // Временное IPC-отображение сервера не наследуется: оно
+                    // живёт только на время вызова в родителе и удерживает
+                    // пинн, который ребёнок не должен отпускать/удваивать.
+                    if flags.contains(IPC_BIT) {
+                        continue;
+                    }
                     // MAP_SHARED и MMIO НЕ становятся COW: запись обязана идти
                     // в тот же кадр у обеих сторон. Трансляция копируется как
                     // есть; для shared добавляется ссылка нового адресного

@@ -24,6 +24,8 @@ use crate::arch::x86_64::linux::mem::VmRegionSet;
 use crate::arch::x86_64::linux::signal_frame::{
     flush_cont_bits, flush_stop_bits, sigbit, SigAltStack, SignalAction, SIGNAL_COUNT,
 };
+use crate::ipc::window::RangeAllocator;
+use crate::memory::layout::{IPC_WINDOW_BASE, IPC_WINDOW_END};
 use crate::sync::spinlock::Spinlock;
 use crate::vfs::elf::LoadSegment;
 
@@ -52,6 +54,12 @@ pub struct CompatState {
     /// ([`super::space`]); [`compat_pml4`] — читатель, который отказывает, а не
     /// угадывает.
     pub pml4: u64,
+    /// Аллокатор VA под временные отображения клиентских страниц серверу
+    /// (гибридный IPC, этап S4): окно [`IPC_WINDOW_BASE`]..[`IPC_WINDOW_END`],
+    /// см. `ipc::capture`. Делится между `CLONE_VM`-потоками (общий PML4),
+    /// глубоко копируется при `fork` (у ребёнка своё адресное пространство) и
+    /// сбрасывается при `execve` (новый образ).
+    pub ipc_window: Arc<Spinlock<RangeAllocator>>,
     /// `FS.base`, задаётся через `arch_prctl(ARCH_SET_FS)` (R2.9).
     pub fs_base: u64,
     /// Thread id, сообщённый `set_tid_address` (R2.10).
@@ -203,6 +211,10 @@ impl CompatState {
             fds,
             vm,
             pml4: 0,
+            ipc_window: Arc::new(Spinlock::new(
+                RangeAllocator::new(IPC_WINDOW_BASE, IPC_WINDOW_END)
+                    .expect("IPC window is non-empty"),
+            )),
             fs_base: 0,
             tid,
             ppid,
@@ -695,6 +707,13 @@ pub fn fork_current_compat(child: u64, clear_child_tid: u64, child_pml4: u64) ->
     {
         let vm_copy = child_state.vm.lock().clone();
         child_state.vm = Arc::new(Spinlock::new(vm_copy));
+    }
+    // Окно IPC живёт в том же адресном пространстве, что и mmap-учёт:
+    // fork получил глубокую копию PML4, значит и аллокатор окна копируется
+    // (иначе ребёнок выдал бы VA поверх унаследованного отображения).
+    {
+        let window_copy = child_state.ipc_window.lock().clone();
+        child_state.ipc_window = Arc::new(Spinlock::new(window_copy));
     }
     // Fork глубоко копирует и таблицу диспозиций сигналов (в Linux ребёнок
     // получает свой `struct sighand_struct`, в отличие от thread-клонов

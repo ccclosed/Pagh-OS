@@ -120,7 +120,9 @@
   Слот заполняют `run_linux_binary`, `fork_current_compat` (свежий PML4 ребёнка),
   `clone_current_compat` (общий PML4 потока, сверенный с активным CR3) и
   `exec_linux_image` (PML4 нового образа). `Tcb.cr3` для поиска пространства по pid
-  не годится: он живёт только в ready/stopped/pending-reap задачах.
+  не годится: он живёт только в ready/stopped/pending-reap задачах. Окно сервера под
+  временные IPC-отображения (`CompatState.ipc_window`, `IPC_WINDOW_BASE..IPC_WINDOW_END`,
+  S4) делится `CLONE_VM`-потоками, копируется при fork и сбрасывается при exec.
 - Креденшелы: `CompatState.creds` (шесть id, `Creds::ROOT` по умолчанию) — единственный
   владелец личности процесса; fork/clone наследуют, execve сохраняет (setuid-бинарей
   нет). Проверки прав — в syscall-слое (`arch/.../linux/cred.rs` +

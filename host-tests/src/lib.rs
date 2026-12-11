@@ -82,6 +82,23 @@ pub mod vt_mouse_abi;
 #[path = "../../src/ipc/abi.rs"]
 pub mod ipc_abi;
 
+// План захвата пользовательского диапазона для `capture_user` (этап S4):
+// арифметика страниц/головы/хвоста и матрица прав листа. `core`-only, ядро
+// компилирует ровно этот файл (`src/ipc/pin.rs`); host-свойство P72.
+#[path = "../../src/ipc/pin.rs"]
+pub mod ipc_pin;
+
+// First-fit аллокатор IPC-окна сервера (`src/ipc/window.rs`, этап S4):
+// `core`+`alloc`, общий с ядром; host-свойство P73 сверяет его с постраничной
+// моделью.
+#[path = "../../src/ipc/window.rs"]
+pub mod ipc_window;
+
+// Учёт пиннинга кадров (`src/memory/pin_table.rs`, этап S4): отложенное
+// освобождение кадра, пока на него есть пинн. Host-свойство P74.
+#[path = "../../src/memory/pin_table.rs"]
+pub mod pin_table;
+
 // Ancillary data (`cmsg`) AF_UNIX SCM_RIGHTS: разметка msghdr/cmsghdr,
 // разбор control-буфера отправки и план доставки fd на приёме. Модуль
 // `core`+`alloc`-only, поэтому host-свойства исполняют ровно тот исходник,
@@ -998,6 +1015,20 @@ mod properties {
     // fork/exec заменяют слот свежим адресом, а `CLONE_VM`-поток делит ровно
     // активный PML4 создателя. Номер P71 — следующий свободный после P70.
     mod p71;
+
+    // План захвата пользовательского диапазона (этап S4,
+    // `src/ipc/pin.rs`): разбиение на страницы, голова/хвост, сумма байт и
+    // политика прав листа. Номер P72.
+    mod p72;
+
+    // Аллокатор IPC-окна (этап S4, `src/ipc/window.rs`): first-fit,
+    // выравнивание, слияние соседей и отсутствие утечки против постраничной
+    // модели. Номер P73.
+    mod p73;
+
+    // Учёт пиннинга кадров (этап S4, `src/memory/pin_table.rs`): освобождение
+    // откладывается, пока есть пинны, и происходит ровно один раз. Номер P74.
+    mod p74;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the

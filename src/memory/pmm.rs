@@ -460,15 +460,23 @@ pub fn free_frames_contiguous(base: u64, count: usize) {
 /// `alloc_frame` — use-after-free. Легитимный путь освобождения
 /// ([`crate::memory::vmm::release_user_leaf`]) сначала зовёт [`cow_unref`] и
 /// приходит сюда только когда последняя ссылка ушла.
+///
+/// Кадр, удерживаемый временным отображением IPC ([`crate::memory::pin`]),
+/// ОТКЛАДЫВАЕТСЯ: возврат в битмап сделает последний `unpin_frame`. Так
+/// `munmap`/exit клиента во время захвата не освобождают кадр под сервером и не
+/// теряют его навсегда.
 pub fn free_frame(addr: u64) {
-    // Проверка владения берёт COW_REFS до PMM и отпускает его первым; ни один
-    // путь не держит COW_REFS во время захвата PMM, поэтому два спинлока никогда
-    // не вложены (оба маскируют прерывания на время удержания).
+    // Проверка владения берёт COW_REFS и PINS до PMM и отпускает их первыми; ни
+    // один путь не держит их во время захвата PMM, поэтому спинлоки никогда не
+    // вложены (все маскируют прерывания на время удержания).
     if frame_is_cow_shared(addr) {
         crate::error!(
             "[PMM] refusing to free COW-shared frame=0x{:016x} - release path must cow_unref first",
             addr
         );
+        return;
+    }
+    if crate::memory::pin::defer_free(addr) {
         return;
     }
     let mut guard = PMM.lock();

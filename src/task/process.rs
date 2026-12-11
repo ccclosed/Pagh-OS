@@ -838,6 +838,16 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
                 elf.initial_brk,
                 USER_MMAP_BASE,
             )));
+            // Новый образ получает новое адресное пространство: окно IPC
+            // начинается пустым, старые временные отображения умерли вместе с
+            // прежним PML4.
+            st.ipc_window = Arc::new(crate::sync::spinlock::Spinlock::new(
+                crate::ipc::window::RangeAllocator::new(
+                    crate::memory::layout::IPC_WINDOW_BASE,
+                    crate::memory::layout::IPC_WINDOW_END,
+                )
+                .expect("IPC window is non-empty"),
+            ));
             st.fs_base = 0;
             st.tid = pid;
             st.nosys_logged.clear();
