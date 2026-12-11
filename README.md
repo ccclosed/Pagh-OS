@@ -122,7 +122,7 @@ ELF-бинарники — статически слинкованные или 
 > цепочке, хотя их транспорт не аутентифицирован. Оставшиеся пробелы (распространение
 > отзыва, replay целой старой тройки на suite'ах без `Valid-Until`, команда `pkg` без
 > индекса) перечислены в `SECURITY.md`. Для fail-closed сборки используйте
-> `cargo build --no-default-features`. См. `HARDENING.md`.
+> `cargo build --no-default-features`. См. `docs/HARDENING.md`.
 
 ---
 
@@ -844,7 +844,7 @@ python
   `[heap]`/`[stack]`/анонимные маппинги сохраняют честные `00:00 0`. Доставка сигналов
   реальна и в точке возврата из сисколла, и в точке возврата по тику таймера
   (`signal::tick_action`, поэтому задача, вообще не входящая в сисколл, всё равно получает
-  сигнал). Точный статус — в `LINUX-USERLAND.md`.
+  сигнал). Точный статус — в `docs/LINUX-USERLAND.md`.
 - **Транспорт.** Загрузки идут по HTTP или HTTPS. HTTPS аутентифицирует пира fail-closed:
   цепочка сертификата сервера проверяется против закоммиченного CA-бандла, hostname —
   против SAN-записей листа, применяются окна валидности (с жёстким clock gate — не
@@ -1251,7 +1251,7 @@ ELF и static-PIE bias, сборщик стека/auxv SysV, учёт fd-ном�
 историю тестов (in-QEMU `selftest` + host `proptest`) и инварианты сборки, которые нужно
 сохранять:
 
-- [`CONTRIBUTING.en.md`](CONTRIBUTING.en.md) (English)
+- [`docs/CONTRIBUTING.en.md`](docs/CONTRIBUTING.en.md) (English)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) (Русский)
 
 Баг-репорты и запросы фич используют шаблоны issue в

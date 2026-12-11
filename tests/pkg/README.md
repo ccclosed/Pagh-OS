@@ -6,7 +6,7 @@ the installation root, ending in `/mnt/etc/autorun` — executed as root at the 
 boot — or at the install root itself (`/mnt/pwned_root`). The fix lives in
 `src/pkg/install.rs` (pure planner) and `src/pkg/install_fs.rs` (confined
 resolver); its contract is described in `SECURITY.md`, `AGENTS.md` 2.22.1 and
-`EXT2-LINKS.md` §5.6.
+`docs/EXT2-LINKS.md` §5.6.
 
 It also carries the round-2 follow-up **F-r2-vfs-1** (2026-11-14, high/verified):
 a hard-link member whose target is an archive symlink is a second name for the
@@ -14,7 +14,7 @@ a hard-link member whose target is an archive symlink is a second name for the
 `./d/y -> ../etc` + `./d/h` HARDLINK to `./d/y` + `./d/h/autorun` HARDLINK to the
 payload wrote `/mnt/etc/autorun` again. The fix adds the hard-link/symlink
 equivalence closure to the planner and a no-alias rule to the effectful
-resolver; contract in `SECURITY.md`, `AGENTS.md` 2.22.5 and `EXT2-LINKS.md` §5.6.
+resolver; contract in `SECURITY.md`, `AGENTS.md` 2.22.5 and `docs/EXT2-LINKS.md` §5.6.
 
 Nothing here is compiled into the kernel, installed by the build or run by CI.
 

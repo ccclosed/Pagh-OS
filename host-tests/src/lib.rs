@@ -445,7 +445,7 @@ pub mod scrollback;
 pub mod console_layout;
 
 // `ext2::symlink` is the pure symlink-layout + hard-link accounting core of the
-// ext2 writer (issue #18, contract `EXT2-LINKS.md` §2/§3): which targets stay
+// ext2 writer (issue #18, contract `docs/EXT2-LINKS.md` §2/§3): which targets stay
 // inline in the inode's `i_block` (≤ 59 bytes) and which need a data block, how
 // an inline image is reshaped into `i_block`'s words and back, and what `unlink`
 // must do with an inode that has N names pointing at it. `core`-only and
@@ -711,7 +711,7 @@ mod properties {
     // merge that resolves it the wrong way drops properties silently. The test
     // FUNCTIONS keep their `p51_*` names — numbers inside a file are harmless.
     mod at_random;
-    // ext2 symbolic links + hard links (issue #18, contract `EXT2-LINKS.md`
+    // ext2 symbolic links + hard links (issue #18, contract `docs/EXT2-LINKS.md`
     // §2/§3/§8): the fast/slow layout boundary and inline image round-trip, the
     // `i_block` word reshape, and the link-count accounting that `unlink` and
     // `link` must obey (a name is only freed at the last link).
@@ -744,7 +744,7 @@ mod properties {
     // RNDIS: разбор пары интерфейсов (RNDIS/wireless/ACM) и конвертов данных —
     // батчи, смещения от 8-байтного префикса, границы полей длины.
     mod usb_rndis;
-    // Symbolic-link path resolution (issue #18, contract `EXT2-LINKS.md` §4.6,
+    // Symbolic-link path resolution (issue #18, contract `docs/EXT2-LINKS.md` §4.6,
     // §7.4): Linux-verified cases plus a randomized comparison against an
     // independent restart-based oracle.
     mod link_walk_paths;
@@ -756,7 +756,7 @@ mod properties {
     // `trap_frame::pf_registry_must_refuse`.
     mod pf_guard_reentry;
     // Tar members that carry links and the pure install plan built from them
-    // (issue #18, contract `EXT2-LINKS.md` §5): `'1'` vs `'2'`, GNU `'L'`/`'K'`,
+    // (issue #18, contract `docs/EXT2-LINKS.md` §5): `'1'` vs `'2'`, GNU `'L'`/`'K'`,
     // ustar `prefix`, pax records, and the hard-link ordering rules.
     mod tar_links;
     // apt-fast W1: the incremental `TarWalker`/`scan_tar_meta` path must agree
@@ -790,7 +790,7 @@ mod properties {
     // произвольных строках.
     mod getopt_args;
     // OpenPGP repository-metadata verification (issue #32), contract
-    // OPENPGP-VERIFY-CONTRACT.md §2/§3/§7.
+    // docs/OPENPGP-VERIFY-CONTRACT.md §2/§3/§7.
     //   P51 — armor/packet framing: bounded, panic-free parsing of hostile bytes.
     //   P52 — signature policy: real GnuPG signatures accept, every tamper class
     //         (data, signature, foreign signer, expired key, clock) refuses.
@@ -828,7 +828,7 @@ mod properties {
     // time out. Direct regression guard for `default_action_is_silent`.
     mod signal_dfl;
 
-    // The apt trust chain (issue #32, contract OPENPGP-VERIFY-CONTRACT.md
+    // The apt trust chain (issue #32, contract docs/OPENPGP-VERIFY-CONTRACT.md
     // §5/§6): P54 covers the `Release` parser that binds `Packages` to the
     // signed metadata, P55 covers the per-record `.deb` digest on BOTH parser
     // paths (a missing or malformed digest must be `None`, never a zero digest

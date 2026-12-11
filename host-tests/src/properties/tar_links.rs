@@ -1,6 +1,6 @@
 // Feature: ext2 links (issue #18) — host properties for the tar members that
 // carry links (`src/pkg/tar.rs`) and for the pure install plan that decides how
-// they are created (`src/pkg/install.rs`, contract `EXT2-LINKS.md` §5).
+// they are created (`src/pkg/install.rs`, contract `docs/EXT2-LINKS.md` §5).
 //
 // The two questions these properties answer:
 //

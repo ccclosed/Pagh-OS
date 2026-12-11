@@ -12,7 +12,7 @@
 // refuses) rather than as absent, and no input panics.
 //
 // The main fixture is an excerpt of the live Debian `stable` `Release` file
-// (fetched for the contract in OPENPGP-VERIFY-CONTRACT.md §12.1), including the
+// (fetched for the contract in docs/OPENPGP-VERIFY-CONTRACT.md §12.1), including the
 // same paths appearing in the `MD5Sum:` and `SHA256:` sections — the exact shape
 // that tells the two apart.
 

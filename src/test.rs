@@ -4373,7 +4373,7 @@ mod fs_prop_tests {
     }
 
     /// Link resolution over the **mounted** ext2 tree (issue #18, contract
-    /// `EXT2-LINKS.md` §4.6/§7.4): `stat`/`open` follow the final link while
+    /// `docs/EXT2-LINKS.md` §4.6/§7.4): `stat`/`open` follow the final link while
     /// `lstat`/`readlink` do not, relative targets resolve against the link's own
     /// directory, an intermediate link is followed, `..` after a jump belongs to
     /// the target, and a link cycle ends in `TooManyLinks` instead of a hang.
@@ -4634,7 +4634,7 @@ mod fs_prop_tests {
         mnt.sync();
     }
 
-    /// ext2 symbolic links and hard links (issue #18; contract `EXT2-LINKS.md`
+    /// ext2 symbolic links and hard links (issue #18; contract `docs/EXT2-LINKS.md`
     /// §2, §3, §6).
     ///
     /// Covers the fast/slow layout boundary (59 inline, 60 via a data block),

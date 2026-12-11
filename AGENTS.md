@@ -447,7 +447,7 @@ user-out вне `with_current_compat` — `rt_sigprocmask`/`sigaltstack` с read
 `docs/**` — тоже. Удалён task/round/field/photo-нарратив, audit-ID сведены к
 `SECURITY.md`, длинные эссе сжаты; `R…`/`P…`/`§`/`REQ`/тест-ссылки, код,
 идентификаторы, строки, пути и `SAFETY`-маркеры сохранены. Добавлен
-`COMMENT_STYLE.md`. Функциональных изменений нет: host-tests 556/0 (на момент 2.22.8),
+`docs/COMMENT_STYLE.md`. Функциональных изменений нет: host-tests 556/0 (на момент 2.22.8),
 USB e2e, selftest и CI зелёные.
 
 Сжатая история предыдущих релизов (подробности — `CHANGELOG.md`): 2.22.6 — четыре high
