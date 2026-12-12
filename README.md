@@ -414,17 +414,17 @@ python3` (≈50 MB загрузки, прогресс на serial). Удалит
 Кроссплатформенные Python-эквиваленты по-прежнему доступны через `tools/build.py` и
 `Makefile`.
 
-#### Windows
+#### Windows и кроссплатформенно
 
-Скрипт `run.cmd` проводит весь конвейер:
+`tools/build.py` проводит весь конвейер (на Linux его оборачивают `run.sh`/`build.sh`):
 
-```bat
-run.cmd build           :: cargo build + link PAGH.elf only
-run.cmd run             :: build + link + boot in QEMU (default)
-run.cmd run release     :: release build
+```sh
+python tools/build.py build            # cargo build + link PAGH.elf only
+python tools/build.py run              # build + link + boot in QEMU (default)
+python tools/build.py run --release    # release build
 ```
 
-`run.cmd`:
+`build.py`:
 1. запускает `cargo build`, получая статическую библиотеку `libpagh.a`,
 2. линкует её в `PAGH.elf` через `rust-lld` по `linker.ld`,
 3. застейдживает `iso_root/` (ядро + `BOOTX64.EFI` + сгенерированный `limine.conf`),
@@ -1225,7 +1225,7 @@ ELF и static-PIE bias, сборщик стека/auxv SysV, учёт fd-ном�
 `.kiro/`, `.idea/`).
 
 `OVMF.fd` хранится на диске, но игнорируется — он скачивается локально и требуется
-`run.cmd`. Загрузчик Limine автоматически скачивается в `limine/` через `tools/limine.py`,
+для запуска в QEMU. Загрузчик Limine автоматически скачивается в `limine/` через `tools/limine.py`,
 когда локального дерева нет. `disk.img` создаётся автоматически при первом запуске.
 
 ---

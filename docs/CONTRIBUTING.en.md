@@ -39,14 +39,13 @@ This document explains what to do and how, so your contribution gets merged smoo
 
 ## 2. Build and run
 
-On Windows the whole build/link/run pipeline goes through `run.cmd`; on Linux it is
-`./build.sh`/`./run.sh`, and both are wrappers over the same `tools/build.py` driver
-(which is also what `make build|run|test|fmt` runs):
+The whole build/link/run pipeline goes through `tools/build.py` on any OS (on Linux
+it is wrapped by `./build.sh`/`./run.sh`; `make build|run|test|fmt` runs the same):
 
-```bat
-run.cmd build           :: cargo build + link PAGH.elf
-run.cmd run             :: build + link + boot in QEMU (default)
-run.cmd run release     :: release build
+```sh
+python tools/build.py build            # cargo build + link PAGH.elf
+python tools/build.py run              # build + link + boot in QEMU
+python tools/build.py run --release    # release build
 ```
 
 Static library only:
@@ -156,7 +155,7 @@ These constraints are enforced across the codebase and must be preserved:
 
 ### Pre-PR checklist
 
-- [ ] `run.cmd build` (debug) passes with no errors (the tree has warnings today — add none).
+- [ ] `python tools/build.py build` (debug) passes with no errors (the tree has warnings today — add none).
 - [ ] `cargo fmt --all` and `cargo clippy` are clean.
 - [ ] `cd host-tests && cargo test` is green (if portable logic was touched).
 - [ ] `selftest` in QEMU passes with no `FAIL` (if kernel code was touched).

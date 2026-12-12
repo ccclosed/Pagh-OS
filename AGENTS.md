@@ -38,8 +38,8 @@ CI: локальный зелёный необходим, но недостат�
 ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку.
 
 Ядру нужен запиненный nightly (`rust-toolchain.toml`) с `rust-src` (build-std) и
-`rust-lld`; линковка идёт через `linker.ld` в `pagh.elf`. На Windows используйте
-`run.cmd build|run`; на Linux — `./build.sh` / `./run.sh`. `OVMF.fd` и `disk.img` локальны и
+`rust-lld`; линковка идёт через `linker.ld` в `pagh.elf`. Кроссплатформенно:
+`python tools/build.py build|run`; на Linux ещё `./build.sh` / `./run.sh`. `OVMF.fd` и `disk.img` локальны и
 git-ignored — никогда их не коммитьте. Загрузчик Limine версионно-агностичен: любое дерево
 `limine*/` git-ignored; `tools/limine.py` находит его (или автоматически скачивает
 последний бинарный релиз в `limine/`) — не хардкодьте версии Limine в скриптах.
@@ -56,7 +56,6 @@ git-ignored — никогда их не коммитьте. Загрузчик 
 ```text
 kernel-build      -> tools/build.py          # builder: cargo + linker; `stage` writes the ESP
 kernel-run        -> run.sh                  # Linux/QEMU launcher (build.sh = toolchain guard)
-kernel-run-legacy -> run.cmd                 # Windows-only legacy launcher (run.cmd build|run)
 kernel-e2e        -> tools/e2e.py            # in-guest E2E driver (Linux/CI, no pwsh)
 kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (need pwsh), same scenarios
 ```
