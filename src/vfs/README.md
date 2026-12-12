@@ -154,7 +154,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   дерево и тексты — in-QEMU рутинами `procfs::tree, rendered files and ENOENT matrix` и
   `procfs::fdinfo and limits (slice 5)` в `src/test.rs`.
 
-### Симлинки и обход путей (контракт `EXT2-LINKS.md` §4/§7)
+### Симлинки и обход путей (контракт `docs/EXT2-LINKS.md` §4/§7)
 - Трейт расширен аддитивно: `is_symlink()`, `read_link() -> Option<String>`, `nlink()`,
   `create_symlink(name, target)`, `link(name, target_node)`; `MountNode` форвардит их
   (`nlink` — чтобы `stat("/mnt")` показывал `i_links_count` корня ext2).

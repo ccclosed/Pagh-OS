@@ -370,7 +370,7 @@ pub fn is_provisioned_in_root_link(path: &str, target: &str) -> bool {
 }
 
 /// What an archive's members mean for the installer, computed purely so the
-/// ordering rules can be property-tested on the host (issue #18, `EXT2-LINKS.md`
+/// ordering rules can be property-tested on the host (issue #18, `docs/EXT2-LINKS.md`
 /// §5).
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
 pub struct InstallPlan<'a> {
@@ -404,7 +404,7 @@ pub struct InstallPlan<'a> {
 /// [`plan_install_meta`] applies the exact same rules to a content-free metadata
 /// list for the streaming two-pass install.
 ///
-/// The rules (`EXT2-LINKS.md` §5.6):
+/// The rules (`docs/EXT2-LINKS.md` §5.6):
 ///
 ///   * only `Regular`, `Symlink` and `Hardlink` members produce operations;
 ///     directories are created implicitly as parents and other kinds are skipped;

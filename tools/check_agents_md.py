@@ -154,7 +154,7 @@ PATH_PREFIXES = ("src/", "tools/", "docs/", "host-tests/", "vendor/", "third_par
                  ".github/")
 BARE_PATHS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "linker.ld",
               ".gitattributes", "AGENTS.md", "README.md", "CONTRIBUTING.md",
-              "SECURITY.md", "HARDENING.md")
+              "SECURITY.md", "docs/HARDENING.md")
 PATH_TOKEN = re.compile(
     r"(?<![\w/.-])(\.?/?(?:" + "|".join(p.rstrip("/") for p in PATH_PREFIXES) + r")/"
     r"[A-Za-z0-9_./*<>-]+|" + "|".join(re.escape(b) for b in BARE_PATHS) + r")"

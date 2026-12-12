@@ -1,7 +1,7 @@
 // Feature: ext2 links (issue #18) — host properties for path resolution
 // (`src/vfs/link_walk.rs`): the component walk, `..` handling, relative and
 // absolute link targets, the `SYMLOOP_MAX` budget and the guest-namespace
-// mapping of link targets (contract `EXT2-LINKS.md` §4.6, §7.4, §8.7).
+// mapping of link targets (contract `docs/EXT2-LINKS.md` §4.6, §7.4, §8.7).
 //
 // Two layers of evidence:
 //

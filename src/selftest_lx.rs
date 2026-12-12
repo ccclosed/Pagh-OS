@@ -4289,7 +4289,7 @@ fn split_parent(path: &str) -> Result<(&str, &str), &'static str> {
 ///
 /// Builds links on the mounted ext2 under `/mnt` and then drives `readlink(2)`,
 /// `newfstatat` (`stat` vs `lstat`), `open`, `getdents64` and the `/proc/self/exe`
-/// path. Pins the contract (`EXT2-LINKS.md` §4):
+/// path. Pins the contract (`docs/EXT2-LINKS.md` §4):
 ///
 ///   * `readlink` returns the stored target verbatim (fast *and* slow layout),
 ///     truncates to `bufsiz` without a NUL, and answers `EINVAL` for a

@@ -35,7 +35,7 @@
 //! ## Цепочка доверия
 //!
 //! Ничто с зеркала не используется, пока не прошла проверка цепочки подписей
-//! (issue #32, `OPENPGP-VERIFY-CONTRACT.md`):
+//! (issue #32, `docs/OPENPGP-VERIFY-CONTRACT.md`):
 //!
 //! ```text
 //! InRelease | Release.gpg+Release   (OpenPGP, закреплённый Debian-keyring)
