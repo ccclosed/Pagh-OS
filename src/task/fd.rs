@@ -411,6 +411,9 @@ pub enum OpenObject {
         /// Индекс следующего ребёнка, который выдаст `getdents64`.
         index: usize,
     },
+    /// Capability на userspace-схему (гибридный IPC, S5). Владеет объектом
+    /// `Scheme`; реестр держит только `Weak`.
+    Scheme(Arc<crate::ipc::scheme::Scheme>),
 }
 
 /// Linux `O_RDONLY` (режим доступа 0).
@@ -445,7 +448,8 @@ fn default_object_flags(obj: &OpenObject) -> u64 {
         | OpenObject::Timerfd(_)
         | OpenObject::Signalfd { .. }
         | OpenObject::Eventfd { .. }
-        | OpenObject::Epoll { .. } => O_RDWR,
+        | OpenObject::Epoll { .. }
+        | OpenObject::Scheme(_) => O_RDWR,
     }
 }
 
@@ -463,6 +467,7 @@ impl OpenObject {
             OpenObject::Stdin => OpenObject::Stdin,
             OpenObject::InetTcp(t) => OpenObject::InetTcp(Arc::clone(t)),
             OpenObject::InetUdp(u) => OpenObject::InetUdp(Arc::clone(u)),
+            OpenObject::Scheme(s) => OpenObject::Scheme(Arc::clone(s)),
             OpenObject::PipeRead(e) => OpenObject::PipeRead(Arc::clone(e)),
             OpenObject::PipeWrite(e) => OpenObject::PipeWrite(Arc::clone(e)),
             OpenObject::File { node, path, offset } => OpenObject::File {
@@ -732,6 +737,7 @@ impl FdTable {
             Some(OpenObject::File { .. }) => "file",
             Some(OpenObject::Dir { .. }) => "dir",
             Some(OpenObject::Epoll { .. }) => "epoll",
+            Some(OpenObject::Scheme(_)) => "scheme",
         }
     }
 

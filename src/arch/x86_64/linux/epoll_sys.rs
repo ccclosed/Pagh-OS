@@ -252,6 +252,8 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
                     0
                 }
             }
+            // S5a: схема ещё не выставляет готовность; S5b подключит очередь CQE.
+            Some(OpenObject::Scheme(_)) => 0,
             Some(OpenObject::PipeRead(e)) => {
                 let mut r = 0u32;
                 if e.read_ready() && events & EPOLLIN != 0 {
@@ -378,6 +380,7 @@ pub(super) fn dump_epoll_self(epfd: u32) {
                         Some(OpenObject::File { .. }) => "file",
                         Some(OpenObject::Dir { .. }) => "dir",
                         Some(OpenObject::Epoll { .. }) => "epoll",
+                        Some(OpenObject::Scheme(_)) => "scheme",
                     };
                     (fd, ev, kind)
                 })

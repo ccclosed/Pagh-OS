@@ -385,6 +385,15 @@ P72–P74 (`host-tests/src/properties/p72.rs`–`p74.rs`); in-QEMU рутина
 `ipc: capture_user pins, maps and releases a client range (S4)`. Проверка ветки:
 `python3 tools/host_tests.py` — 940 passed / 0 failed.
 
+**`dev` 2.25.0 — гибридный IPC, этап S5a** (`feat/hybrid-ipc-s5`): объект `Scheme`
+(`src/ipc/scheme.rs`) с очередями SQE/CQE и kernel-assigned tag, реестр
+`SchemeId → Weak<Scheme>` (схему держит capability-fd, а не глобальная таблица),
+`OpenObject::Scheme` в `FdTable` и реальный `SYS_SCHEME_CREATE(flags, out_scheme_id)`:
+создаёт схему текущего процесса, кладёт fd и пишет id в пользовательский `out`
+(0 — не писать), отвергая ненулевые флаги и невалидный указатель с откатом fd.
+`SYS_CALL`, каналы и ожидание CQE остаются на S5b. In-QEMU рутина
+`ipc: scheme registry and SYS_SCHEME_CREATE (S5a)`.
+
 Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
 нумерованные свойства `p01`–`p67`.
 Предыдущая версия `dev`:

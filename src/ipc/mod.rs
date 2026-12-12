@@ -4,6 +4,7 @@
 pub mod abi;
 pub mod capture;
 pub mod pin;
+pub mod scheme;
 pub mod window;
 
 pub use abi::*;
