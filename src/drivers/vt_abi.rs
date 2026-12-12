@@ -1,15 +1,5 @@
 //! Чистый ABI разделяемой VT-поверхности (`/dev/vtconsole0`).
-//!
 //! Контракт — `rust-apps/pagh-terminal/TERMINAL.md`, раздел «Kernel console
-//! shared surface ABI v1». Модуль `core`-only: host-tests включают его через
-//! `#[path]` и проверяют ровно те байты/смещения, которые публикует ядро, не
-//! поднимая QEMU. Раскладка заголовка и клетки закреплена здесь, а не в
-//! `vtsurface.rs`: расхождение writer'а с валидатором клиента должно падать на
-//! хосте.
-//!
-//! Заголовок — 128 байт, клетка — 16 байт, little-endian. Заголовок несёт
-//! seqlock `seq` (нечётный = идёт запись) и `write_seq` (счётчик завершённых
-//! публикаций); клетки начинаются сразу за заголовком.
 #![allow(dead_code)]
 
 /// `magic` заголовка: ASCII `"PGVT"` в little-endian.
@@ -30,7 +20,6 @@ pub const CELL_HEIGHT: u16 = 18;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_ROWS: u16 = 1000;
 /// Жёсткий предел `total_bytes` (64 МиБ) — защита от 1000×1000×16+128 всё равно
-/// меньше, но проверка живёт рядом с арифметикой.
 pub const MAX_TOTAL_BYTES: u32 = 64 * 1024 * 1024;
 
 /// `flags`: codepoint'ы — Unicode (этот writer публикует Latin-1/ASCII).

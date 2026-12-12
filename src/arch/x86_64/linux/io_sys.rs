@@ -1,26 +1,4 @@
 //! Эффективные обработчики файловых I/O syscall'ов Linux.
-//!
-//! Это **ядерная** половина компонента `io`: она связывает чистые планировщики
-//! из [`super::io`] (`plan_read`/`plan_lseek`) и [`super::stat`] (`encode_stat`)
-//! с [`FdTable`] текущего `Compat_Process`, консолью ядра и деревом VFS/ext2.
-//!
-//! Модуль вынесен в отдельный файл намеренно: `io.rs` включается в `host-tests`
-//! через `#[path]`, чтобы его чистые планировщики проверялись на хосте (R11.6).
-//! Эти обработчики используют ядерные `memory`/`vfs`/`task`, которых на хосте
-//! нет, поэтому `io.rs` остаётся чисто host-тестируемым.
-//!
-//! ## Безопасность пользовательских указателей
-//!
-//! Каждый обработчик, принимающий пользовательский указатель, прогоняет его
-//! через единую точку [`super::check_user_ptr`] (проверка диапазона + обход
-//! страниц) ДО разыменования. Во время syscall активный CR3 — PML4 вызывающего
-//! процесса, поэтому проверенный указатель нижней половины доступен из ring 0.
-//!
-//! ## Дисциплина блокировок
-//!
-//! [`crate::task::compat::with_current_compat`] держит спинлок `COMPAT_STATES`
-//! (с выключенными прерываниями) на всё время выполнения замыкания. Чтение VFS
-//! с диска может ждать прерывания устройства, поэтому обработчики никогда не
 //! держат этот лок во время вызова VFS: дескриптор резолвится (клонируется
 //! `Arc<dyn VfsNode>`, снимается смещение) под локом, лок отпускается,
 //! выполняется I/O, затем лок ненадолго берётся снова для фиксации смещения.
@@ -43,14 +21,11 @@ use super::io::{plan_lseek, plan_read};
 use super::net_if_sys;
 use super::{check_user_ptr, check_user_ptr_bounds, check_user_ptr_writable};
 // Два ioctl foreground-группы (`tcgetpgrp`/`tcsetpgrp`), как и бит `TOSTOP`,
-// берутся из чистой модели (`super::tty`), чтобы ядро и host-свойства не
-// разошлись в номерах ABI.
 use super::stat::{encode_stat, LinuxStat, S_IFDIR, S_IFLNK, S_IFREG};
 use super::tty::{TIOCGPGRP, TIOCSPGRP, TOSTOP};
 use super::unix_sock;
 
 /// Биты типа `st_mode` для символьного устройства (консоль/stdin), чтобы
-/// `fstat` стандартного потока сообщал правдоподобный (не regular) тип.
 const S_IFCHR: u32 = 0o020000;
 const S_IFBLK: u32 = 0o060000;
 
@@ -58,8 +33,6 @@ const S_IFBLK: u32 = 0o060000;
 const S_IFSOCK: u32 = 0o140000;
 
 /// Максимум байт, принимаемый `read`/`write`, как `int` в Linux (R2.2,
-/// 0..=2_147_483_647). Большие запросы отклоняются с `EINVAL`, а не пытаются
-/// выделить многогигабайтный буфер.
 const COUNT_MAX: u64 = 0x7FFF_FFFF;
 
 /// Сентинел «текущий рабочий каталог» для dir fd в `openat`.
@@ -73,9 +46,6 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR: u64 = 0x200;
 
 /// Права по умолчанию для regular-файла на ext2. Всё работает под root
-/// (однопользовательская система), программы из apt должны быть исполняемыми:
-/// с 0644 git отказывался от своих remote-хелперов («unable to find remote
-/// helper»), потому что в режиме statx не было X-битов.
 const DEFAULT_FILE_PERMS: u32 = 0o755;
 
 /// Дескриптор, сведённый к конкретной цели и отвязанный от лока
@@ -118,9 +88,6 @@ enum Resolved {
 
 /// Резолвит `fd` текущего процесса, клонируя узел, чтобы вызывающий мог
 /// отпустить лок `COMPAT_STATES` до I/O VFS. `None` — дескриптор отсутствует
-/// или закрыт, либо у процесса нет compat-состояния (→ `EBADF`).
-/// Публичные копирующие хелперы для соседних модулей (диспетчеризация inet_sock).
-/// Заполнить буфер statx, описывающий AF_INET-сокет.
 fn write_statx_sock(buf: u64) -> Result<u64, Errno> {
     const S_IFSOCK: u32 = 0o_140000;
     write_statx(buf, 0, S_IFSOCK | 0o755, 0);
@@ -129,8 +96,6 @@ fn write_statx_sock(buf: u64) -> Result<u64, Errno> {
 
 pub(crate) fn copy_in_pub(buf: u64, count: u64) -> alloc::vec::Vec<u8> {
     // Мелкие фиксированные записи соседних модулей (sigset 8, timespec 32,
-    // sockaddr, cmsg): `count` здесь не пользовательского масштаба, поэтому
-    // прямой `vec!` уместен и отказ выделения невозможен.
     let mut out = vec![0u8; count as usize];
     if count > 0 {
         // SAFETY: диапазон проверен вызывающим (`check_user_ptr`), а активный
@@ -146,44 +111,26 @@ pub(crate) fn copy_out_pub(buf: u64, data: &[u8]) -> Result<(), Errno> {
 }
 
 /// Повторно проверить `ptr` на `src.len()` байт и скопировать `src` наружу.
-///
 /// ПОЧЕМУ: если проверить буфер один раз на входе, а затем блокироваться в
 /// цикле `yield_current()`, остаётся окно TOCTOU — соседний поток `CLONE_VM`
-/// может munmap/mprotect страницу, пока обработчик вытеснен. Устаревшая запись
-/// из ring 0 даёт #PF режима ядра и останавливает машину; повторная проверка
-/// прямо перед записью превращает это в `-EFAULT`.
 pub(crate) fn copy_out_checked(ptr: u64, src: &[u8]) -> Result<(), Errno> {
     check_user_ptr_writable(ptr, src.len() as u64)?;
     copy_out(ptr, src)
 }
 
 /// Опубликовать `src` в пользовательский приёмник `read(2)`/`readv(2)`/
-/// `pread(2)`: подпереть ленивые страницы demand paging'ом, затем скопировать
-/// с повторной проверкой.
-///
 /// ПОЧЕМУ не `copy_out_checked` напрямую: приёмник `read(2)` у реальных
-/// приложений — свежий `Vec`/`Box` на ленивой куче `brk` или анонимный `mmap`
-/// (`vec![0u8; total]`), чьи страницы ещё не подперты. `check_user_ptr_writable`
-/// требует PRESENT и отвергал такой законный буфер `EFAULT`'ом на любой длине
-/// больше одной страницы. Порядок здесь тот же, что в vt-bridge фиксе:
-/// `populate_user_out` (политика `handle_user_page_fault`) → проверка прав →
-/// копия. Проверка идёт ПОСЛЕ подпирания и по фактической длине `src`, поэтому
 /// TOCTOU-контракт сохраняется: страница, ставшая read-only или исчезнувшая,
-/// пока вызов уступал CPU, по-прежнему даёт `EFAULT` до записи.
 fn publish_read(ptr: u64, src: &[u8]) -> Result<(), Errno> {
     super::mem_sys::populate_user_out(ptr, src.len() as u64)?;
     copy_out_checked(ptr, src)
 }
 
 /// Свести ошибку записи в VFS к errno.
-///
-/// Узел без `write` — файл только для чтения; таковы файлы `/proc`, и Linux
-/// отвечает на них `EACCES`. Любая другая ошибка сохраняет прежний `EINVAL`.
 fn write_errno(e: crate::vfs::VfsError) -> Errno {
     match e {
         crate::vfs::VfsError::NotSupported => Errno::EACCES,
         // `/dev/full`: Linux отвечает ENOSPC, и POSIX-программы полагаются на
-        // эту ошибку в тестах записи.
         crate::vfs::VfsError::NoSpace => Errno::ENOSPC,
         _ => Errno::EINVAL,
     }
@@ -244,8 +191,6 @@ fn resolve_fd(fd: u32) -> Option<Resolved> {
 
 /// Клонировать узел VFS, стоящий за открытым regular-дескриптором, для
 /// вызывающих вне этого модуля, которым нужны байты файла без лока compat
-/// (сейчас — file-backed отображения в `mem_sys::sys_mmap`). `None` — для
-/// отсутствующих дескрипторов и всего, что не является ext2-`File`.
 pub fn file_node_for_fd(fd: u32) -> Option<Arc<dyn VfsNode>> {
     match resolve_fd(fd) {
         Some(Resolved::File { node, .. }) => Some(node),
@@ -254,8 +199,6 @@ pub fn file_node_for_fd(fd: u32) -> Option<Arc<dyn VfsNode>> {
 }
 
 /// Узел, стоящий за открытым дескриптором, **и путь VFS, с которым его
-/// открыли**. `mmap` нужны оба: узел — чтобы скопировать байты файла, путь —
-/// для колонки pathname в `/proc/<pid>/maps` (`docs/procfs.md` §14).
 pub fn file_backing_for_fd(fd: u32) -> Option<(Arc<dyn VfsNode>, String)> {
     compat::with_current_compat(|cs| match cs.fds.get(fd) {
         Some(OpenObject::File { node, path, .. }) => Some((Arc::clone(node), path.clone())),
@@ -265,14 +208,11 @@ pub fn file_backing_for_fd(fd: u32) -> Option<(Arc<dyn VfsNode>, String)> {
 }
 
 /// `f_flags` открытого дескриптора (или `None`, если fd закрыт): нужен
-/// `mmap(MAP_SHARED)` для проверки «открыт на запись» и `fcntl` для `F_GETFL`.
 pub fn fd_open_flags(fd: u32) -> Option<u64> {
     compat::with_current_compat(|cs| cs.fds.open_flags(fd)).flatten()
 }
 
 /// Зафиксировать новое смещение открытого дескриптора (no-op, если это сейчас
-/// не открытый `File`). Вызывается после `read`/`write`/`lseek`, сдвинувших
-/// смещение.
 fn set_fd_offset(fd: u32, new_off: u64) {
     compat::with_current_compat(|cs| {
         if let Some(OpenObject::File { offset, .. }) = cs.fds.get_mut(fd) {
@@ -282,19 +222,10 @@ fn set_fd_offset(fd: u32, new_off: u64) {
 }
 
 /// Записать `slice` в консоль ядра, используя тот же путь serial-консоли, что и
-/// legacy `SYS_WRITE`: валидный UTF-8-префикс пишется как `&str`, хвостовые
-/// невалидные байты — по одному, чтобы вывод не паниковал.
 fn console_write(slice: &[u8]) {
     use crate::drivers::Console;
     let console = crate::drivers::serial::console();
     // Дублировать каждый байт stdout/stderr (и эхо stdin) ещё и в
-    // framebuffer-консоль: раньше вывод шёл ТОЛЬКО в serial, и
-    // Compat_Process был невидим в графическом окне QEMU — шелл печатает
-    // через kprintln!+fb_println!, а вывод python обходил framebuffer.
-    // FB-писатель сам обрабатывает \n и 0x08, так что эхо line-редактора
-    // тоже рисуется правильно. Весь compat-вывод stdout/stderr идёт через
-    // VT-эмулятор. Если счётчик растёт, а экран чёрный — виноват VT-рендерер;
-    // если не растёт — UI-клиент не рисует.
     diag_count(
         &DIAG_CONSOLE_BYTES,
         "console bytes",
@@ -321,14 +252,9 @@ fn console_write(slice: &[u8]) {
 }
 
 /// `len` нулевых байт под копию пользовательских данных, либо `ENOMEM`.
-///
 /// ПОЧЕМУ не `vec![0u8; len]`: `len` выводится из пользовательского `count`
-/// (до `COUNT_MAX` = 2 ГиБ), а куча ядра фиксирована (512 МиБ). Неудачная
 /// аллокация в `no_std` паникует, `panic = "abort"` останавливает машину —
-/// то есть `write(2)`/`read(2)` с большим `count` стали бы machine-kill'ом
-/// ровно на тех буферах, которые этот фикс разрешает (ленивый anon-буфер
 /// больше не требует резидентности всех страниц заранее). Отказ обязан быть
-/// `ENOMEM`, как у нехватки памяти в Linux.
 fn try_user_buf(len: u64) -> Result<Vec<u8>, Errno> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len as usize)
@@ -338,9 +264,7 @@ fn try_user_buf(len: u64) -> Result<Vec<u8>, Errno> {
 }
 
 /// Скопировать `len` проверенных пользовательских байт по `ptr` в свой буфер.
-///
 /// ПРЕДУСЛОВИЕ: `[ptr, ptr+len)` уже прошёл [`check_user_ptr`]. Нехватка
-/// памяти — `ENOMEM` (см. [`try_user_buf`]), а не паника.
 fn copy_in(ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     let mut buf = try_user_buf(len)?;
     if len > 0 {
@@ -354,13 +278,7 @@ fn copy_in(ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
 }
 
 /// Скопировать `src` наружу в пользовательский буфер по `ptr`.
-///
-/// Право записи проверяется ЗДЕСЬ, на единственном низкоуровневом choke point'е
-/// всех копирований в user-память этого модуля (F-r4-arch-1): буфер, который
-/// прошёл старый `check_user_ptr` (только `USER_ACCESSIBLE`), мог оказаться
-/// present read-only — store в него давал #PF в ring 0. Возврат `EFAULT` вместо
 /// записи сохраняет контракт syscall-слоя: отказ валидации никогда не трогает
-/// страницу.
 fn copy_out(ptr: u64, src: &[u8]) -> Result<(), Errno> {
     if src.is_empty() {
         return Ok(());
@@ -375,8 +293,6 @@ fn copy_out(ptr: u64, src: &[u8]) -> Result<(), Errno> {
 }
 
 /// Прочитать NUL-терминированную строку пути из памяти пользователя, проверяя
-/// страницу каждого байта перед разыменованием. Путь ограничен 4096 байтами
-/// (`EINVAL`, если длиннее или не валидный UTF-8).
 fn read_user_cstr(ptr: u64) -> Result<String, Errno> {
     const PATH_MAX: usize = 4096;
     let mut bytes: Vec<u8> = Vec::new();
@@ -395,16 +311,9 @@ fn read_user_cstr(ptr: u64) -> Result<String, Errno> {
 }
 
 /// Блокирующее/неблокирующее чтение конца очереди (pipe или AF_UNIX-сокета).
-///
-/// Ожидание — уступка CPU с перечитыванием очереди. На каждой уступке
 /// перепроверяется владение очередью: закрытый из соседнего потока дескриптор
-/// EOF не выставляет (счётчики очереди считают концы, а не fd), поэтому без
-/// [`unix_sock::endpoint_wait_verdict`] заблокированный `read` спал бы вечно —
-/// тот же класс зависания, что watchdog печатает для `recvfrom` (nr 45).
 fn read_pipe(e: &PipeEndpoint, dst: &mut [u8]) -> Result<usize, Errno> {
     // `SO_RCVTIMEO` читается ОДИН раз на входе: пока спим, соседний поток может
-    // его поменять, но Linux применяет значение, действовавшее на начало
-    // вызова, и пересчёт на каждом витке давал бы «вечный» таймаут.
     let deadline = super::sock_wait::Deadline::from_ticks(
         crate::arch::x86_64::apic::ms_to_ticks(e.rcv_timeout_ms()),
         crate::task::scheduler::ticks(),
@@ -421,7 +330,6 @@ fn read_pipe(e: &PipeEndpoint, dst: &mut [u8]) -> Result<usize, Errno> {
                     .is_some_and(|d| d.expired(crate::task::scheduler::ticks()));
                 match super::sock_wait::read_step(referenced, e.writers(), timed_out) {
                     // Сон, а не `yield_current()`: уступка оставляет задачу
-                    // готовой, поэтому блокирующий `read` выедал CPU и на каждом
                     // витке брал глобальный compat-лок. `hlt` до тика — 1 мс.
                     super::sock_wait::ReadStep::Sleep => crate::task::scheduler::sleep_ticks(1),
                     super::sock_wait::ReadStep::TimedOut => return Err(Errno::EAGAIN),
@@ -445,7 +353,6 @@ fn write_pipe(e: &PipeEndpoint, src: &[u8]) -> Result<usize, Errno> {
             PipeWriteResult::WouldBlock if e.nonblocking() => return Err(Errno::EAGAIN),
             PipeWriteResult::WouldBlock => {
                 // Зеркало `read_pipe`: закрытие ПИШУЩЕГО fd из соседнего
-                // потока счётчики очереди не меняет, и без перепроверки
                 // владения этот `write` спал бы вечно.
                 let referenced = unix_sock::endpoint_writes_queue(e);
                 let timed_out = deadline
@@ -462,11 +369,6 @@ fn write_pipe(e: &PipeEndpoint, src: &[u8]) -> Result<usize, Errno> {
 }
 
 /// `read(2)` на `/dev/input/event0`: одно 24-байтное `struct input_event` за
-/// вызов.
-///
-/// Linux evdev требует `count >= sizeof(struct input_event)` (иначе `EINVAL`) и
-/// возвращает ровно одно событие. Пустая очередь блокирует вызов до события;
-/// `O_NONBLOCK` даёт `EAGAIN`, доставимый сигнал — `EINTR`. Nonblock-флаг
 /// читается ДО цикла ожидания: compat-лок нельзя держать, пока уступаем CPU.
 fn read_evdev_event(fd: u32, buf: u64, count: u64) -> Result<u64, Errno> {
     const EV_SIZE: u64 = crate::drivers::evdev::EVENT_SIZE as u64;
@@ -496,10 +398,6 @@ fn read_evdev_event(fd: u32, buf: u64, count: u64) -> Result<u64, Errno> {
 }
 
 /// `read(2)` с `/dev/uevent`: ровно одна запись v2 (144 байта).
-///
-/// `count < 144` — `EINVAL`, а не «вернуть сколько влезло»: частичная запись
-/// сдвинула бы границу следующего чтения и читатель склеил бы поля двух событий.
-/// Пустое кольцо: `O_NONBLOCK` → `EAGAIN`, blocking → уступка CPU с
 /// перепроверкой сигнала (тот же контракт, что у evdev).
 fn read_uevent_record(fd: u32, buf: u64, count: u64) -> Result<u64, Errno> {
     const RECORD: u64 = crate::drivers::usb_uevent_abi::RECORD_SIZE as u64;
@@ -538,17 +436,6 @@ fn uevent_ioctl(request: u64) -> Result<u64, Errno> {
 }
 
 /// `read(2)` с `/dev/vtconsole0`: один целостный снимок shared-поверхности.
-///
-/// Отличается от общего файлового пути только подготовкой приёмника. Клиент
-/// (`pagh-terminal --vt`) читает снимок в свежий анонимный `mmap`, страницы
-/// которого ещё не подперты: общая проверка присутствия по всему `buf` давала
-/// ему `EFAULT` на 100-килобайтном снимке, хотя диапазон — законное
-/// записываемое отображение. Здесь запрос урезается до реально копируемого
-/// остатка снимка (как `read(2)` в Linux), а страницы приёмника подпираются
-/// [`super::mem_sys::populate_user_out`] — той же политикой demand paging, что
-/// применил бы обработчик page fault. Настоящий отказ (адрес вне
-/// зарегистрированных регионов, `PROT_NONE`, read-only лист) остаётся `EFAULT`
-/// и по-прежнему приходит из [`copy_out_checked`].
 fn read_snapshot_dev(fd: u32, buf: u64, count: u64) -> Result<u64, Errno> {
     let (node, offset) = match resolve_fd(fd) {
         Some(Resolved::File { node, offset }) => (node, offset),
@@ -570,27 +457,18 @@ fn read_snapshot_dev(fd: u32, buf: u64, count: u64) -> Result<u64, Errno> {
         Errno::EIO
     })?;
     // Повторная проверка на единственном choke point'е копирования наружу:
-    // приёмник мог исчезнуть/стать read-only, пока вызов уступал CPU.
     copy_out_checked(buf, &kbuf[..n])?;
     set_fd_offset(fd, offset + n as u64);
     Ok(n as u64)
 }
 
 /// `read` (0): скопировать до `count` байт файла с текущего смещения в буфер
-/// пользователя, сдвинуть смещение на скопированное и вернуть это число
-/// (R2.3). `EBADF` для отсутствующего fd (R2.14); чтение консоли/stdin даёт 0.
 pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     if count > COUNT_MAX {
         return Err(Errno::EINVAL);
     }
     // evdev читает одно событие (24 байта), поэтому полный `count` ему не
     // обязан быть отображён: Linux проверяет только `sizeof(input_event)`.
-    // `/dev/vtconsole0` отдаёт снимок целиком, поэтому проверять присутствие
-    // страниц по всему `count` нельзя: клиент читает его в свежий анонимный
-    // `mmap`, чьи страницы ещё не подперты demand paging'ом, и общая проверка
-    // ниже отвергла бы законный буфер с `EFAULT` (Linux проверяет только
-    // реально копируемый диапазон). Специальный путь урезает запрос до остатка
-    // снимка и подпирает приёмник той же политикой, что и page fault.
     if let Some(Resolved::File { node, .. }) = resolve_fd(fd as u32) {
         if node.is_vtinput() {
             return Err(Errno::EBADF);
@@ -606,25 +484,14 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
         }
     }
     // PRESENT больше не требуется от всего `count`: `read(2)` копирует
-    // `min(count, доступное)`, и требование резидентности всех `count` байт
-    // отвергало законные буферы — свежий `Vec`/`Box` на ленивой куче `brk` или
-    // анонимный `mmap`, заполняемый как раз этим вызовом. Остаётся диапазонная
     // проверка (не пользовательский адрес/переполнение → `EFAULT`), а
-    // присутствие и права проверяются по фактической длине копии; страницы
-    // приёмника подпирает `publish_read`/`populate_user_out` той же политикой,
-    // что и обработчик page fault.
     check_user_ptr_bounds(buf, count)?;
 
     match resolve_fd(fd as u32) {
         None => Err(Errno::EBADF),
         // Stdin теперь интерактивен — блокирующее построчное чтение с
-        // PS/2-клавиатуры (эхо, backspace, ^D = EOF). Раньше здесь был
-        // мгновенный EOF, и CPython молча завершался с кодом 0.
         Some(Resolved::Console) | Some(Resolved::Stdin) => {
             // Контроль доступа к терминалу: фоновый JOB, читающий терминал,
-            // останавливается (SIGTTIN ставится его группе, здесь -EINTR —
-            // группа паркуется на возврате из syscall). Проверка ДО чтения,
-            // чтобы процесс не съел чужое нажатие.
             crate::drivers::tty::check_access(super::tty::TtyAccess::Read)?;
             let raw = crate::task::compat::with_current_compat(|cs| cs.raw_mode).unwrap_or(false);
             if raw {
@@ -647,7 +514,6 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
                 let due = state.lock().take(crate::task::scheduler::ticks());
                 if due > 0 {
                     // Цикл выше уступает CPU: повторная проверка перед публикацией
-                    // (исчезнувший буфер — EFAULT, а не #PF в ring 0).
                     copy_out_checked(buf, &due.to_le_bytes())?;
                     return Ok(8);
                 }
@@ -679,7 +545,6 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
                     };
                     drop(v);
                     // Цикл ожидания уступает CPU: повторная проверка перед публикацией
-                    // (исчезнувший буфер — EFAULT, а не #PF в ring 0).
                     copy_out_checked(buf, &out.to_ne_bytes())?;
                     return Ok(8);
                 }
@@ -719,13 +584,10 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
                 return Ok(0);
             }
             // Подпереть приёмник ДО чтения: копируется ровно `copied` =
-            // min(count, size - offset), поэтому EFAULT приходит на реально
-            // недоступном диапазоне, а не на всём `count`.
             super::mem_sys::populate_user_out(buf, copied)?;
             let mut kbuf = try_user_buf(copied)?;
             let n = node.read(offset, &mut kbuf).map_err(|e| {
                 // Настоящая ошибка чтения VFS/ext2 — не «неверный аргумент»:
-                // сообщаем EIO и логируем, что именно сломалось.
                 crate::error!(
                     "[linux] file read failed: {:?} ino={} off={} len={}",
                     e,
@@ -744,17 +606,9 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
 }
 
 /// `write` (1): записать `count` пользовательских байт в дескриптор. fd 1/2
-/// (консоль) пишут в консоль ядра и возвращают `count` (R2.2); файловый
-/// дескриптор пишет по своему смещению и сдвигает его; stdin не пишется
-/// (`EBADF`); отсутствующий fd — `EBADF` (R2.14).
 
 /// `copy_file_range` (326): скопировать диапазон байт между двумя regular-файлами.
-///
 /// Оба дескриптора должны быть regular-файлами; `flags` должен быть 0. Каждый
-/// необязательный указатель смещения, если не NULL, читается до копирования и
-/// записывается после (собственное смещение fd не меняется); NULL означает
-/// использовать и сдвигать смещение fd. Короткая запись завершает цикл и
-/// возвращает число скопированных байт.
 pub fn sys_copy_file_range(
     fd_in: u64,
     off_in: u64,
@@ -815,12 +669,6 @@ pub fn sys_copy_file_range(
 }
 
 /// `sendfile` (40): скопировать байты из regular-файла в файл/сокет/консоль.
-///
-/// Поддерживается только regular-файл на входе; выходом может быть regular-файл,
-/// консоль, pipe, конец AF_UNIX socketpair или AF_INET-поток. Входное смещение
-/// берётся из `*offset`, если он не NULL (и записывается обратно), иначе из
-/// текущего смещения fd, которое сдвигается. Короткая запись на выходе
-/// завершает копирование и возвращает перенесённое число байт, как в Linux.
 pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> Result<u64, Errno> {
     if count > COUNT_MAX {
         return Err(Errno::EINVAL);
@@ -834,7 +682,6 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> Result<
         None => return Err(Errno::EBADF),
     };
     // sendfile в терминал — это запись в него: тот же контроль доступа, что у
-    // `write(2)`, проверяется один раз, прежде чем хоть один байт дойдёт до консоли.
     if matches!(output, Resolved::Console) {
         crate::drivers::tty::check_access(super::tty::TtyAccess::Write)?;
     }
@@ -888,8 +735,6 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> Result<
     }
     if offset != 0 {
         // Цикл копирования выше может блокироваться на pipe/сокете и уступать
-        // CPU; указатель смещения проверен один раз до цикла, поэтому перед
-        // публикацией проверяем его снова.
         copy_out_checked(offset, &in_offset.to_le_bytes())?;
     } else {
         set_fd_offset(in_fd as u32, in_offset);
@@ -905,13 +750,6 @@ pub fn sys_write(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // `write(2)` читает ВЕСЬ `count` (copy_in на каждой ветке), поэтому здесь
-    // подпирание источника не «min(count, available)», а весь диапазон. Раньше
-    // PRESENT требовался от всех страниц `count`, и свежий пользовательский
-    // буфер — `Vec`/`Box` на ленивой куче `brk` или анонимный `mmap`, ещё не
-    // подпёртый, — отвергался `EFAULT`'ом, хотя ядро скопировало бы его без
-    // отказа. Подпирание идёт ТОЙ ЖЕ политикой, что и обработчик page fault
-    // (`populate_user_in` → `handle_user_page_fault`), а проверка присутствия
-    // остаётся и после него: она же отвергает страницу без `USER_ACCESSIBLE`.
     super::mem_sys::populate_user_in(buf, count)?;
     check_user_ptr(buf, count)?;
 
@@ -958,8 +796,6 @@ pub fn sys_write(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
         }
         Some(Resolved::Console) => {
             // Контроль доступа к терминалу: фоновый JOB, пишущий в терминал,
-            // останавливается при TOSTOP (SIGTTOU + -EINTR), как в Linux; если
-            // TOSTOP снят, запись проходит.
             crate::drivers::tty::check_access(super::tty::TtyAccess::Write)?;
             let data = copy_in(buf, count)?;
             console_write(&data);
@@ -979,9 +815,6 @@ pub fn sys_write(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
 }
 
 /// `writev` (20): gather-запись до `iovcnt` записей `iovec`. fd 1/2 выводят
-/// каждый буфер в консоль; файловый дескриптор пишет их по порядку, сдвигая
-/// смещение; возвращается суммарное число байт (R2.2). Каждый `iov_base`
-/// проверяется через точку контроля указателей до чтения.
 pub fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
     // struct iovec { void *iov_base; size_t iov_len; } — 16 байт на x86_64.
     const IOV_SIZE: u64 = 16;
@@ -993,9 +826,6 @@ pub fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // Проверить сам массив iovec, прежде чем читать из него записи.
-    // Массив iovec ядро читает целиком: подпереть ленивые страницы и затем
-    // проверить присутствие (та же политика demand paging, что у page fault).
-    // Без этого writev/readv из свежего `Vec<iovec>` на куче давал EFAULT.
     super::mem_sys::populate_user_in(iov, iovcnt * IOV_SIZE)?;
     check_user_ptr(iov, iovcnt * IOV_SIZE)?;
 
@@ -1009,8 +839,6 @@ pub fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
         for i in 0..iovcnt {
             let entry = iov + i * 16;
             // Та же повторная проверка, что и в общем цикле ниже: `tcp_write`
-            // может блокироваться и уступать CPU, а соседний поток — снять
-            // отображение массива.
             check_user_ptr(entry, IOV_SIZE)?;
             let base = unsafe { *(entry as *const u64) };
             let len = unsafe { *((entry + 8) as *const u64) };
@@ -1048,9 +876,6 @@ pub fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
     for i in 0..iovcnt {
         let entry = iov + i * IOV_SIZE;
         // Проверять запись на каждой итерации: scalar read/write предыдущей
-        // записи может блокироваться и уступать CPU, и поток-сосед по CLONE_VM
-        // снимет отображение массива iovec. Без этого чтение `entry` из ring 0
-        // падало в режиме ядра и останавливало машину.
         check_user_ptr(entry, IOV_SIZE)?;
         // SAFETY: 16-байтная запись только что проверена.
         let base = unsafe { *(entry as *const u64) };
@@ -1067,7 +892,6 @@ pub fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
         match &target {
             Resolved::Console => {
                 // Тот же контроль доступа к терминалу, что у `write(2)`:
-                // фоновый job под TOSTOP останавливается до первой записи.
                 crate::drivers::tty::check_access(super::tty::TtyAccess::Write)?;
                 console_write(&data);
                 total += len;
@@ -1103,9 +927,6 @@ pub fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
 }
 
 /// `readv` (19) — vectored-чтение. Заполняет iovec по порядку, останавливаясь
-/// на коротком чтении или ошибке (короткий счётчик — допустимый результат
-/// readv); вызывающие (glibc stdio, libuv) доделывают остаток циклом. Scalar-
-/// примитив наследует блокирующую семантику `sys_read`.
 pub fn sys_readv(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
     const IOV_SIZE: u64 = 16;
     const IOV_MAX: u64 = 1024;
@@ -1116,17 +937,12 @@ pub fn sys_readv(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // Массив iovec ядро читает целиком: подпереть ленивые страницы и затем
-    // проверить присутствие (та же политика demand paging, что у page fault).
-    // Без этого writev/readv из свежего `Vec<iovec>` на куче давал EFAULT.
     super::mem_sys::populate_user_in(iov, iovcnt * IOV_SIZE)?;
     check_user_ptr(iov, iovcnt * IOV_SIZE)?;
     let mut total: u64 = 0;
     for i in 0..iovcnt {
         let entry = iov + i * IOV_SIZE;
         // Проверять запись на каждой итерации: scalar read/write предыдущей
-        // записи может блокироваться и уступать CPU, и поток-сосед по CLONE_VM
-        // снимет отображение массива iovec. Без этого чтение `entry` из ring 0
-        // падало в режиме ядра и останавливало машину.
         check_user_ptr(entry, IOV_SIZE)?;
         // SAFETY: 16-байтная запись только что проверена.
         let base = unsafe { *(entry as *const u64) };
@@ -1144,7 +960,6 @@ pub fn sys_readv(fd: u64, iov: u64, iovcnt: u64) -> Result<u64, Errno> {
 }
 
 /// `preadv` (295) — позиционное vectored-чтение; первый непустой
-/// iovec через `sys_pread64` (смещение дескриптора не сдвигается).
 pub fn sys_preadv(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, Errno> {
     const IOV_SIZE: u64 = 16;
     const IOV_MAX: u64 = 1024;
@@ -1155,17 +970,12 @@ pub fn sys_preadv(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, Er
         return Err(Errno::EINVAL);
     }
     // Массив iovec ядро читает целиком: подпереть ленивые страницы и затем
-    // проверить присутствие (та же политика demand paging, что у page fault).
-    // Без этого writev/readv из свежего `Vec<iovec>` на куче давал EFAULT.
     super::mem_sys::populate_user_in(iov, iovcnt * IOV_SIZE)?;
     check_user_ptr(iov, iovcnt * IOV_SIZE)?;
     let mut total: u64 = 0;
     for i in 0..iovcnt {
         let entry = iov + i * IOV_SIZE;
         // Проверять запись на каждой итерации: scalar read/write предыдущей
-        // записи может блокироваться и уступать CPU, и поток-сосед по CLONE_VM
-        // снимет отображение массива iovec. Без этого чтение `entry` из ring 0
-        // падало в режиме ядра и останавливало машину.
         check_user_ptr(entry, IOV_SIZE)?;
         // SAFETY: 16-байтная запись только что проверена.
         let base = unsafe { *(entry as *const u64) };
@@ -1183,7 +993,6 @@ pub fn sys_preadv(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, Er
 }
 
 /// `pwritev` (296) — позиционная vectored-запись; первый непустой
-/// iovec через `sys_pwrite64`.
 pub fn sys_pwritev(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, Errno> {
     const IOV_SIZE: u64 = 16;
     const IOV_MAX: u64 = 1024;
@@ -1194,17 +1003,12 @@ pub fn sys_pwritev(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, E
         return Err(Errno::EINVAL);
     }
     // Массив iovec ядро читает целиком: подпереть ленивые страницы и затем
-    // проверить присутствие (та же политика demand paging, что у page fault).
-    // Без этого writev/readv из свежего `Vec<iovec>` на куче давал EFAULT.
     super::mem_sys::populate_user_in(iov, iovcnt * IOV_SIZE)?;
     check_user_ptr(iov, iovcnt * IOV_SIZE)?;
     let mut total: u64 = 0;
     for i in 0..iovcnt {
         let entry = iov + i * IOV_SIZE;
         // Проверять запись на каждой итерации: scalar read/write предыдущей
-        // записи может блокироваться и уступать CPU, и поток-сосед по CLONE_VM
-        // снимет отображение массива iovec. Без этого чтение `entry` из ring 0
-        // падало в режиме ядра и останавливало машину.
         check_user_ptr(entry, IOV_SIZE)?;
         // SAFETY: 16-байтная запись только что проверена.
         let base = unsafe { *(entry as *const u64) };
@@ -1222,8 +1026,6 @@ pub fn sys_pwritev(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, E
 }
 
 /// `fsync`/`fdatasync` (74/75). nvim делает fsync ShaDa-файла при записи;
-/// WAL ext2 журналирует каждую запись уже во время syscall (ordered mode),
-/// поэтому грязного кеша для сброса нет — успех на любом валидном fd.
 pub fn sys_fsync(fd: u64) -> Result<u64, Errno> {
     match resolve_fd(fd as u32) {
         None => Err(Errno::EBADF),
@@ -1232,21 +1034,11 @@ pub fn sys_fsync(fd: u64) -> Result<u64, Errno> {
 }
 
 /// Прочитать cwd текущего процесса (абсолютный), по умолчанию `/`, если
-/// compat-состояния нет (нативная задача, гоняющая эти обработчики в тестах).
 fn current_cwd() -> String {
     compat::with_current_compat(|cs| cs.cwd.clone()).unwrap_or_else(|| String::from("/"))
 }
 
 /// Нормализовать `path`: разрешить её относительно текущего рабочего каталога,
-/// если она относительная, и схлопнуть `.`/`..`/пустые компоненты в чистый
-/// абсолютный путь.
-///
-/// Гостевой корень `/` отображается в `/mnt` (корень ext2), поэтому результат
-/// здесь — уже путь пространства VFS, а не гостевой: голый `/` становится
-/// `/mnt`, `/etc/x` — `/mnt/etc/x`, а деревья ядра (`/dev`, `/proc`, `/sys`,
-/// `/tmp`, явный `/mnt`, USB-тома) сохраняют корень. Это единственное место,
-/// где относительные пути `open`/`openat`/`access`/`chdir`/`statfs`/`readlink`
-/// становятся абсолютными до [`vfs::lookup_path`].
 fn resolve_path(path: &str) -> String {
     let combined = if path.starts_with('/') {
         String::from(path)
@@ -1271,15 +1063,6 @@ fn resolve_path(path: &str) -> String {
     }
     if stack.is_empty() {
         // Гостевой корень — дерево ext2, а не синтетический корень VFS. Без
-        // этого `/` оставался пустым rootfs'ом (в нём только /dev, /proc, /tmp,
-        // /mnt): `ls /` не показывал /etc, /usr, /home, а `statvfs("/")`
-        // отчитывался о RAM (PMM-кадрах) как о ёмкости диска — fastfetch
-        // показывал «Disk (/) 6/16 GiB» на образе в 256 МиБ. Это то же
-        // chroot-отображение, что и для `/etc/x` → `/mnt/etc/x`, и симлинк с
-        // целью `/` отображается так же
-        // (`vfs::link_walk::map_guest_target`). `mount_at("/mnt")` выполняется
-        // до появления любых compat-процессов (их образы лежат на ext2), так что
-        // промах здесь означает «диска нет», а не рабочую загрузку без корня.
         return String::from("/mnt");
     }
     let mut out = String::new();
@@ -1288,10 +1071,6 @@ fn resolve_path(path: &str) -> String {
         out.push_str(comp);
     }
     // Гостевое отображение chroot: Linux-программы видят дерево ext2 как `/`.
-    // Специальные деревья ядра остаются на месте (/dev-узлы, ramfs /tmp, /proc,
-    // явное представление /mnt), всё остальное резолвится под /mnt — именно так
-    // /etc/resolv.conf виден резолверу glibc. Предикат сравнивает целые
-    // компоненты пути (`/process` — гостевой путь, а не путь `/proc`).
     if !super::io::guest_path_keeps_root(&out) {
         let mut mapped = String::with_capacity(out.len() + 4);
         mapped.push_str("/mnt");
@@ -1303,26 +1082,12 @@ fn resolve_path(path: &str) -> String {
 
 /// Разрешить уже отображённый в госте абсолютный путь через обход ссылок VFS
 /// (контракт `docs/EXT2-LINKS.md` §4).
-///
-/// `follow_final` выбирает семантику syscall: `true` для
-/// `stat`/`open`/`access`/`chdir`/`execve` (разыменовывать и последний
-/// компонент), `false` для `lstat`, `readlink`, `unlink` и `rmdir` (ответ —
 /// сама ссылка, промежуточные компоненты всё равно разыменовываются). Сам обход
-/// (стек компонентов, обработка `..`, относительные/абсолютные цели, бюджет
-/// `SYMLOOP_MAX = 40`) живёт в host-property-тестируемом `vfs::link_walk`; здесь
-/// только отображение `WalkError` → `Errno`.
 fn walk(abs: &str, follow_final: bool) -> Result<Arc<dyn VfsNode>, Errno> {
     walk_as(abs, follow_final, current_creds())
 }
 
 /// [`walk`] с явными креденшелами.
-///
-/// Обходчик ссылок спрашивает предикат креденшелов перед поиском имени в
-/// каталоге, поэтому здесь POSIX-право поиска в каталоге (`x`) проверяется на
-/// **каждом** промежуточном компоненте, а не только на конечном узле (иначе
-/// uid 1000 мог прочитать файл 0644 внутри каталога 0700, принадлежащего root).
-/// `access(2)` передаёт набор по real id, все остальные syscall'ы — по
-/// effective id.
 fn walk_as(abs: &str, follow_final: bool, creds: Creds) -> Result<Arc<dyn VfsNode>, Errno> {
     let may_search =
         |node: &Arc<dyn VfsNode>| creds.may(node.mode(), node.owner(), Access::Execute);
@@ -1344,10 +1109,6 @@ fn walk_as(abs: &str, follow_final: bool, creds: Creds) -> Result<Arc<dyn VfsNod
 }
 
 /// Построить [`OpenObject`] для уже разрешённого абсолютного пути, выделив для
-/// него новый дескриптор. Каталог становится [`OpenObject::Dir`] со снимком
-/// потомков (для `getdents64`); файл — [`OpenObject::File`] со смещением 0.
-/// `flags` — реальные флаги `open(2)` вызывающего, они сохраняются для
-/// `/proc/<pid>/fdinfo/<n>`.
 fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
     // `open(2)` разыменовывает конечную симлинк-ссылку; `/proc/self/exe` —
     // как раз такая ссылка, и открытие должно вернуть реальный образ, а не узел
@@ -1390,7 +1151,6 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
     };
     if node.is_vtconsole() {
         // Публикация включается после успешной аллокации fd: клиент сразу
-        // получает снимок уже нарисованного shell-текста.
         crate::drivers::vtsurface::activate();
     }
     if let Some(session) = node
@@ -1399,11 +1159,6 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
         .or_else(|| node.vtmouse_session())
     {
         // Первый open любого устройства сессии (`vtfb`/`vtinput`/`vtmouse`)
-        // поднимает kernel-shell сессию своего слота. Поверхность аллоцируется
-        // здесь, в контексте открывающего, поэтому `mmap`/`ioctl` сразу после
-        // open видят готовую геометрию. Отказ (нет фреймбуфера/PMM) — честный
-        // ENODEV, занятая другим окном сессия — EBUSY; выделенный fd
-        // откатывается: иначе клиент получил бы дескриптор на мёртвое окно.
         match crate::drivers::session::note_open(session) {
             crate::drivers::session::SessionOpen::Started
             | crate::drivers::session::SessionOpen::Attached => {}
@@ -1417,9 +1172,6 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
             }
         }
         // Открывший окно процесс забирает физическую клавиатуру у boot-консоли:
-        // ввод этой сессии идёт только через `/dev/vtinput1`, а дублирование
-        // IRQ1 в boot-кольцо давало второй доставке `^C`/`^Z` (live-QEMU: окно
-        // исчезало). Защёлка снимается `reap_dead_client` после выхода клиента.
         crate::drivers::vtinput::claim_keyboard();
     }
     Ok(fd as u64)
@@ -1433,18 +1185,12 @@ const O_TRUNC_FL: u64 = 0o1000;
 const O_NOFOLLOW_FL: u64 = 0o400000;
 
 /// Разрешить пользовательский путь (относительно cwd, если относительный) и
-/// выделить новый дескриптор (R2.4). Учитывает O_CREAT/O_EXCL (создаёт
-/// regular-файл через `create_file` родительского каталога — то есть работает
-/// на ramfs /tmp; деревья только для чтения по-прежнему отказывают) и
-/// best-effort O_TRUNC. `ENOENT`, если пути нет и O_CREAT не задан (R2.5).
-/// Общий код для `open`/`openat`.
 fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
     let abs = resolve_path(path);
     let trimmed = abs.trim_end_matches('/');
     let lookup_target = if trimmed.is_empty() { "/" } else { trimmed };
 
     // O_NOFOLLOW: *конечный* компонент не должен быть ссылкой. Linux сообщает
-    // здесь ELOOP, а не EINVAL.
     if flags & O_NOFOLLOW_FL != 0 {
         if let Ok(node) = walk(lookup_target, false) {
             if node.is_symlink() {
@@ -1466,11 +1212,8 @@ fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
             }
             // Проверка прав ДО побочного эффекта O_TRUNC: вызывающий, которому
             // нельзя писать в файл, не должен иметь возможности его опустошить.
-            // Root обходит read/write, но для обхода каталогов через VFS ему всё
-            // равно нужен execute-бит, и этот обход уже произошёл выше.
             check_open_mode(&node, flags)?;
             // `/dev/fb0`: экран забирает первый открывший (композитор), а на
-            // serial-only boot устройства нет — ENODEV, не «пустой файл».
             if node.is_fbdev() {
                 if node.fb_info().is_none() {
                     return Err(Errno::ENODEV);
@@ -1478,7 +1221,6 @@ fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
                 crate::drivers::framebuffer::takeover_acquire();
             }
             // `/dev/vtconsole0` — read-only снимок консоли; запись/чтение
-            // vtinput — строго по назначению (ABI: 0600, read-only/write-only).
             if node.is_vtconsole() {
                 if node.vtconsole_info().is_none() {
                     return Err(Errno::ENODEV);
@@ -1491,10 +1233,6 @@ fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
                 return Err(Errno::EACCES);
             }
             // `/dev/vtfb1` — read-only поверхность сессии, `/dev/vtinput1` —
-            // write-only приём её ввода (та же дисциплина, что у `vtconsole0`/
-            // `vtinput`). Сама сессия поднимается в `open_resolved`, после
-            // успешной аллокации fd, — чтобы неудачный open не считался
-            // открытием окна.
             if node.vtfb_session().is_some() && flags & 0o3 != 0 {
                 return Err(Errno::EACCES);
             }
@@ -1506,15 +1244,11 @@ fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
             }
             if flags & O_TRUNC_FL != 0 && !node.is_directory() {
                 // Best effort: узлы без поддержки truncate (обычные файлы ext2
-                // в этом минимальном слое) сохраняют содержимое.
                 let _ = node.truncate(0);
             }
         }
         Err(e) => {
             // Дальше к созданию может пройти только «отсутствует»: цикл
-            // (ELOOP), промежуточный не-каталог (ENOTDIR) или слишком длинное
-            // развёртывание должны сообщаться как есть и никогда не превращаться
-            // в новый файл.
             if flags & O_CREAT_FL == 0 || e != Errno::ENOENT {
                 return Err(e);
             }
@@ -1541,9 +1275,6 @@ fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
                 Errno::EIO
             })?;
             // Аргумент mode у `open(2)`, урезанный umask процесса, — это реальный
-            // набор прав файла; `0` означает, что вызывающий не передал mode
-            // (некоторые пути libc так делают), и Linux трактует это как
-            // `0666 & ~umask` для случая чтения/записи без exec.
             stamp_creation_owner(&created);
             let requested = if mode == 0 { 0o666 } else { mode & 0o7777 };
             let _ = apply_node_mode(&created, requested & !current_umask());
@@ -1553,8 +1284,6 @@ fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
 }
 
 /// `open` (2): открыть существующий путь ext2 (относительно cwd, если путь
-/// относительный), выделив наименьший fd ≥ 3 (R2.4); `ENOENT`, если пути нет
-/// (R2.5). Каталоги открываются дескриптором каталога, пригодным для `getdents64`.
 pub fn sys_open(path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let fd = open_path(&p, flags, mode as u32)?;
@@ -1566,12 +1295,9 @@ pub fn sys_open(path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
 }
 
 /// `openat` (257): как `open`. `AT_FDCWD` (и любой dirfd в этом минимальном
-/// слое) разрешает путь относительно cwd процесса; абсолютные пути игнорируют dirfd.
 pub fn sys_openat(dirfd: u64, path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     // Абсолютные пути игнорируют dirfd; относительные разрешаются относительно
-    // cwd (единственной базы каталога, которую отслеживает этот слой), что
-    // покрывает AT_FDCWD.
     let _ = dirfd;
     let fd = open_path(&p, flags, mode as u32)?;
     // Учитывать O_CLOEXEC: execve вычищает помеченные дескрипторы.
@@ -1592,18 +1318,11 @@ pub fn sys_close(fd: u64) -> Result<u64, Errno> {
     if kind.starts_with("pipe") {}
     // ЗАМЕЧАНИЕ: UDP-сокет здесь намеренно НЕ удаляется. Любой путь, берущий
     // NET.lock из обработчика syscall, рискует дедлоком: спинлоки выключают IF,
-    // и сетевой поток не может выполниться, чтобы отпустить свою сторону. Слот
-    // SocketSet освободится только при перезагрузке.
-    // `/dev/vtconsole0`: закрытие последнего fd выключает публикацию shared
-    // surface (уже взятые mmap-снимки остаются валидны до munmap).
     let closing_vtconsole = matches!(
         resolve_fd(fd as u32),
         Some(Resolved::File { ref node, .. }) if node.is_vtconsole()
     );
     // `/dev/vtfb1`//`/dev/vtinput1`: последний close окна — запрос выхода
-    // сессии. Сама задача выйдет на границе своего цикла (`session::check_reap`),
-    // а не будет сорвана асинхронным kill'ом, который мог бы застать её с чужим
-    // ресурсом в руках.
     let closing_session = match resolve_fd(fd as u32) {
         Some(Resolved::File { ref node, .. }) => node
             .vtfb_session()
@@ -1635,16 +1354,11 @@ pub fn sys_close(fd: u64) -> Result<u64, Errno> {
 }
 
 /// `lseek` (8): переместить смещение дескриптора по `whence`/`offset`,
-/// вернув новое абсолютное смещение (R2.7), либо `EINVAL` при плохом whence или
-/// отрицательном результате (R2.15). Консоль/stdin не ищутся (`EINVAL`);
-/// отсутствующий fd — `EBADF`.
 pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
     match resolve_fd(fd as u32) {
         None => Err(Errno::EBADF),
         Some(Resolved::InetTcp(_)) | Some(Resolved::InetUdp(_)) => Err(Errno::ESPIPE),
         // Консоль не поддерживает позиционирование — ESPIPE, как pipe.
-        // CPython при старте пробует lseek на fd 0/1/2, чтобы выбрать
-        // буферизацию; EINVAL трижды засорял diag-лог на каждый старт.
         Some(Resolved::Console) | Some(Resolved::Stdin) => Err(Errno::ESPIPE),
         Some(Resolved::PipeRead(_)) | Some(Resolved::PipeWrite(_)) => Err(Errno::ESPIPE),
         Some(Resolved::Socket { .. }) => Err(Errno::ESPIPE),
@@ -1653,8 +1367,6 @@ pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
         | Some(Resolved::Timerfd(_))
         | Some(Resolved::Signalfd(_)) => Err(Errno::ESPIPE),
         // Дескриптор каталога поддерживает перемотку/позиционирование курсора
-        // записей: SEEK_SET задаёт индекс курсора и возвращает его. Остальные
-        // whence — EINVAL.
         Some(Resolved::Dir) => {
             if whence != super::io::SEEK_SET as u64 {
                 return Err(Errno::EINVAL);
@@ -1685,11 +1397,7 @@ pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
 }
 
 /// `ftruncate` (77): изменить размер открытого regular-файла.
-///
-/// Нужен композитору для memfd: `memfd_create` даёт пустой файл, `ftruncate`
-/// задаёт размер SHM-буфера, дальше `mmap(MAP_SHARED)` отображает страницы.
 /// Дескриптор обязан быть открыт на запись; символьные устройства (`fb0`,
-/// `event0`) не усекаются. Смещение fd Linux не меняет — так же и здесь.
 pub fn sys_ftruncate(fd: u64, length: u64) -> Result<u64, Errno> {
     let acc = fd_open_flags(fd as u32).ok_or(Errno::EBADF)? & 0o3;
     if acc == 0 {
@@ -1738,8 +1446,6 @@ fn truncate_errno(e: crate::vfs::VfsError) -> Errno {
 pub(crate) const STAT_DEV_VFS: u64 = 0x0800;
 
 /// Ненулевой запасной inode для синтетических узлов без идентичности ФС:
-/// FNV-1a от имени узла с установленным старшим битом, чтобы он никогда не
-/// совпал с настоящим inode ext2 (те влезают в 32 бита) и не читался как ноль.
 fn synth_ino(name: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in name.as_bytes() {
@@ -1750,9 +1456,6 @@ fn synth_ino(name: &str) -> u64 {
 
 /// stat-идентичность inode узла: его ino из ФС, если есть, иначе синтетический
 /// FNV-запасной. Это ключ индексации `mode_overrides`, поэтому он должен
-/// совпадать с тем, что сообщают `write_stat`/`write_statx`.
-/// `/proc/<pid>/fdinfo/<n>` использует его же, чтобы `ino:` дескриптора
-/// совпадал с `stat`.
 pub(crate) fn node_ino(node: &Arc<dyn VfsNode>) -> u64 {
     match node.fs_ino() {
         0 => synth_ino(node.name()),
@@ -1761,20 +1464,11 @@ pub(crate) fn node_ino(node: &Arc<dyn VfsNode>) -> u64 {
 }
 
 /// Переопределение битов прав для `ino` в текущем процессе (после `chmod` или
-/// на момент создания), если оно есть.
 fn mode_override_perms(ino: u64) -> Option<u32> {
     compat::with_current_compat(|cs| cs.mode_overrides.get(&ino).copied()).flatten()
 }
 
 // ─── проверки прав на границе syscall ───────────────────────────────────────
-//
-// Креденшелы и проверки прав живут ЗДЕСЬ, в слое syscall. VFS несёт только
-// метаданные (`VfsNode::mode`/`owner`); провижининг загрузки, шелл и
-// установщик пакетов по-прежнему зовут методы VFS напрямую, без креденшелов,
-// и потому не затронуты — та же форма, что в Linux (VFS не знает вызывающего;
-// `inode_permission()` выполняется в пути syscall).
-//
-// Всё ниже использует EFFECTIVE id процесса (см. `cred::Creds::may`).
 
 /// Снимок креденшелов вызывающего процесса (`ROOT` для нативной задачи).
 fn current_creds() -> Creds {
@@ -1791,22 +1485,13 @@ fn check_node_access(node: &Arc<dyn VfsNode>, access: Access) -> Result<(), Errn
 }
 
 /// Создание, удаление или переименование записи требуют write И execute на
-/// родительском каталоге (POSIX). Root обходит write, но, как и в любом вызове
-/// `may`, ему всё равно нужен execute-бит: каталог с правами `0644` не
-/// просматривается даже root.
 fn check_dir_mutation(dir: &Arc<dyn VfsNode>) -> Result<(), Errno> {
     check_dir_mutation_of(dir, None)
 }
 
 /// [`check_dir_mutation`] плюс sticky-правило для существующей записи.
-///
 /// `child_owner` — владелец удаляемой/переименовываемой записи (`None` для
-/// создания: sticky-бит ограничивает только удаление и переименование чужих
-/// записей). В каталоге с `S_ISVTX` (`/tmp` 1777) Linux разрешает это только
 /// root'у, владельцу каталога и владельцу самой записи — иначе один
-/// непривилегированный пользователь мог бы уничтожать файлы другого. Отказ —
-/// `EPERM`, как в `may_delete()` Linux (не `EACCES`: биты каталога при этом
-/// позволяют операцию, запрещает дополнительное правило).
 fn check_dir_mutation_of(
     dir: &Arc<dyn VfsNode>,
     child_owner: Option<(u32, u32)>,
@@ -1824,10 +1509,6 @@ fn check_dir_mutation_of(
 }
 
 /// Какой доступ к существующему узлу требует уже открытый вызов `open(2)`.
-///
-/// `O_RDONLY` требует read; `O_WRONLY` — write; `O_RDWR` — оба; `O_TRUNC`
-/// дополнительно требует write (Linux проверяет право на усечение отдельно:
-/// read-only дескриптор с усечением — всё равно запись).
 fn check_open_mode(node: &Arc<dyn VfsNode>, flags: u64) -> Result<(), Errno> {
     let acc = flags & 0o3;
     let creds = current_creds();
@@ -1869,11 +1550,6 @@ fn check_open_mode(node: &Arc<dyn VfsNode>, flags: u64) -> Result<(), Errno> {
 }
 
 /// Сохранить `perms` на `node` и отразить их в stat-переопределении процесса.
-///
-/// ext2 пишет inode. Синтетические узлы (`/proc`, `/dev`, ramfs) не имеют хранилища
-/// метаданных и возвращают `NotSupported`; для них историческое переопределение
-/// остаётся единственной записью, поэтому вызывающий в любом случае продолжает
-/// звать [`record_mode_override`].
 fn apply_node_mode(node: &Arc<dyn VfsNode>, perms: u32) -> Result<(), Errno> {
     match node.set_mode(perms) {
         Ok(()) | Err(crate::vfs::VfsError::NotSupported) => {
@@ -1885,14 +1561,9 @@ fn apply_node_mode(node: &Arc<dyn VfsNode>, perms: u32) -> Result<(), Errno> {
 }
 
 /// Проставить новому узлу effective uid/egid создателя.
-///
-/// Писатель ext2 не имеет креденшелов и ставит `(0, 0)`; граница syscall — то
 /// место, где известна личность вызывающего, поэтому не-root создатель должен
 /// стать владельцем здесь, иначе он никогда не сможет сделать `chmod` только что
-/// созданного файла. `(0, 0)` root — это уже то, что пишет писатель, поэтому
-/// лишняя журналируемая транзакция для identity по умолчанию пропускается.
 /// Синтетические узлы не хранят владельца (`NotSupported`); это документированное
-/// ограничение ramfs/procfs.
 fn stamp_creation_owner(node: &Arc<dyn VfsNode>) {
     let creds = current_creds();
     if creds.euid != 0 || creds.egid != 0 {
@@ -1919,8 +1590,6 @@ fn check_chown_allowed() -> Result<(), Errno> {
 }
 
 /// Разрешить пару `(uid, gid)` для `chown(2)`: `(u32)-1` означает «оставить
-/// текущий». ext2 хранит оба как `u16`, поэтому id вне диапазона — `EINVAL`,
-/// а не молчаливое усечение.
 fn resolve_chown_ids(node: &Arc<dyn VfsNode>, uid: u64, gid: u64) -> Result<(u32, u32), Errno> {
     let (cur_uid, cur_gid) = node.owner();
     let new_uid = optional_owner_id(uid, cur_uid);
@@ -1945,7 +1614,6 @@ fn apply_node_owner(node: &Arc<dyn VfsNode>, uid: u64, gid: u64) -> Result<(), E
     match node.set_owner(new_uid, new_gid) {
         Ok(()) => Ok(()),
         // Синтетические узлы не хранят владельца; сообщить успех было бы ложью
-        // (последующий `stat`/проверка прав всё равно увидели бы `(0, 0)`).
         Err(crate::vfs::VfsError::NotSupported) => Err(Errno::EPERM),
         Err(crate::vfs::VfsError::InvalidArgument) => Err(Errno::EINVAL),
         Err(_) => Err(Errno::EIO),
@@ -1965,13 +1633,8 @@ fn record_mode_override(ino: u64, perms: u32) {
 }
 
 /// Биты прав `st_mode` для `node`: переопределение процесса, если оно записано,
-/// иначе давние значения по умолчанию (0755 файлы / 0700 каталоги — всё работает
-/// под root, а установленным из apt программам нужны X-биты).
 fn stat_mode_for(node: &Arc<dyn VfsNode>) -> u32 {
     // Переопределение хранится для синтетических узлов (`/proc`, `/dev`, ramfs),
-    // которые не могут сохранить режим; реальные файлы отвечают из своего inode,
-    // который используют и проверки прав, так что stat больше не может
-    // расходиться с access.
     let perms = match mode_override_perms(node_ino(node)) {
         Some(p) => p,
         None => node.mode() & 0o7777,
@@ -1992,8 +1655,6 @@ fn stat_mode_for(node: &Arc<dyn VfsNode>) -> u32 {
         || node.is_uevent()
     {
         // Символьные устройства варианта B: композитор видит S_IFCHR, как
-        // `/dev/fb0`/`/dev/input/event0` в Linux, и может отличить их от
-        // regular-файла до open.
         S_IFCHR | perms
     } else {
         S_IFREG | perms
@@ -2006,17 +1667,9 @@ fn write_stat(node: &Arc<dyn VfsNode>, statbuf: u64) -> Result<u64, Errno> {
     let (uid, gid) = node.owner();
     let mut stat = encode_stat(node.size(), mode, uid, gid);
     // Идентичность файла важна. ld.so из glibc дедуплицирует загруженные
-    // разделяемые объекты по паре (st_dev, st_ino) из `fstat`, а link_map
-    // главного исполняемого файла несёт полностью нулевой file id. Пока
-    // st_dev/st_ino оставались нулевыми для всех файлов, каждая заново открытая
-    // библиотека «совпадала» с главным бинарём, загрузчик переиспользовал её
-    // link_map вместо отображения libc, и запуск умирал с потоком «no version
-    // information available», а затем undefined `__libc_start_main, version
-    // GLIBC_2.34` (exit 127).
     stat.st_dev = STAT_DEV_VFS;
     stat.st_ino = node_ino(node);
     // Жёсткие ссылки: ext2 сообщает `i_links_count`, поэтому два имени одного
-    // inode выглядят одним файлом. Синтетические узлы по умолчанию 1.
     stat.st_nlink = node.nlink();
     stat.st_blocks = (stat.st_size + 511) / 512;
     write_stat_struct(&stat, statbuf)?;
@@ -2024,11 +1677,7 @@ fn write_stat(node: &Arc<dyn VfsNode>, statbuf: u64) -> Result<u64, Errno> {
 }
 
 /// Заполнить [`LinuxStat`], описывающий саму символическую ссылку (`lstat`).
-///
-/// `st_size` — длина цели, `st_nlink` — счётчик ссылок inode, как Linux
-/// сообщает для симлинка; `st_blocks` равен 0, потому что только *медленная*
 /// ссылка ext2 (цель ≥ 60 байт) владеет блоком данных, а точность уровня `du`
-/// здесь не нужна (описано в `src/vfs/README.md`).
 fn write_link_stat(node: &Arc<dyn VfsNode>, statbuf: u64) -> Result<(), Errno> {
     let len = node.read_link().map(|t| t.len() as u64).unwrap_or(0);
     let (uid, gid) = node.owner();
@@ -2052,39 +1701,17 @@ fn write_stat_struct(stat: &LinuxStat, statbuf: u64) -> Result<(), Errno> {
 }
 
 /// `stat` (4): статус файла по пути в пользовательский `struct stat`.
-///
-/// Старый (до `newfstatat`) номер x86_64, который всё ещё зовут статические
-/// musl-бинари: Rust-std `Command::spawn`/`Path::exists` внутри
-/// `pagh-desktop` упирались в него и получали `ENOSYS`, из-за чего запуск
-/// дочернего процесса (`--spawn-demo`, панель Files/Terminal) падал с
-/// `Function not implemented (os error 38)`.
-///
 /// Семантика — как у Linux `stat`: конечная символическая ссылка
-/// разыменовывается (в отличие от `lstat`, то есть `newfstatat` с
-/// `AT_SYMLINK_NOFOLLOW`), относительный путь разрешается от cwd, а разметка
-/// результата — тот же 144-байтный [`LinuxStat`], что у `fstat`/`newfstatat`
-/// (x86_64 `struct stat`). Поэтому обработчик — тонкая обёртка над проверенной
-/// обвязкой `newfstatat`: одна реализация поиска в VFS, одна проверка буфера
-/// (`EFAULT` до записи) и один набор `ENOENT`/`ENOTDIR`/`ELOOP`.
 pub fn sys_stat(path: u64, statbuf: u64) -> Result<u64, Errno> {
     sys_newfstatat(AT_FDCWD, path, statbuf, 0)
 }
 
 /// `lstat` (6): статус самого пути, конечный символический компонент НЕ
-/// разыменовывается.
-///
-/// Ровно та же тонкая обёртка над `newfstatat`, что и [`sys_stat`], но с
-/// `AT_SYMLINK_NOFOLLOW`: одна реализация поиска в VFS, одна проверка буфера и
-/// один набор `ENOENT`/`ENOTDIR`/`ELOOP`. Отдельный номер нужен потому, что
-/// `std::fs::symlink_metadata`, `ls -l` и `find` зовут `lstat` напрямую, а
-/// `ENOSYS` здесь ломал их на любом симлинке (`/proc/self/exe`, `/lib64`).
 pub fn sys_lstat(path: u64, statbuf: u64) -> Result<u64, Errno> {
     sys_newfstatat(AT_FDCWD, path, statbuf, AT_SYMLINK_NOFOLLOW)
 }
 
 /// `fstat` (5): заполнить пользовательский `struct stat` для открытого
-/// дескриптора (R2.8). `EBADF` для отсутствующего fd (R2.14). Консоль/stdin
-/// сообщают символьное устройство.
 pub fn sys_fstat(fd: u64, statbuf: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(statbuf, core::mem::size_of::<LinuxStat>() as u64)?;
     match resolve_fd(fd as u32) {
@@ -2095,7 +1722,6 @@ pub fn sys_fstat(fd: u64, statbuf: u64) -> Result<u64, Errno> {
         }
         Some(Resolved::Socket { .. }) => {
             // Концы socketpair сообщают S_IFSOCK — uv_guess_handle из libuv
-            // проверяет тип stdio-дескрипторов.
             let stat = encode_stat(0, S_IFSOCK | 0o666, 0, 0);
             write_stat_struct(&stat, statbuf)?;
             Ok(0)
@@ -2122,14 +1748,12 @@ pub fn sys_fstat(fd: u64, statbuf: u64) -> Result<u64, Errno> {
 }
 
 /// `newfstatat` (262): stat пути (абсолютного или относительного `AT_FDCWD`) в
-/// пользовательский `struct stat` (R2.8); `ENOENT`, если пути нет (R2.5).
 pub fn sys_newfstatat(_dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(statbuf, core::mem::size_of::<LinuxStat>() as u64)?;
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
         // `lstat`: описать саму ссылку, а не то, куда она указывает
-        // (промежуточные компоненты обходчик всё равно разыменовывает).
         let node = walk(&abs, false)?;
         if node.is_symlink() {
             write_link_stat(&node, statbuf)?;
@@ -2143,17 +1767,8 @@ pub fn sys_newfstatat(_dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Resul
 }
 
 /// `ioctl` (16): консоль/stdin отвечают на базовые tty-запросы (`TCGETS`,
-/// `TCSETS*`, `TIOCGWINSZ`), чтобы `isatty()` видел терминал. Повальный
-/// `EINVAL` заставлял CPython считать stdin не-tty pipe, читать мгновенный EOF и
-/// завершаться с 0, так и не показав приглашение. Остальные дескрипторы
-/// по-прежнему получают `EINVAL`; отсутствующий fd — `EBADF`.
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
     // FIOCLEX/FIONCLEX ставят/снимают у fd флаг close-on-exec. Здесь ioctl
-    // принимается как успех на любом валидном fd, а не как EINVAL:
-    // `_Py_set_inheritable()` из CPython выдаёт ioctl(fd, FIOCLEX) для каждого
-    // файла модуля, который открывает importlib, и считает любую errno кроме
-    // ENOTTY/EACCES фатальной ошибкой I/O — это был OSError(Errno 22) из
-    // get_data, обрывавший запуск на «Failed to import encodings module».
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
     if request == FIOCLEX || request == FIONCLEX {
@@ -2163,10 +1778,6 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
         };
     }
     // FIONBIO. В libuv на Linux uv__nonblock — это ioctl(FIONBIO), а НЕ
-    // fcntl(F_SETFL). uv_pipe_open() вызывает его на dup-конце socketpair
-    // RPC-канала встроенного nvim; ответ ENOTTY ломал pipe_open, канал не
-    // доходил до event loop (зависание с чёрным экраном). Зеркалит ветку
-    // F_SETFL O_NONBLOCK ниже.
     const FIONBIO: u64 = 0x5421;
     if request == FIONBIO {
         check_user_ptr(arg, 4)?;
@@ -2212,9 +1823,6 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
         // `/dev/uevent` — единственный ioctl `PUEV_IOC_SNAPSHOT`.
         Some(Resolved::File { node, .. }) if node.is_uevent() => uevent_ioctl(request),
         // Вход окна: tty-запросы относятся к ТЕРМИНАЛУ ЭТОГО слота (#172:
-        // `TIOCSWINSZ` после resize, `TIOCGWINSZ`/`TIOCGPGRP` для диагностики).
-        // Наш `VTINPUT_SET_FOCUS` — отдельный ioctl того же дескриптора: фокус
-        // не является tty-запросом, но приходит сюда же.
         Some(Resolved::File { node, .. }) if node.vtinput_session().is_some() => {
             let session = node.vtinput_session().unwrap_or(1);
             if request == crate::drivers::vtinput::VTINPUT_SET_FOCUS {
@@ -2228,20 +1836,12 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
             tty_ioctl(crate::drivers::session::current(), request, arg)
         }
         // Сетевые `SIOCGIF*` — на любом `AF_INET`-сокете, как в Linux. До этой
-        // ветки они падали в общий ENOTTY, и `ifconfig` не видел ни адреса, ни
-        // флагов, хотя `/proc/net/dev` уже отдавал счётчики. Неизвестный
-        // запрос по-прежнему ENOTTY (внутри `if_ioctl`).
         Some(Resolved::InetTcp(_)) | Some(Resolved::InetUdp(_)) => {
             net_if_sys::if_ioctl(request, arg)
         }
         // tty-запрос на не-tty дескриптор — «неподходящий ioctl для
-        // устройства», а не «неверный аргумент». isatty() из glibc ждёт ENOTTY;
-        // EINVAL ещё и зажигал diag на каждой пробе isatty у CPython (TCGETS на
-        // fd 3) и заливал serial-лог.
         Some(_) => {
             // Пробы tty (isatty и компании) на не-tty fd — рутинный шум;
-            // любой ДРУГОЙ неизвестный запрос — пробел compat-поверхности,
-            // который стоит видеть на экране.
             if !(0x5401..=0x5420).contains(&request) {}
             Err(Errno::ENOTTY)
         }
@@ -2251,11 +1851,6 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
 // ─── поверхность tty ────────────────────────────────────────────────────────
 
 /// `ioctl(/dev/fb0)`: `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`.
-///
-/// Это единственная часть fbdev UAPI, которая нужна композитору: геометрия,
-/// stride, биты на пиксель и физическая база scanout. `FBIOPUT_*`/`FBIOBLANK`
-/// не реализованы и честно отвечают `ENOTTY` — притворяться, что режим
-/// переключён, значило бы отдать композитору неверный stride.
 fn fb_ioctl(node: &Arc<dyn VfsNode>, request: u64, arg: u64) -> Result<u64, Errno> {
     use crate::drivers::fb_abi::{
         encode_fix, encode_var, FbBitfield, FixScreenInfo, VarScreenInfo, FBIOGET_FSCREENINFO,
@@ -2315,10 +1910,6 @@ fn fb_ioctl(node: &Arc<dyn VfsNode>, request: u64, arg: u64) -> Result<u64, Errn
 }
 
 /// `ioctl(/dev/vtconsole0)`: `PGVT_IOC_INFO` (ABI v1).
-///
-/// Отдаёт геометрию и `total_bytes`, чтобы клиент мог отобразить/промапить
-/// поверхность, не угадывая размер. Прочие запросы — `ENOTTY`; режим/размер
-/// меняет только ядро.
 fn vtconsole_ioctl(node: &Arc<dyn VfsNode>, request: u64, arg: u64) -> Result<u64, Errno> {
     use crate::drivers::vt_abi::{encode_info, PgvtInfo, PGVT_IOC_INFO};
     let info = node.vtconsole_info().ok_or(Errno::ENODEV)?;
@@ -2340,18 +1931,11 @@ fn vtconsole_ioctl(node: &Arc<dyn VfsNode>, request: u64, arg: u64) -> Result<u6
 }
 
 /// `ioctl(/dev/vtfb1)`: `VTFBIOGET_INFO` (0x4700, 24 байта LE).
-///
-/// Отдаёт геометрию, шаг, bpp и **текущее** поколение кадра: клиент по нему
-/// понимает, что поверхность изменилась после последнего блита, и не копирует
-/// её зря. Прочие запросы — `ENOTTY`; размер/формат поверхности задаёт только
-/// ядро.
 fn vtfb_ioctl(node: &Arc<dyn VfsNode>, request: u64, arg: u64) -> Result<u64, Errno> {
     use crate::drivers::vtfb_abi::{encode_info, VTFBIOGET_INFO, VTFB_INFO_SIZE};
     // `ENODEV` после выхода сессии — контракт `vtfb1`: он относится и к
-    // winsize-запросу по тому же fd, иначе «мёртвое» окно отвечало бы размером.
     let info = node.vtfb_info().ok_or(Errno::ENODEV)?;
     // Размер терминала сессии нужен клиенту и на fd поверхности: он может
-    // спросить его, не открывая `vtinput1` отдельно.
     if request == super::tty::TIOCGWINSZ {
         return winsize_ioctl(1, request, arg);
     }
@@ -2374,8 +1958,6 @@ fn winsize_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
         }
         Some(super::tty::WinsizeRequest::Set) => {
             // `copy_in` проверяет диапазон и отображаемость страниц (precondition
-            // `check_user_ptr` выполняется внутри) — никакого ring-0 чтения
-            // непроверенного адреса.
             let raw = copy_in(arg, super::tty::WINSIZE_SIZE as u64)?;
             let ws = super::tty::decode_winsize(&raw).ok_or(Errno::EINVAL)?;
             crate::drivers::tty::set_winsize_for(session, ws);
@@ -2396,14 +1978,6 @@ const TCSETSF: u64 = 0x5404;
 const TERMIOS_SIZE: usize = 36;
 
 /// Собрать правдоподобный образ `struct termios` в cooked-режиме: ICRNL|IXON,
-/// OPOST|ONLCR, B38400|CS8|CREAD, ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN плюс
-/// стандартные управляющие символы (^C, ^\, DEL, ^U, ^D как VEOF, ...).
-///
-/// Три бита, которые ядро действительно реализует — `ICANON` и `ECHO`
-/// (на процесс, ставятся `TCSETS`) и `TOSTOP` (политика фоновой записи на весь
-/// терминал, см. `drivers::tty`) — сообщаются из живого состояния. Программа,
-/// которая сохраняет атрибуты, меняет их и восстанавливает, должна получить
-/// обратно то, что поставила, а не жёстко зашитый образ.
 fn build_termios(session: usize) -> [u8; TERMIOS_SIZE] {
     let mut t = [0u8; TERMIOS_SIZE];
     let c_iflag: u32 = 0x0500; // ICRNL | IXON
@@ -2427,7 +2001,6 @@ fn build_termios(session: usize) -> [u8; TERMIOS_SIZE] {
     t[12..16].copy_from_slice(&c_lflag.to_le_bytes());
     t[16] = 0; // c_line
                // c_cc: VINTR VQUIT VERASE VKILL VEOF VTIME VMIN VSWTC VSTART VSTOP VSUSP
-               //       VEOL VREPRINT VDISCARD VWERASE VLNEXT VEOL2 (остальное — нули)
     let c_cc: [u8; 19] = [
         3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0,
     ];
@@ -2436,8 +2009,6 @@ fn build_termios(session: usize) -> [u8; TERMIOS_SIZE] {
 }
 
 /// ioctl консоли/stdin СЕССИИ `session`: ровно столько tty-поверхности, чтобы
-/// `isatty()` сказал «да» (glibc выдаёт `TCGETS`), а программы узнали размер
-/// окна (`TIOCGWINSZ`) своей сессии.
 fn tty_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
     // winsize — общий для всех tty-запросов путь (в т.ч. на `/dev/vtinput1`).
     if super::tty::winsize_request(request).is_some() {
@@ -2450,13 +2021,9 @@ fn tty_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
             Ok(0)
         }
         // Если ICANON снят, переключаемся в raw-режим, чтобы чтения
-        // возвращали по одному байту (это нужно nvim/less/vim).
         TCSETS | TCSETSW | TCSETSF => {
             if arg != 0 {
                 // Проверка указателя обязательна: если проигнорировать её
-                // результат и всё равно прочитать `c_lflag`, плохой указатель
-                // будет разыменован из ring 0 — класс kernel #GP/#PF с
-                // остановкой машины через непроверенный ioctl.
                 check_user_ptr(arg, TERMIOS_SIZE as u64)?;
                 // c_lflag лежит по смещению 12; ICANON = 0x02
                 let c_lflag = unsafe { core::ptr::read_unaligned((arg + 12) as *const u32) };
@@ -2470,18 +2037,11 @@ fn tty_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
                     cs.echo = echo;
                 });
                 // TOSTOP (0x100) — состояние ТЕРМИНАЛА СЕССИИ, а не процесса: он
-                // решает, останавливает ли запись фонового job этой сессии
-                // (drivers::tty). Окно не может включить TOSTOP boot-консоли.
                 crate::drivers::tty::set_tostop_for(session, c_lflag & TOSTOP != 0);
             }
             Ok(0)
         }
         // winsize обработан выше общим путём (per-session).
-        // Управление заданиями терминала: сообщить/сменить foreground process
-        // group терминала. Раньше оба запроса отвечали про ВЫЗЫВАЮЩЕГО (сообщить
-        // вызывающего, принять любую смену молча), поэтому `tcgetpgrp` врал
-        // каждому фоновому job, а bash при каждом старте печатал «cannot set
-        // terminal process group (-1)» + «no job control in this shell».
         TIOCGPGRP => {
             check_user_ptr_writable(arg, 4)?;
             let pg = crate::drivers::tty::foreground_pgid_for(session) as u32;
@@ -2490,11 +2050,6 @@ fn tty_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
         }
         TIOCSPGRP => {
             // Аргумент — `int *` (tcsetpgrp из glibc передаёт &pgrp): 32-битное
-            // слово знаковое, поэтому отрицательный pgid — EINVAL (tiocspgrp в
-            // Linux отвергает `pgrp < 0` до любого поиска). Сессий здесь нет,
-            // поэтому `tty::may_set_foreground` аппроксимирует проверку сессии
-            // Linux правилом «группа должна быть живой, либо текущей/шелловой
-            // группой терминала», иначе возвращает EPERM.
             check_user_ptr(arg, 4)?;
             // SAFETY: проверено выше; чтение невыровненное, потому что
             // пользовательский указатель не даёт гарантии выравнивания.
@@ -2515,11 +2070,7 @@ fn tty_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
 }
 
 // Байты cooked-строки, которые предыдущий read(2) не потребил —
-// readline вычерпывает ввод по одному байту за read после select().
-//
 // Очередь — на КОНСОЛЬНУЮ СЕССИЮ: ввод окна (`/dev/vtinput1`) не должен
-// попадать в stdin программы boot-shell'а и наоборот. Индекс — сессия
-// (`drivers::session`), ключ — задача, читающая stdin.
 static STDIN_PENDING: [crate::sync::spinlock::Spinlock<alloc::vec::Vec<u8>>;
     crate::drivers::session_route::MAX_SESSIONS] =
     [const { crate::sync::spinlock::Spinlock::new(alloc::vec::Vec::new()) };
@@ -2534,7 +2085,6 @@ fn pending_slot(session: usize) -> usize {
 }
 
 /// Положить байты в stdin foreground-процесса сессии `session`
-/// (`/dev/vtinput` → Linux-программа). Ограничение 4 КиБ на сессию: медленный
 /// читатель не должен дать userspace бесконечно растить kernel-heap.
 pub fn push_stdin_bytes_for(session: usize, bytes: &[u8]) {
     const MAX_PENDING: usize = 4096;
@@ -2565,15 +2115,11 @@ pub(crate) fn take_stdin_pending_for(session: usize, max: usize) -> alloc::vec::
 }
 
 // Libuv переводит сырой tty в O_NONBLOCK и мультиплексирует его через epoll;
-// блокирующее чтение в ядре останавливает весь TUI event loop nvim.
-// Флаг — на сессию: неблокирующий stdin окна не делает неблокирующим boot-shell.
 static STDIN_NONBLOCK: [core::sync::atomic::AtomicBool;
     crate::drivers::session_route::MAX_SESSIONS] = [const { core::sync::atomic::AtomicBool::new(false) };
     crate::drivers::session_route::MAX_SESSIONS];
 
 /// Истина, когда raw-чтение stdin сессии `session` может продвинуться прямо
-/// сейчас: остались байты, в очереди есть ответы на VT-запросы или
-/// неразобранный сканкод клавиатуры ЭТОЙ сессии.
 pub(crate) fn stdin_input_available_for(session: usize) -> bool {
     !STDIN_PENDING[pending_slot(session)].lock().is_empty()
         || crate::drivers::vt::has_input_responses()
@@ -2586,9 +2132,6 @@ pub(crate) fn stdin_input_available() -> bool {
 }
 
 // Телеметрия чёрного экрана. Считает байты через три сегмента конвейера
-// (stdout клиента → VT, чтения/записи RPC socketpair) и логирует первый байт и
-// затем каждый `step`-й, чтобы один взгляд на экран показывал, ГДЕ встал
-// конвейер nvim.
 static DIAG_CONSOLE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_SOCK_R: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_SOCK_W: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -2604,27 +2147,16 @@ fn diag_count(ctr: &core::sync::atomic::AtomicU64, label: &str, n: u64, step: u6
 const STDIN_LINE_MAX: usize = 4096;
 
 /// Блокирующее построчное чтение stdin с PS/2-клавиатуры.
-///
-/// Семантика cooked-tty: печатные символы эхом выводятся по мере ввода,
-/// Backspace стирает, Tab разворачивается в четыре пробела (один байт на
-/// отрисованную колонку упрощает учёт стирания), Enter завершает строку
-/// (возвращается вместе с завершающим `\n`), Ctrl+D на пустой строке даёт EOF
-/// (`Ok(0)`). Блокировка — через уступку планировщику между опросами, поэтому
-/// foreground-ожидание шелла и таймер работают, пока бинарь сидит в `read`.
 
 // В raw-режиме (ICANON снят) немедленно вернуть один байт;
-// спецклавиши отображаются в ANSI-последовательности, чтобы терминальный слой
-// nvim работал.
 fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
     use crate::shell::keys::{Decoder, KeyEvent};
     if count == 0 {
         return Ok(0);
     }
     // stdin — терминал ЭТОЙ консольной сессии: очередь и кольцо ввода у окна
-    // свои, поэтому программа в окне не съедает нажатия boot-shell'а.
     let session = crate::drivers::session::current();
     // Поставить в очередь накопившиеся ответы на VT-запросы (DA1/DSR/DECRQM/OSC),
-    // чтобы терминальный опрос nvim получил ответы через stdin.
     {
         let resp = crate::drivers::vt::take_input_responses();
         if !resp.is_empty() {
@@ -2634,8 +2166,6 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
         }
     }
     // Сначала вычерпать накопившиеся байты (raw-режим тоже может их оставлять).
-    // `publish_read` подпирает страницы приёмника demand paging'ом и берёт
-    // `COMPAT_STATES`, поэтому спинлок очереди отпускается до копии: держать
     // его через подпирание/аллокацию кадров нельзя (инвариант 3 AGENTS.md).
     let head = {
         let mut pending = STDIN_PENDING[pending_slot(session)].lock();
@@ -2653,16 +2183,10 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
     }
     let mut decoder = Decoder::new();
     // После первого потреблённого сканкода подождать ограниченное число
-    // опросов, чтобы завершились многобайтные последовательности (стрелки с
-    // префиксом E0), но одиночное отпускание клавиши не парковало
-    // неблокирующего читателя навсегда.
     let mut consumed_any = false;
     let mut spins = 0u32;
     loop {
         // Очередь могла пополниться, пока задача ждала: `/dev/vtinput1` кладёт
-        // ввод туда, а не в физическое кольцо, поэтому проверять её нужно и в
-        // цикле, а не только на входе (иначе typed-in-window программа висела бы
-        // до следующего read).
         {
             let head = {
                 let mut pending = STDIN_PENDING[pending_slot(session)].lock();
@@ -2680,20 +2204,15 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
             }
         }
         // Скан-код кольца ИМЕННО этой сессии: физическое — у boot, кольцо
-        // `/dev/vtinput1` — у окна.
         let sc = crate::drivers::ps2_kbd::take_scancode();
         let sc = match sc {
             Some(b) => b,
             None => {
                 // Доставимый сигнал (pending ∧ ¬blocked) превращает блокирующее
-                // чтение в -EINTR; эпилог диспетчеризации доставит его сразу
-                // после возврата из обработчика (обработчик или завершение по
-                // умолчанию).
                 if super::signal::has_deliverable_current() {
                     return Err(Errno::EINTR);
                 }
                 // Соблюдать O_NONBLOCK: блокировка здесь останавливала TUI-цикл
-                // nvim ещё до отрисовки первого кадра.
                 if STDIN_NONBLOCK[pending_slot(session)].load(core::sync::atomic::Ordering::Relaxed)
                     && (!consumed_any || spins > 200)
                 {
@@ -2735,11 +2254,6 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
             continue;
         }
         // Настоящий tty продолжает эхо и в raw-режиме, пока не снят ECHO.
-        // readline bash работает здесь без базы terminfo, поэтому сама НЕ
-        // перерисовывает строку ввода и полагалась на это эхо ядра — введённые
-        // символы появлялись только когда Enter наконец сбрасывал строку. nvim
-        // и полный readline снимают ECHO и потому не могут задвоить эхо.
-        // Escape-последовательности (0x1B...) не эхо-печатаются никогда.
         if crate::task::compat::with_current_compat(|cs| cs.echo).unwrap_or(false) {
             match bytes[0] {
                 b'\r' | b'\n' => console_write(b"\r\n"),
@@ -2766,7 +2280,6 @@ fn read_stdin_line(buf: u64, count: u64) -> Result<u64, Errno> {
     }
     let session = crate::drivers::session::current();
     // `publish_read` подпирает страницы приёмника demand paging'ом и берёт
-    // `COMPAT_STATES`, поэтому спинлок очереди отпускается до копии: держать
     // его через подпирание/аллокацию кадров нельзя (инвариант 3 AGENTS.md).
     let head = {
         let mut pending = STDIN_PENDING[pending_slot(session)].lock();
@@ -2786,8 +2299,6 @@ fn read_stdin_line(buf: u64, count: u64) -> Result<u64, Errno> {
     let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     loop {
         // Ввод окна приходит в очередь сессии, а не в физическое кольцо: без
-        // этой повторной проверки `read(2)` в cooked-режиме висел бы, пока
-        // пользователь не нажмёт клавишу на ФИЗИЧЕСКОЙ клавиатуре.
         {
             let head = {
                 let mut pending = STDIN_PENDING[pending_slot(session)].lock();
@@ -2813,7 +2324,6 @@ fn read_stdin_line(buf: u64, count: u64) -> Result<u64, Errno> {
                     return Err(Errno::EINTR);
                 }
                 // Нет готового сканкода: дать другим задачам (и IRQ, питающему
-                // кольцевой буфер) поработать вместо сжигания кванта.
                 crate::task::scheduler::yield_current();
                 continue;
             }
@@ -2870,7 +2380,6 @@ fn read_stdin_line(buf: u64, count: u64) -> Result<u64, Errno> {
 }
 
 /// `access` (21): успех (0), когда путь существует в дереве VFS/ext2, иначе
-/// `ENOENT` (R2.5). Запрошенный режим доступа на этом слое не проверяется.
 pub fn sys_access(path: u64, mode: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
@@ -2878,14 +2387,9 @@ pub fn sys_access(path: u64, mode: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // POSIX: access(2) проверяет REAL id (а не effective); обход для root всё
-    // равно действует, но setuid-подобное повышение нельзя использовать, чтобы
-    // прощупать права, которых у процесса не будет после сброса. Сюда входит и
-    // право поиска в каталоге при обходе, поэтому walk получает real id, а не
-    // только финальную проверку прав.
     let creds = current_creds();
     // REAL-проекция, но с сохранением дополнительных групп: `setgroups(2)`
     // меняет общий набор, поэтому `access(2)` обязан видеть group-класс так же,
-    // как обычный путь прав.
     let real = creds.with_real_ids();
     // `access(2)` разыменовывает симлинки (висячая ссылка — ENOENT).
     let node = walk_as(&abs, true, real)?;
@@ -2905,12 +2409,6 @@ pub fn sys_access(path: u64, mode: u64) -> Result<u64, Errno> {
 }
 
 /// `memfd_create` (319): анонимный дескриптор файла в RAM.
-///
-/// Имя — только метка (`/memfd:<name>` для `/proc/.../fd` и отладки); имя в VFS
-/// не создаётся, как в Linux. `MFD_CLOEXEC` ставит FD_CLOEXEC;
-/// `MFD_ALLOW_SEALING` принимается (печати не реализованы, поэтому вызовы
-/// sealing не экспонируются); остальные флаги — `EINVAL`. Исполнение memfd не
-/// поддерживается, потому что `execve` разрешает путь VFS.
 pub fn sys_memfd_create(name: u64, flags: u64) -> Result<u64, Errno> {
     const MFD_CLOEXEC: u64 = 0x0001;
     const MFD_ALLOW_SEALING: u64 = 0x0002;
@@ -2936,13 +2434,6 @@ pub fn sys_memfd_create(name: u64, flags: u64) -> Result<u64, Errno> {
 }
 
 /// `mkdir` (83): создать каталог в смонтированном дереве VFS/ext2.
-/// CPython пробует его для каталогов pyc-кеша; ENOSYS терпелся, но давал
-/// предупреждение «unsupported syscall» при каждом старте интерпретатора.
-/// `rename` (82). В трейте VFS нет нативного rename, поэтому это эмуляция на
-/// уровне syscall: скопировать содержимое файла в целевой путь, затем удалить
-/// источник. Не атомарно (неважно для однопользовательского ядра) и только для
-/// файлов: переименование каталогов возвращает EACCES с WARN, чтобы будущая
-/// версия могла добавить настоящее переименование dirent в ext2.
 fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     const RENAME_NOREPLACE: u64 = 1;
     if flags & !RENAME_NOREPLACE != 0 {
@@ -2960,7 +2451,6 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     }
     // Источник разрешается обходчиком с проверкой креденшелов, причём конечный
     // компонент НЕ разыменовывается (rename действует на саму ссылку): обход
-    // требует `x` на каждом родителе, как и на стороне приёмника ниже.
     let node = walk(oldabs, false)?;
     if node.is_directory() {
         crate::warn!(
@@ -2975,7 +2465,6 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     }
     // Разрешить и авторизовать ОБА родительских каталога до любого побочного
     // эффекта: rename, отклонённый на стороне источника, не должен успеть
-    // создать или перезаписать приёмник.
     let (nparent, nname) = match newabs.rfind('/') {
         Some(0) => ("/", &newabs[1..]),
         Some(i) => (&newabs[..i], &newabs[i + 1..]),
@@ -2994,10 +2483,8 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     }
     // Родители приёмника разыменовывают ссылки (rename в каталог-симлинк
     // должен попасть в его цель); *источник* намеренно остаётся
-    // неразыменованным — см. замечание выше.
     let ndir = walk(nparent, true)?;
     // Sticky: заменяемая запись приёмника тоже защищена — чужой файл нельзя
-    // перезаписать rename'ом в /tmp (Linux проверяет may_delete и для target).
     let target_owner = walk(newabs, false).ok().map(|n| n.owner());
     check_dir_mutation_of(&ndir, target_owner)?;
     let odir = walk(oparent, true)?;
@@ -3005,13 +2492,6 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     // его владелец — тот, кого защищает sticky-бит исходного каталога.
     check_dir_mutation_of(&odir, Some(node.owner()))?;
     // Прочитать весь исходный файл.
-    //
-    // `i_size` контролируется образом и может быть разреженным обещанием на
-    // ~4 ГиБ при горстке блоков, поэтому копия ограничена и может отказать:
-    // `data.resize(i_size, 0)` раньше выделял заявленный размер одним махом и
-    // ронял ядро, а затем обходил файл блок за блоком. Файл выше предела
-    // отклоняется с ENOMEM (rename — эмуляция копированием; настоящее О(1)
-    // переименование dirent в ext2 не реализовано).
     const RENAME_COPY_MAX: u64 = 64 * 1024 * 1024;
     let size = node.size();
     if size > RENAME_COPY_MAX {
@@ -3026,7 +2506,6 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     let size = size as usize;
     let mut data = ::alloc::vec::Vec::new();
     // `try_reserve` отказывает вместо abort, когда аллокатор не может
-    // обслужить запрос — то же правило, которого ramfs уже держится для записи.
     data.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
     data.resize(size, 0u8);
     let mut off = 0usize;
@@ -3077,7 +2556,6 @@ pub fn sys_rename(oldpath: u64, newpath: u64) -> Result<u64, Errno> {
 }
 
 /// `renameat` (264): dirfd игнорируются (пути разрешаются относительно cwd,
-/// что в этом минимальном слое покрывает AT_FDCWD, как в openat).
 pub fn sys_renameat(
     _olddirfd: u64,
     oldpath: u64,
@@ -3110,7 +2588,6 @@ pub fn sys_mkdir(path: u64, mode: u64) -> Result<u64, Errno> {
         return Err(Errno::EEXIST); // "/" существует всегда
     }
     // Проверять через обходчик с креденшелами (а не сырым lookup VFS), чтобы
-    // отсутствие `x` у предка давало EACCES, а не попытку создания.
     if walk(trimmed, false).is_ok() {
         return Err(Errno::EEXIST);
     }
@@ -3134,7 +2611,6 @@ pub fn sys_mkdir(path: u64, mode: u64) -> Result<u64, Errno> {
         Errno::EIO
     })?;
     // Применить аргумент mode из `mkdir(2)` (урезанный umask) к inode, чтобы
-    // stat и проверки прав совпадали с первого же lookup.
     stamp_creation_owner(&created);
     let requested = if mode == 0 {
         0o777
@@ -3147,7 +2623,6 @@ pub fn sys_mkdir(path: u64, mode: u64) -> Result<u64, Errno> {
 
 /// `unlink` (87): удалить файл, не являющийся каталогом (git удаляет свои
 /// `*.lock` вокруг каждой записи конфига). Каталоги отклоняются с `EISDIR`, как
-/// unlink(2); удаление пустого каталога — дело rmdir.
 pub fn sys_unlink(path: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
@@ -3174,7 +2649,6 @@ pub fn sys_unlink(path: u64) -> Result<u64, Errno> {
 }
 
 /// `rmdir` (84): удалить пустой каталог. Не-каталоги отклоняются с `ENOTDIR`;
-/// непустой каталог падает в слое ext2 (`ENOTEMPTY`), как rmdir(2).
 pub fn sys_rmdir(path: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
@@ -3201,14 +2675,7 @@ pub fn sys_rmdir(path: u64) -> Result<u64, Errno> {
 }
 
 /// `chmod` (90): сменить биты прав файла.
-///
 /// Кто может: только root или владелец файла (`EPERM`). Биты пишутся в inode
-/// ext2 через [`VfsNode::set_mode`]; узлы без хранилища метаданных (`/dev`,
-/// `/proc`, ramfs) сохраняют прежнее переопределение на процесс, чтобы
-/// обработчики семейства `stat` всё равно сообщали запрошенный режим.
-/// Переопределение записывается и для ext2, потому что `stat_mode_for` смотрит
-/// в него первым (существующий userland ждёт старый дефолт 0755 для
-/// нетронутых файлов).
 pub fn sys_chmod(path: u64, mode: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
@@ -3220,10 +2687,7 @@ pub fn sys_chmod(path: u64, mode: u64) -> Result<u64, Errno> {
 }
 
 /// `fchmod` (91): `chmod` на открытом дескрипторе.
-///
 /// Дескриптор резолвится под локом реестра (с клонированием узла или пути
-/// каталога), а проверка/запись выполняются уже без него — запись в VFS может
-/// блокироваться на устройстве.
 pub fn sys_fchmod(fd: u64, mode: u64) -> Result<u64, Errno> {
     let node = fd_node(fd)?;
     check_chmod_allowed(&node)?;
@@ -3232,9 +2696,6 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> Result<u64, Errno> {
 }
 
 /// `fchmodat` (268): `chmod` относительно базы fd, с флагами.
-///
-/// Этот минимальный слой трактует любой `dirfd` как `AT_FDCWD` (абсолютный путь
-/// или относительно cwd), как `openat`/`newfstatat`; `AT_SYMLINK_NOFOLLOW`
 /// оставляет сам узел ссылки вместо разыменования. Остальные флаги — `EINVAL`.
 pub fn sys_fchmodat(dirfd: u64, path: u64, mode: u64, flags: u64) -> Result<u64, Errno> {
     let _ = dirfd; // эквивалент AT_FDCWD в этом минимальном compat-слое.
@@ -3251,11 +2712,7 @@ pub fn sys_fchmodat(dirfd: u64, path: u64, mode: u64, flags: u64) -> Result<u64,
 }
 
 /// `faccessat` (269): `access` относительно базы fd, с `AT_EACCESS`.
-///
-/// `dirfd` трактуется как `AT_FDCWD` (см. `sys_fchmodat`). Без `AT_EACCESS`
-/// проверка идёт по REAL id, как `access(2)`; с ним — по effective. С
 /// `AT_SYMLINK_NOFOLLOW` целью проверки становится конечная симлинк-ссылка;
-/// остальные флаги — `EINVAL`.
 pub fn sys_faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> Result<u64, Errno> {
     let _ = dirfd; // эквивалент AT_FDCWD в этом минимальном compat-слое.
     if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0 || mode & !0o7 != 0 {
@@ -3287,10 +2744,6 @@ pub fn sys_faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> Result<u64
 }
 
 /// `mkdirat` (258): `mkdir` с базой AT_FDCWD/dirfd.
-///
-/// `dirfd` в этом минимальном слое эквивалентен AT_FDCWD, как в
-/// `openat`/`newfstatat`; права на создание берутся из `mode` & umask в
-/// существующем пути `sys_mkdir`.
 pub fn sys_mkdirat(dirfd: u64, path: u64, mode: u64) -> Result<u64, Errno> {
     let _ = dirfd;
     sys_mkdir(path, mode)
@@ -3310,7 +2763,6 @@ pub fn sys_unlinkat(dirfd: u64, path: u64, flags: u64) -> Result<u64, Errno> {
 }
 
 /// `fchownat` (260): `chown` относительно AT_FDCWD/dirfd с учётом
-/// `AT_SYMLINK_NOFOLLOW` для конечного компонента.
 pub fn sys_fchownat(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> Result<u64, Errno> {
     let _ = dirfd;
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
@@ -3326,7 +2778,6 @@ pub fn sys_fchownat(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> Re
 
 /// `chown` (92): сменить владельца файла. Только root (`EPERM`); аргумент
 /// `(uid_t)-1` оставляет текущий id. Только inode ext2 умеют хранить владельца,
-/// поэтому синтетический узел отвечает `EPERM`, а не изображает запись.
 pub fn sys_chown(path: u64, uid: u64, gid: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
@@ -3346,12 +2797,7 @@ pub fn sys_fchown(fd: u64, uid: u64, gid: u64) -> Result<u64, Errno> {
 }
 
 /// Свести открытый дескриптор к узлу VFS для метаданных-операций вроде
-/// `fchmod`/`fchown`/`fstat`.
-///
-/// Дескриптор regular-файла несёт узел напрямую. Дескриптор каталога несёт
-/// только путь, под которым его открыли (снимок детей — для `getdents64`),
 /// поэтому он разрешается заново через обходчик ссылок после отпускания лока
-/// реестра. Любой другой вид дескриптора — `EINVAL`; отсутствующий — `EBADF`.
 fn fd_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
     enum Found {
         File(Arc<dyn VfsNode>),
@@ -3374,21 +2820,12 @@ fn fd_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
 }
 
 // AT_FDCWD остаётся упомянутым, чтобы намерение (работа с dir-fd) было
-// задокументировано, хотя абсолютные пути делают его инертным в этом слое.
 const _: u64 = AT_FDCWD;
 
 // ───────────────────── каталог / путь / fd (совместимость с Linux-бинами) ─────────────────────
 
 /// `getdents64` (217): сериализовать записи каталога из открытого fd каталога в
-/// буфер пользователя как упакованные `struct linux_dirent64`, сдвигая курсор
-/// дескриптора. Возвращает число записанных байт, `0` в конце каталога. `EBADF`
-/// для отсутствующего fd, `ENOTDIR` для не-каталога, `EINVAL`, если буфер меньше
-/// даже первой оставшейся записи.
-///
 /// Дети каталога сняты снимком при `open`, поэтому всё выполняется под локом
-/// `COMPAT_STATES` (без блокирующего вызова VFS), а курсор двигается через
-/// `get_mut`. `d_ino`/`d_off` каждой записи синтезируются (VFS не даёт номеров
-/// inode): `d_ino` — позиция ребёнка с 1, `d_off` — следующий курсор.
 pub fn sys_getdents64(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     check_user_ptr(buf, count)?;
 
@@ -3411,8 +2848,6 @@ pub fn sys_getdents64(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
                 }
                 let d_type = d_type_for(child.is_directory(), child.is_symlink());
                 // Настоящая идентичность, чтобы `readdir` и `stat` сходились
-                // (`ls -i`, `find`); прежний `index + 1` был позицией курсора,
-                // а не inode.
                 let d_ino = node_ino(child);
                 let d_off = (*index as i64) + 1;
                 let rec = encode_dirent64(d_ino, d_off, d_type, name);
@@ -3439,8 +2874,6 @@ pub fn sys_getdents64(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
 }
 
 /// `getcwd` (79): записать текущий рабочий каталог процесса (с NUL на конце)
-/// в буфер пользователя, вернув число записанных байт вместе с NUL.
-/// `ERANGE`, если буфер мал для пути с терминатором.
 pub fn sys_getcwd(buf: u64, size: u64) -> Result<u64, Errno> {
     let cwd = current_cwd();
     let bytes = cwd.as_bytes();
@@ -3459,8 +2892,6 @@ pub fn sys_getcwd(buf: u64, size: u64) -> Result<u64, Errno> {
 }
 
 /// `chdir` (80): разрешить `path` (относительно cwd, если относительный),
-/// убедиться, что это существующий каталог, и сделать его cwd процесса.
-/// `ENOENT`, если пути нет, `ENOTDIR`, если это не каталог.
 pub fn sys_chdir(path: u64) -> Result<u64, Errno> {
     let p = read_user_cstr(path)?;
     let abs = resolve_path(&p);
@@ -3470,15 +2901,12 @@ pub fn sys_chdir(path: u64) -> Result<u64, Errno> {
         return Err(Errno::ENOTDIR);
     }
     // Обход проверяет право поиска на родителях; `chdir(2)` дополнительно
-    // требует `x` на самом каталоге (POSIX), иначе процесс мог бы сделать
-    // непросматриваемый каталог своим cwd и читать относительные записи.
     check_node_access(&node, Access::Execute)?;
     compat::with_current_compat(|cs| cs.cwd = abs).ok_or(Errno::EBADF)?;
     Ok(0)
 }
 
 /// `fchdir` (81): сделать cwd процесса путь, под которым открыли дескриптор
-/// каталога. `EBADF` для отсутствующего fd, `ENOTDIR`, если fd — не каталог.
 pub fn sys_fchdir(fd: u64) -> Result<u64, Errno> {
     let resolved = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
         None => Err(Errno::EBADF),
@@ -3497,41 +2925,27 @@ pub fn sys_fchdir(fd: u64) -> Result<u64, Errno> {
 }
 
 /// `dup` (32): продублировать `oldfd` в наименьший свободный дескриптор и
-/// вернуть его. `EBADF`, если `oldfd` не открыт.
 pub fn sys_dup(oldfd: u64) -> Result<u64, Errno> {
     let r = compat::with_current_compat(|cs| cs.fds.dup(oldfd as u32))
         .unwrap_or(Err(Errno::EBADF))
         .map(|fd| fd as u64);
     // Nvim делает dup() своего stdio, прежде чем спрятать его за stderr;
-    // EBADF здесь означает, что fd 0/1 уже пропали к старту сервера.
     let _ = &r;
     r
 }
 
 /// Верхняя граница номеров дескрипторов (soft-лимит RLIMIT_NOFILE в Linux).
 /// `dup2`/`dup3` обязаны отвергать `newfd` на этой границе и выше, а не растить
-/// fd-таблицу до запрошенного индекса `(u32)`: враждебный или ошибочный
-/// `dup2(fd, 0x7FFFFFFF)` иначе попытался бы выделить ~8 миллиардов слотов и
-/// уронил ядро. `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)` применяет ту же границу к
-/// своему `arg` (минимальному дескриптору): эта ветка когда-то была пропущена,
-/// и `fcntl(fd, F_DUPFD, 0x2A000000)` вырастил таблицу до 704 МиБ, а паника
-/// аллокации остановила машину.
 pub const NOFILE_MAX: u64 = 1024;
 // Запасной предел уровня таблицы (`FdSlots::try_alloc`) и эта граница слоя
-// syscall должны совпадать, иначе один из двух слоёв станет мёртвым кодом.
 const _: () = assert!(NOFILE_MAX as usize == crate::task::fd_alloc::FD_TABLE_LIMIT);
 
 /// `dup2` (33): продублировать `oldfd` в явный дескриптор `newfd`, сначала
-/// закрыв то, что занимает `newfd`. Если `oldfd == newfd` и `oldfd` валиден, он
-/// возвращается без изменений (без закрытия); `EBADF`, если `oldfd` невалиден;
-/// `EBADF`, когда `newfd` не меньше `RLIMIT_NOFILE` (Linux проверяет границу
-/// как невалидный дескриптор; прежний `EINVAL` расходился с ABI).
 pub fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, Errno> {
     if newfd >= NOFILE_MAX {
         return Err(Errno::EBADF);
     }
     // Перепайка stdio при spawn — именно там потеря RPC-канала nvim была бы
-    // незаметна; dup2/dup3 достаточно редки, чтобы логировать каждый вызов.
 
     compat::with_current_compat(|cs| {
         // `oldfd` должен быть валиден в любом случае.
@@ -3549,8 +2963,6 @@ pub fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, Errno> {
 }
 
 /// `dup3` (292): как `dup2`, но `oldfd == newfd` — ошибка (`EINVAL`), а
-/// единственный принимаемый флаг — `O_CLOEXEC` (здесь игнорируется). `EBADF`,
-/// если `oldfd` невалиден.
 pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> Result<u64, Errno> {
     if newfd >= NOFILE_MAX {
         return Err(Errno::EBADF);
@@ -3581,15 +2993,8 @@ const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 
 /// `fcntl` (72): подмножество управления дескрипторами.
-///   * `F_DUPFD` → продублировать `fd` в наименьший свободный дескриптор `>= arg`.
-///   * `F_DUPFD_CLOEXEC` → то же плюс пометить дубликат close-on-exec.
-///   * `F_GETFD`/`F_SETFD` → FD_CLOEXEC отслеживается по-настоящему
 ///     (libuv помечает им свой fork-error pipe, и execve обязан его вычищать).
-///   * `F_GETFL` → O_RDWR плюс O_NONBLOCK, если дескриптор неблокирующий.
-///   * `F_SETFL` → O_NONBLOCK реально применяется к pipe, сокетам и
 ///     слушателям (libuv читает до EAGAIN, так что это обязано работать);
-///     остальные флаги принимаются и игнорируются.
-///   * всё остальное → `EINVAL`.
 pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
     // Дочерняя инициализация libuv переставляет stdio-дескрипторы через F_DUPFD.
     if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {}
@@ -3597,10 +3002,6 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             // `arg` — выбранный вызывающим минимальный номер дескриптора.
-            // Linux отвергает отрицательный аргумент или `>= RLIMIT_NOFILE`
-            // с EINVAL; отвергаем здесь — по полному u64, до усечения к u32, —
-            // чтобы fd-таблицу вообще никогда не просили вырасти до индекса
-            // атакующего.
             if arg >= NOFILE_MAX {
                 return Err(Errno::EINVAL);
             }
@@ -3685,14 +3086,8 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
 
 /// `readlink` (89): скопировать цель символической ссылки по `path` в буфер
 /// пользователя (контракт `docs/EXT2-LINKS.md` §4.2).
-///
-/// NUL-терминатор не пишется, результат урезается до `bufsiz`; конечный
-/// компонент **не** разыменовывается (в этом смысл вызова), промежуточные —
-/// разыменовываются. `ENOENT` для отсутствующего пути, `EINVAL` для узла, не
 /// являющегося ссылкой, *и* для `bufsiz == 0` (Linux сначала проверяет размер).
 /// `/proc/self/exe` теперь обычный узел-ссылка (контракт `docs/procfs.md` §5.4),
-/// поэтому `uv_exepath` из libuv — progpath nvim — работает через тот же путь,
-/// что и любая другая ссылка.
 pub fn sys_readlink(path: u64, buf: u64, bufsiz: u64) -> Result<u64, Errno> {
     if bufsiz == 0 {
         return Err(Errno::EINVAL);
@@ -3712,21 +3107,16 @@ pub fn sys_readlink(path: u64, buf: u64, bufsiz: u64) -> Result<u64, Errno> {
 }
 
 /// `readlinkat` (267): как `readlink`; dirfd игнорируется (пути разрешаются
-/// абсолютно / относительно cwd).
 pub fn sys_readlinkat(_dirfd: u64, path: u64, buf: u64, bufsiz: u64) -> Result<u64, Errno> {
     sys_readlink(path, buf, bufsiz)
 }
 
 /// `pread64` (17): прочитать до `count` байт из `fd` по абсолютному `offset`,
-/// НЕ сдвигая собственное смещение дескриптора. `EBADF` для отсутствующего fd;
-/// `ESPIPE` для неищущегося потока (консоль/stdin); `EISDIR` для каталога.
 pub fn sys_pread64(fd: u64, buf: u64, count: u64, offset: u64) -> Result<u64, Errno> {
     if count > COUNT_MAX {
         return Err(Errno::EINVAL);
     }
     // Как у `read(2)`: копируется `min(count, size - offset)`, поэтому требовать
-    // PRESENT/права на всём `count` нельзя — диапазон проверяется здесь, а
-    // приёмник подпирается и проверяется на фактическую длину копии ниже.
     check_user_ptr_bounds(buf, count)?;
     match resolve_fd(fd as u32) {
         None => Err(Errno::EBADF),
@@ -3749,13 +3139,10 @@ pub fn sys_pread64(fd: u64, buf: u64, count: u64, offset: u64) -> Result<u64, Er
                 return Ok(0);
             }
             // Подпереть приёмник ДО чтения: копируется ровно `copied` =
-            // min(count, size - offset), поэтому EFAULT приходит на реально
-            // недоступном диапазоне, а не на всём `count`.
             super::mem_sys::populate_user_out(buf, copied)?;
             let mut kbuf = try_user_buf(copied)?;
             let n = node.read(offset, &mut kbuf).map_err(|e| {
                 // Настоящая ошибка чтения VFS/ext2 — не «неверный аргумент»:
-                // сообщаем EIO и логируем, что именно сломалось.
                 crate::error!(
                     "[linux] file read failed: {:?} ino={} off={} len={}",
                     e,
@@ -3773,15 +3160,11 @@ pub fn sys_pread64(fd: u64, buf: u64, count: u64, offset: u64) -> Result<u64, Er
 }
 
 /// `pwrite64` (18): записать `count` байт в `fd` по абсолютному `offset`, НЕ
-/// сдвигая собственное смещение дескриптора. Запись в консоль игнорирует
-/// смещение и выводит в консоль; `ESPIPE` для stdin; `EISDIR` для каталога;
-/// `EBADF` для отсутствующего fd.
 pub fn sys_pwrite64(fd: u64, buf: u64, count: u64, offset: u64) -> Result<u64, Errno> {
     if count > COUNT_MAX {
         return Err(Errno::EINVAL);
     }
     // Та же входная сторона, что у `write(2)`: подпереть ленивый источник и
-    // лишь затем проверять присутствие/права.
     super::mem_sys::populate_user_in(buf, count)?;
     check_user_ptr(buf, count)?;
     match resolve_fd(fd as u32) {
@@ -3832,20 +3215,9 @@ struct LinuxStatfs {
 const EXT2_SUPER_MAGIC: i64 = 0xEF53;
 
 /// Магия ramfs (`RAMFS_MAGIC` в Linux): псевдо-ФС, у которой нет блочной
-/// ёмкости. Сообщается в `f_type` для узлов без [`vfs::FsStat`] (`/dev`,
-/// `/proc`, ramfs `/tmp`), чтобы `statfs` не выдавал их за ext2.
 const RAMFS_MAGIC: i64 = 0x858458F6;
 
 /// Собрать снимок `statfs`. Если ФС узла сообщает ёмкость (`vfs::FsStat`, ext2),
-/// используются реальные счётчики блоков/inode.
-///
-/// Для псевдо-ФС (`fs == None`) ёмкости нет: ветка отдаёт `RAMFS_MAGIC` и нули.
-/// Раньше здесь стояли счётчики кадров PMM, и `statfs` показывал **RAM как
-/// ёмкость диска**: `fastfetch` на образе в 256 МиБ печатал `Disk (/) 6.00 GiB`
-/// (равно объёму памяти QEMU), а `df /tmp` — гигабайты, которых у ramfs нет.
-/// Гостевой `/` резолвится в корень ext2 (`resolve_path`), поэтому реальную
-/// ёмкость диска отдаёт ветка `Some`; нули здесь — честное «учёта ёмкости нет»,
-/// а не выдуманный размер.
 fn build_statfs_for(fs: Option<vfs::FsStat>) -> LinuxStatfs {
     match fs {
         Some(fs) => LinuxStatfs {
@@ -3893,14 +3265,7 @@ fn write_statfs(buf: u64, fs: Option<vfs::FsStat>) -> Result<(), Errno> {
 
 /// `statfs` (137): заполнить пользовательский `struct statfs` реальной ёмкостью
 /// смонтированной ФС, когда она доступна (путь обязан существовать, иначе
-/// `ENOENT`). Возвращает 0.
-/// `mount(2)` (nr 165): Phase 1 — только `mount("usb0p1", "/usb0p1", "ext2", 0, 0)`.
-///
 /// Точка монтирования обязана быть ровно `"/" + source`: `vfs::mount_at`
-/// поддерживает односоставные точки, а uevent несёт `mount[16]` (≤15 символов +
-/// NUL). Более длинное имя — `ENAMETOOLONG` и лог `bad_mount`, без усечения.
-/// Root-only: policy (какой том монтировать) живёт в userspace-композиторе;
-/// ядро не решает это по содержимому на hotplug.
 pub fn sys_mount(
     source: u64,
     target: u64,
@@ -3913,7 +3278,6 @@ pub fn sys_mount(
     }
     if mountflags != 0 {
         // MS_RDONLY/MS_REMOUNT и прочее — future; молча игнорировать флаг
-        // значит пообещать ro-режим, которого нет.
         return Err(Errno::EINVAL);
     }
     if filesystemtype == 0 {
@@ -3954,11 +3318,6 @@ pub fn sys_mount(
 }
 
 /// `umount2(2)` (nr 166): `flags` — 0 или `MNT_FORCE` (1).
-///
-/// На живом томе при открытых fd — `EBUSY`; `MNT_FORCE` на живом — `EINVAL`
-/// (принудительный отрыв живой ФС запрещён). Ошибка flush оставляет том
-/// смонтированным. На dead-томе detach происходит в обоих случаях, но без
-/// `MNT_FORCE` возвращается `EIO`: `unclean` не выдаётся за clean.
 pub fn sys_umount2(target: u64, flags: u64) -> Result<u64, Errno> {
     const MNT_FORCE: u64 = 1;
     if !current_creds().is_root() {
@@ -4040,8 +3399,6 @@ fn poll_revents(fd: i32, events: i16) -> i16 {
         None => POLLNVAL,
         Some(Resolved::InetTcp(_)) => {
             // Консервативно: подключённый сокет всегда считается доступным для
-            // записи и для чтения-при-наличии-данных; event loop curl всё равно
-            // перепроверяет через recv/send.
             events & (POLLIN | POLLOUT)
         }
         Some(Resolved::InetUdp(_)) => events & (POLLIN | POLLOUT),
@@ -4129,13 +3486,7 @@ fn poll_revents(fd: i32, events: i16) -> i16 {
     }
 }
 /// Опубликовать ядерную копию массива pollfd в пользовательский указатель,
-/// предварительно проверив диапазон заново.
-///
 /// ПОЧЕМУ: `poll`/`ppoll` могут блокироваться на неограниченное время; массив
-/// проверялся один раз на входе. Поток-сосед по `CLONE_VM` может munmap или
-/// mprotect эту страницу, пока вызов вытеснен, а устаревшая запись из ring 0
-/// даёт #PF режима ядра, который обработчик превращает в остановку машины.
-/// Повторная проверка прямо перед записью превращает этот класс в `-EFAULT`.
 fn publish_pollfds(fds: u64, bytes: u64, kfds: &[u8]) -> Result<(), Errno> {
     check_user_ptr_writable(fds, bytes)?;
     copy_out(fds, kfds)
@@ -4149,12 +3500,6 @@ pub fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<u64, Errno> {
     let bytes = nfds.checked_mul(SZ).ok_or(Errno::EINVAL)?;
     check_user_ptr(fds, bytes)?;
     // Массив pollfd — память пользователя, и каждая итерация ожидания раньше
-    // заново разыменовывала его после `yield_current()`. Брать приватную
-    // ядерную копию один раз (проверенную непосредственно выше, без уступки
-    // CPU между проверкой и копией), вести всё ожидание по копии и публиковать
-    // её только через `publish_pollfds`, который заново проверяет приёмник.
-    // Буфер, размонтированный во время ожидания, теперь даёт `-EFAULT`, а не
-    // падение в ring 0 с остановкой машины.
     let mut kfds = copy_in(fds, bytes)?;
     let ms = timeout as i64;
     let deadline = if ms < 0 {
@@ -4164,10 +3509,8 @@ pub fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<u64, Errno> {
     };
     loop {
         // Проверка живости после каждой уступки CPU (и до первого сканирования):
-        // ядерная копия выше делает само ожидание безопасным от падений, но
         // syscall не должен блокироваться на буфере, которым вызывающий уже не
         // владеет. Диапазон, снятый соседним потоком, — это -EFAULT, точно как
-        // проверка на входе, а не вечное ожидание.
         check_user_ptr(fds, bytes)?;
         let mut ready = 0;
         for i in 0..nfds {
@@ -4188,7 +3531,6 @@ pub fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<u64, Errno> {
         if let Some(end) = deadline {
             if crate::task::scheduler::ticks() >= end {
                 // Таймаут: Linux оставляет все поля revents нулевыми — именно это
-                // и записало в ядерную копию сканирование выше.
                 publish_pollfds(fds, bytes, &kfds)?;
                 return Ok(0);
             }
@@ -4200,13 +3542,6 @@ pub fn sys_poll(fds: u64, nfds: u64, timeout: u64) -> Result<u64, Errno> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Минимальные select/pselect6/ppoll (nr 23/270/271). GNU readline (его грузит
-// REPL CPython, раз установлен libreadline) ждёт stdin через pselect6 перед
-// каждым байтом; ENOSYS оставлял её крутиться сразу после первого приглашения
-// `>>>`. stdin cooked-tty всегда сообщается читаемым — следующий read(2) всё
-// равно блокируется построчно, а остаток отдаётся из STDIN_PENDING по байту за
-// чтение.
 // ---------------------------------------------------------------------------
 const FDSET_WORDS: usize = 16; // 1024 fd, как FD_SETSIZE
 
@@ -4265,7 +3600,6 @@ fn load_fdset(ptr: u64, nfds: u64) -> Result<[u64; FDSET_WORDS], Errno> {
 }
 
 /// Записать один результирующий fdset по указателю, который УЖЕ проверен
-/// [`store_fdsets`] (вызывающий проверяет все три до записи любого из них).
 fn store_fdset(ptr: u64, nfds: u64, set: &[u64; FDSET_WORDS]) {
     if ptr == 0 {
         return;
@@ -4277,14 +3611,7 @@ fn store_fdset(ptr: u64, nfds: u64, set: &[u64; FDSET_WORDS]) {
 }
 
 /// Опубликовать три результирующих fdset `select(2)`, заново проверив каждый
-/// ненулевой приёмник ДО записи любого из них.
-///
 /// ПОЧЕМУ: `select`/`pselect6` блокируются на неограниченное время, уступая
-/// CPU через `yield_current()`. Fdsets проверялись один раз на входе, а соседний
-/// поток по `CLONE_VM` может munmap один из них, пока вызов вытеснен — такая
-/// устаревшая запись из ring 0 даёт #PF режима ядра и останавливает машину.
-/// Проверка всех трёх заранее означает, что исчезнувший буфер даёт `-EFAULT`, и
-/// ни один частичный результат не попадёт в уцелевшие наборы.
 fn check_fdsets_out(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64) -> Result<(), Errno> {
     let bytes = ((nfds + 63) / 64) * 8;
     for ptr in [readfds, writefds, exceptfds] {
@@ -4331,9 +3658,7 @@ fn do_select(
     };
     loop {
         // Проверка живости после каждой уступки CPU: цикл работает с ядерными
-        // копиями, загруженными выше, поэтому сосед, размонтировавший выходной
         // fdset, обязан превратиться в -EFAULT на следующей итерации, а не в
-        // бесконечное ожидание.
         check_fdsets_out(nfds, readfds, writefds, exceptfds)?;
         let mut got_r = [0u64; FDSET_WORDS];
         let mut got_w = [0u64; FDSET_WORDS];
@@ -4355,7 +3680,6 @@ fn do_select(
         };
         if ready != 0 || timed_out {
             // Перепроверить выходы после (возможно, долгого) ожидания выше —
-            // см. `store_fdsets`.
             store_fdsets(nfds, readfds, writefds, exceptfds, &got_r, &got_w)?;
             return Ok(ready);
         }
@@ -4367,7 +3691,6 @@ fn do_select(
 }
 
 /// `pselect6` (270): таймаут — `struct timespec`; sigmask игнорируется
-/// (маска на время ожидания не применяется).
 pub fn sys_pselect6(
     nfds: u64,
     readfds: u64,
@@ -4428,9 +3751,6 @@ const SOCK_NONBLOCK: u64 = 0x800;
 const SOCK_CLOEXEC: u64 = 0x80000;
 
 /// `socketpair` (53): только AF_UNIX/SOCK_STREAM — канал, который libuv строит
-/// для msgpack-rpc-сервера `nvim --embed`, dup2'нутый на stdio ребёнка. Опирается
-/// на две перекрёстно связанные ядерные байтовые очереди (FdTable::socketpair),
-/// поэтому оба дескриптора читаемы и записываемы.
 pub fn sys_socketpair(domain: u64, sock_type: u64, protocol: u64, sv: u64) -> Result<u64, Errno> {
     if domain != AF_UNIX || protocol != 0 {
         return Err(Errno::EINVAL);
@@ -4462,8 +3782,6 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 const STATX_SIZE_BYTES: u64 = 256;
 
 /// Заполнить обнулённый `struct statx` (256 байт) базовыми полями, которые
-/// отслеживает pagh. Метки времени остаются нулевыми — старый путь `stat`
-/// сообщает те же.
 fn write_statx(buf: u64, size: u64, mode: u32, ino: u64) {
     // SAFETY: вызывающий проверил `buf` на STATX_SIZE_BYTES.
     unsafe {
@@ -4480,11 +3798,6 @@ fn write_statx(buf: u64, size: u64, mode: u32, ino: u64) {
 }
 
 /// `statx` (332): переводится на существующую обвязку stat. Поддерживает
-/// обычный поиск по пути (абсолютному или относительно cwd; любой dirfd
-/// трактуется как AT_FDCWD, как в `openat`) и fd-форму `AT_EMPTY_PATH`, которую
-/// glibc использует для запросов в стиле fstat. `uv_fs_fstat` из libuv сначала
-/// пробует statx и откатывается только при чистом ENOSYS от диспетчера —
-/// которого ему больше не нужно.
 pub fn sys_statx(dirfd: u64, path: u64, flags: u64, _mask: u64, buf: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(buf, STATX_SIZE_BYTES)?;
     let p = read_user_cstr(path)?;

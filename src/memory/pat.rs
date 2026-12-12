@@ -1,38 +1,4 @@
 //! PAT (Page Attribute Table) и write-combined (WC) политика для MMIO.
-//!
-//! Модуль намеренно `core`-only: `host-tests` подключает его через `#[path]`,
-//! поэтому кодирование `IA32_PAT`, разбор CPUID-бита и композиция PTE-флагов
-//! проверяются на хосте ровно по тому исходнику, который компилирует ядро.
-//! Привилегированная половина (CPUID + `rdmsr`/`wrmsr`) живёт в
-//! [`crate::arch::x86_64::pat`] и только вызывает чистые функции отсюда.
-//!
-//! ## Зачем WC
-//!
-//! `/dev/fb0` — физический scanout, не RAM под управлением PMM. Раньше его
-//! листья отображались `NO_CACHE|WRITE_THROUGH`: каждый пиксель композитора
-//! уходил отдельной MMIO-записью (read-modify-write в памяти устройства), и
-//! полный кадр 1280×800 стоил десятки миллионов циклов. Write-combining
-//! разрешает CPU сливать соседние записи в одну пачку, не давая при этом
-//! читать из буфера: для потоковой отрисовки (fill/copy) это правильная
-//! политика, а `WRITE_THROUGH`/`NO_CACHE` нужны только для регистров
-//! устройств, где важна каждая отдельная транзакция.
-//!
-//! ## Индекс PAT для 4 КиБ страницы
-//!
-//! У листа 4 КиБ политика выбирается тремя битами: `PAT << 2 | PWT << 1 |
-//! PCD` (см. Intel SDM Vol. 3A, Table 11-11). `PageTableFlags` называет бит 7
-//! `HUGE_PAGE` — это верно только для листьев 2 МиБ/1 ГиБ; в 4 КиБ PTE тот же
-//! бит и есть PAT. WC — это `PAT=1, PWT=0, PCD=0`, то есть **entry 4**
-//! `IA32_PAT`. Поэтому WC-лист несёт только [`PTE_PAT`] и не несёт
-//! `NO_CACHE`/`WRITE_THROUGH`.
-//!
-//! ## Fallback
-//!
-//! Если CPUID leaf 1 EDX bit 16 не выставлен, PAT-атрибут в PTE игнорируется
-//! (или CPU его не поддерживает), и WC недостижим. Тогда `/dev/fb0` остаётся
-//! на точной прежней паре `NO_CACHE|WRITE_THROUGH` — корректность сохраняется,
-//! теряется только скорость записи. Решение фиксируется один раз на boot в
-//! [`set_supported`], чтобы mmap/mprotect не могли разойтись.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -71,12 +37,6 @@ pub const PA_UC: u64 = 0x00;
 pub const PA_WC: u64 = 0x01;
 
 /// Записи `IA32_PAT`, которые ядро программирует: 4 и 5 = WC.
-///
-/// Entry 4 — та, которую выбирает WC-лист (`PAT=1, PCD=PWT=0`). Entry 5
-/// (`PAT=1, PCD=1`) ставится в WC по той же политике из спецификации
-/// desktop-render §2 A1, чтобы обе «некешируемые» записи PAT не оставляли
-/// дыру UC для будущих пользователей; остальные записи (0–3, 6, 7) не
-/// трогаются.
 pub const WC_PAT_ENTRIES: [(u32, u64); 2] = [(4, PA_WC), (5, PA_WC)];
 
 /// Кэш-биты WC-листа: только PAT (PCD=PWT=0), без `NO_CACHE`/`WRITE_THROUGH`.
@@ -86,18 +46,11 @@ pub const WC_CACHE_BITS: u64 = PTE_PAT;
 pub const FALLBACK_CACHE_BITS: u64 = PTE_NO_CACHE | PTE_WRITE_THROUGH;
 
 /// Поддерживает ли CPU PAT (по `CPUID.1:EDX[16]`).
-///
-/// Чистая функция: CPUID читает `arch::x86_64::pat`, а host-тесты передают
-/// произвольное значение EDX.
 pub fn cpuid_supports_pat(edx: u32) -> bool {
     edx & CPUID_PAT_BIT != 0
 }
 
 /// Значение `IA32_PAT` с WC в записях 4 и 5 и **сохранёнными** остальными.
-///
-/// Вызывающий передаёт текущее значение MSR; функция не читает железо и не
-/// зависит от глобального состояния, поэтому host-тесты доказывают, что ни
-/// одна чужая запись не меняется.
 pub fn pat_msr_value(current: u64) -> u64 {
     let mut value = current;
     for (index, pa) in WC_PAT_ENTRIES {
@@ -108,20 +61,11 @@ pub fn pat_msr_value(current: u64) -> u64 {
 }
 
 /// Листовые флаги WC-отображения `/dev/fb0`.
-///
-/// Композиция повторяет спецификацию desktop-render §2 A2:
-/// `PRESENT | WRITABLE | USER_ACCESSIBLE | MMIO_BIT | PAT(bit 7) | NX`, без
-/// `NO_CACHE`/`WRITE_THROUGH`. `writable`/`nx` берутся из `prot` вызывающего
-/// (`mmap(PROT_READ)` остаётся read-only — валидация прав не меняется).
 pub fn wc_pte_flags(writable: bool, nx: bool) -> u64 {
     base_pte_flags(writable, nx) | PTE_MMIO | WC_CACHE_BITS
 }
 
 /// Листовые флаги fallback-отображения `/dev/fb0` (PAT отсутствует).
-///
-/// Это точная прежняя композиция `leaf_flags | MMIO_BIT | NO_CACHE |
-/// WRITE_THROUGH`, вынесенная в чистую функцию, чтобы fallback нельзя было
-/// «улучшить» случайно.
 pub fn fallback_pte_flags(writable: bool, nx: bool) -> u64 {
     base_pte_flags(writable, nx) | PTE_MMIO | FALLBACK_CACHE_BITS
 }
@@ -136,15 +80,6 @@ pub fn fb0_pte_flags(writable: bool, nx: bool, wc_supported: bool) -> u64 {
 }
 
 /// Кэш-биты, которые `mprotect` обязан сохранить на MMIO-листе.
-///
-/// `mprotect` меняет только права (`PROT_*`), но не тип памяти. Раньше он
-/// безусловно возвращал `NO_CACHE|WRITE_THROUGH`, из-за чего первый же
-/// `mprotect` на fb-регионе тихо отменял WC. Функция читает кэш-атрибут из
-/// самого листа:
-///
-/// * уже WC (`PAT`) — остаётся WC, даже если рядом окажется странная пара;
-/// * старая fallback-пара — остаётся fallback;
-/// * кэш-битов нет (лист создан не нами) — применяется текущая политика.
 pub fn mmio_cache_bits_from(old_bits: u64, wc_supported: bool) -> u64 {
     let old_cache = old_bits & (PTE_PAT | PTE_NO_CACHE | PTE_WRITE_THROUGH);
     if old_cache & PTE_PAT != 0 {
@@ -174,8 +109,6 @@ fn base_pte_flags(writable: bool, nx: bool) -> u64 {
 static WC_SUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Зафиксировать результат boot-детекта PAT. Вызывается ровно один раз из
-/// [`crate::arch::x86_64::pat::init`]; до этого WC считается недоступным, чтобы
-/// любое преждевременное отображение получило безопасный fallback.
 pub fn set_supported(supported: bool) {
     WC_SUPPORTED.store(supported, Ordering::Relaxed);
 }
@@ -201,7 +134,6 @@ mod tests {
     #[test]
     fn pat_msr_value_sets_wc_entries_and_preserves_the_rest() {
         // Reset-value Intel SDM: PA0=WB, PA1=WT, PA2=UC-, PA3=UC,
-        // PA4=WB, PA5=WT, PA6=UC-, PA7=UC.
         let reset: u64 = 0x0007_0406_0007_0406;
         let v = pat_msr_value(reset);
         for i in 0..8u32 {
@@ -310,8 +242,6 @@ mod tests {
     #[test]
     fn wc_supported_defaults_to_false() {
         // Тесты процесса делят глобальное состояние; проверяем безопасное
-        // значение по умолчанию, не полагаясь на порядок запуска остальных
-        // тестов (они не зовут set_supported).
         set_supported(false);
         assert!(!wc_supported());
         set_supported(true);

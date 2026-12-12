@@ -1,28 +1,4 @@
 //! `ppkg install` progress model and renderers — **pure** (`core` + `alloc` only).
-//!
-//! This is the deterministic half of the package-manager progress UI (the
-//! effectful console driver lives in [`super::progress`]). It is host-included by
-//! `host-tests`, so every visual rule — bar fill, unknown-total animation
-//! position, percent/speed/size/ETA widgets, the ANSI repaint sequence and the
-//! non-interactive fallback — is pinned by deterministic snapshot tests rather
-//! than by watching a screen.
-//!
-//! ## Behaviour (the DNF-style reference, behaviour only)
-//!
-//! * Known total: `[====    ]` — `=` cells proportional to `done/total`, real
-//!   percent, speed, size and ETA.
-//! * Unknown total: the bar carries an animated `<=>` marker whose position is
-//!   `(elapsed_ms / 500) % (inner_width - 4)` and the percent reads `???%`.
-//! * Multi-line frames are redrawn at most every 100 ms (10 FPS); a completed
-//!   package bar is printed once and then removed from the live frame; the total
-//!   bar is drawn after a divider.
-//! * ANSI consoles repaint with `ESC[<n>A` + `\r` + `ESC[K` per line and hide/show
-//!   the cursor; a dumb console (the Pagh framebuffer has no cursor addressing)
-//!   degrades to one live line redrawn with `\r` plus plain completed lines; a
-//!   non-interactive/serial capture gets plain lines only.
-//!
-//! Nothing here emits bytes itself: [`AnsiEmitter`]/[`CrEmitter`] return the
-//! exact string a driver should write, which is what makes them testable.
 #![allow(dead_code)]
 
 use alloc::format;
@@ -35,7 +11,6 @@ pub enum ProgressMode {
     /// ANSI/VT100: multi-line frames, cursor hide/show, `ESC[nA\rESC[K` clearing.
     Ansi,
     /// Dumb console with `\r` but no cursor addressing: one live line, completed
-    /// bars printed once. This is the Pagh framebuffer/VT interactive mode.
     CarriageReturn,
     /// Non-interactive console, serial capture or `--quiet`: plain phase lines.
     Plain,
@@ -101,11 +76,6 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 /// A known-total bar of exactly `width` cells: `[====    ]`.
-///
-/// `width` includes the two brackets; an all-complete bar is `[==========]` and a
-/// zero-progress bar is enclosed spaces. `total == 0` renders as zero progress so
-/// callers cannot divide by zero (that is the unknown-total case — use
-/// [`unknown_bar`] instead).
 pub fn known_bar(width: usize, done: u64, total: u64) -> String {
     let width = width.max(4);
     let inner = width - 2;
@@ -124,9 +94,6 @@ pub fn known_bar(width: usize, done: u64, total: u64) -> String {
 }
 
 /// Where the animated `<=>` marker starts for an unknown total.
-///
-/// `(elapsed_ms / 500) % (inner_width - 4)`, exactly the reference rule; widths
-/// too small to hold the marker clamp to 0.
 pub fn unknown_marker_pos(inner_width: usize, elapsed_ms: u64) -> usize {
     if inner_width <= 4 {
         0
@@ -166,15 +133,11 @@ pub fn percent_field(done: u64, total: u64, known: bool) -> String {
 }
 
 /// `(speed, eta)` for a known byte total over `elapsed_ms`.
-///
-/// Speed is the average completed-bytes rate (`1.2 MiB/s`); ETA is the remaining
-/// time at that rate as `mm:ss` (or `--:--` while the rate is unknown/zero).
 pub fn speed_and_eta(done: u64, total: u64, elapsed_ms: u64) -> (String, String) {
     if elapsed_ms == 0 || done == 0 {
         return (String::from("--.-- MiB/s"), String::from("--:--"));
     }
     // Integer-only: the kernel has no floating-point context. bytes/s and the
-    // remaining time are both exact enough at u128 width.
     let bytes_per_second =
         ((done as u128 * 1000) / elapsed_ms as u128).min(u64::MAX as u128) as u64;
     let speed_txt = format!("{}/s", human_bytes(bytes_per_second));
@@ -319,9 +282,6 @@ impl ProgressModel {
     }
 
     /// The live frame lines: the active package bar, a divider and the total bar.
-    ///
-    /// Empty in [`ProgressMode::Plain`] (the caller prints plain phase lines via
-    /// [`plain_phase_line`] and [`plain_plan_line`] instead).
     pub fn frame(&self, now_ms: u64) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         if self.mode == ProgressMode::Plain {
@@ -387,7 +347,6 @@ impl ProgressModel {
 }
 
 /// Size hint shown during the unknown phases: the declared `.deb` size for
-/// download/verify, or the unpacked bytes known so far while the plan is built.
 fn phase_size_hint(bar: &PackageBar) -> String {
     match bar.phase {
         Phase::Download | Phase::Verify => human_bytes(bar.size),
@@ -403,11 +362,6 @@ fn phase_size_hint(bar: &PackageBar) -> String {
 
 impl ProgressModel {
     /// The single live line used by [`ProgressMode::CarriageReturn`]: the active
-    /// package bar plus a compact total summary, sized for an 80-column console.
-    ///
-    /// The Pagh framebuffer console has no cursor addressing, so it cannot repaint
-    /// a stable multi-line block; one line redrawn with `\r` is the honest
-    /// degradation, and completed packages are printed once above it.
     pub fn cr_line(&self, now_ms: u64) -> String {
         let elapsed = now_ms.saturating_sub(self.started_ms);
         let active = self.active.and_then(|i| self.packages.get(i));
@@ -450,8 +404,6 @@ pub fn plain_plan_line(count: usize, total_bytes: u64) -> String {
 }
 
 /// The plain (non-interactive) phase line: emitted only for the long unpack phase
-/// (download already prints the transport's single-line bar, and `ppkg` logs its
-/// own `Get`/`Unpacked` lines everywhere).
 pub fn plain_phase_line(pkg: &str, phase: Phase, size: u64) -> Option<String> {
     match phase {
         Phase::Unpack => Some(format!("ppkg: unpacking {} ({})", pkg, human_bytes(size))),
@@ -489,8 +441,6 @@ impl AnsiEmitter {
     }
 
     /// Render one frame: move up over the previous frame, clear and replace each
-    /// line. A shorter new frame is padded with cleared lines so the cursor ends
-    /// up below exactly `max(previous, new)` lines.
     pub fn frame(&mut self, lines: &[String]) -> String {
         let mut out = String::new();
         let prev = self.prev_lines;
@@ -511,7 +461,6 @@ impl AnsiEmitter {
     }
 
     /// End a live session: clear the frame, print `final_lines` once, show the
-    /// cursor (`ESC[?25h`).
     pub fn finish(&mut self, final_lines: &[String]) -> String {
         let mut out = String::new();
         if self.prev_lines > 0 {
@@ -534,8 +483,6 @@ impl AnsiEmitter {
 }
 
 /// Carriage-return single-line repainter for consoles without cursor addressing
-/// (the Pagh framebuffer): completed bars are printed once, the live bar is
-/// redrawn in place with `\r` and padded so a shorter frame erases the old one.
 #[derive(Clone, Debug, Default)]
 pub struct CrEmitter {
     /// Visible width of the currently drawn live line.

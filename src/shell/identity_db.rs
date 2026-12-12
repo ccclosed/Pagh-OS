@@ -1,14 +1,5 @@
 //! Чистый разбор `/etc/passwd` и `/etc/group` для shell-команд `id`/`groups`.
-//!
-//! Модуль `core`+`alloc`-only и не знает VFS: файлы читает
-//! [`super::identity`], а этот файл — разбор строк и групповые запросы. Так
-//! host-свойства исполняют ровно тот исходник, который компилирует ядро
-//! (философия тестирования в `AGENTS.md`), а in-QEMU selftest может звать те же
-//! функции без VFS.
-//!
 //! Контракт фазы 1 — **минимум**: только passwd- и group-файлы, никаких
-//! `shadow`/`gshadow`, NIS (`+`/`-` строки) и `getgrouplist(3)` с LDAP. Строки,
-//! которые не разбираются как 7-польный passwd или 4-польный group, молча
 //! пропускаются: boot не должен падать из-за одной кривой строки.
 #![allow(dead_code)]
 
@@ -16,9 +7,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Одна запись `/etc/passwd`: `name:passwd:uid:gid:gecos:home:shell`.
-///
-/// Поле `passwd` не хранится: паролей в фазе 1 нет, а тащить хэш в shell
-/// незачем.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserEntry {
     pub name: String,
@@ -40,11 +28,6 @@ pub struct GroupEntry {
 }
 
 /// Разобрать `/etc/passwd`.
-///
-/// Комментарии (`#`) и NIS-строки (`+`/`-`) пропускаются; строки не с семью
-/// полями, с пустым именем, с нечисловым uid/gid (в том числе отрицательным или
-/// больше `u32`) — тоже. Дубликаты имён/uid не разрешаются: Linux-утилиты берут
-/// первое совпадение, и `user_by_name` следует этому.
 pub fn parse_passwd(text: &str) -> Vec<UserEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -80,9 +63,6 @@ pub fn parse_passwd(text: &str) -> Vec<UserEntry> {
 }
 
 /// Разобрать `/etc/group`.
-///
-/// Как и [`parse_passwd`]: комментарии/NIS и кривые строки пропускаются, пустые
-/// элементы списка членов отбрасываются (`video:x:44:` — группа без членов).
 pub fn parse_group(text: &str) -> Vec<GroupEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -146,11 +126,6 @@ pub fn user_name<'a>(users: &'a [UserEntry], uid: u32) -> Option<&'a str> {
 }
 
 /// Полный групповой набор пользователя глазами `id`/`groups`: основная группа
-/// (gid из passwd) первой, затем все группы, где имя пользователя перечислено
-/// явно, в порядке `/etc/group`. Дубликаты gid схлопываются.
-///
-/// `None`, когда пользователя нет в базе: вызывающий отличает «нет такого
-/// пользователя» от «есть, но без дополнительных групп».
 pub fn groups_for_user(users: &[UserEntry], groups: &[GroupEntry], name: &str) -> Option<Vec<u32>> {
     let user = user_by_name(users, name)?;
     let mut out = Vec::with_capacity(1 + groups.len());
@@ -164,8 +139,6 @@ pub fn groups_for_user(users: &[UserEntry], groups: &[GroupEntry], name: &str) -
 }
 
 /// Дополнительные группы пользователя — то, что грузится в `setgroups(2)`:
-/// только явные членства, без основной группы (она и так `egid`). Так
-/// `getgroups(2)`/`id` показывают ровно то, что перечислено в `/etc/group`.
 pub fn supplementary_groups_for_user(
     users: &[UserEntry],
     groups: &[GroupEntry],

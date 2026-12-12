@@ -1,46 +1,13 @@
 // drivers/scrollback.rs — ring скроллбека консоли и модель прокручиваемого вида
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
-//
-// Framebuffer-консоль держит одну текстовую сетку в RAM (см. `framebuffer.rs`):
-// это модель, которую правит shell, на которой стоит каретка и из которой
-// копирует выделение. В этой модели ровно столько строк, сколько влезает на
-// экран, так что ушедший вверх текст пропадал. Модуль — недостающая история:
-// ограниченный ring *строк* — та же пара `(chars, fg)`, что framebuffer держит на
-// клетку, — плюс view-смещение, говорящее «показать последние N строк истории над
-// живой сеткой».
-//
 // Чистый намеренно: ни пикселя, ни лока, ни устройства. Framebuffer владеет одним
-// таким, кормит его строкой каждый раз при `scroll()` и спрашивает, в какую
-// строку отображается экранная позиция при прокрутке назад. Такое разделение
-// позволяет host-тестам гонять точный исходник, который компилирует ядро
-// (property `scrollback`), и держит правила wrap/offset в стороне от пиксельного
-// пути.
-//
-// Терминология:
-//   * row        — одна строка клеток консоли шириной `W` символов;
-//   * history    — ring строк, уже ушедших с верха экрана;
-//   * view       — сколько новейших строк истории показано *над* живой сеткой;
-//                  `0` означает «живой вид, ничего не прокручено назад».
-//
 // Пока пользователь прокручен назад, новый вывод консоли не должен двигать то,
-// что он читает: `push` сохраняет те же абсолютные строки в виде, увеличивая
-// `view`, а старейшая строка отбрасывается, только когда ring полон — стандартное
-// поведение терминала, и именно на него опирается путь колеса, чтобы оставаться
-// стабильным, пока сетевой насос печатает INFO-строки в фоне.
 
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
 /// Одна строка консоли: символы и foreground-цвет, которым был нарисован каждый.
-///
-/// `fg` — часть строки по той же причине, по которой framebuffer держит `grid_fg`:
-/// пиксели не помнят, как клетка была покрашена, так что re-render (прокрутка,
 /// перерисовка темы) должен уметь вернуть цветной текст.
-///
-/// Ширина — параметр `Scrollback`, а не константа: сетка консоли выводится из
-/// разрешения экрана (`drivers::console_layout`), поэтому одна и та же модель
-/// истории живёт и на 1280×720 (160 колонок), и на 2560×1440 (320).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub chars: Vec<u8>,
@@ -81,12 +48,6 @@ pub struct Scrollback {
 
 impl Scrollback {
     /// Create an empty ring of `width`-cell rows that holds at most `capacity` rows.
-    ///
-    /// Allocation is lazy (the deque grows as output scrolls), so a session that
-    /// produces a screenful of text costs nothing; `capacity` only bounds the
-    /// memory a long session can reach. A caller that wants a byte budget (the
-    /// console sizes the ring from its real width) divides the budget by
-    /// `width * 5` itself and passes the resulting row count.
     pub fn new(width: usize, capacity: usize) -> Self {
         Self {
             width: width.max(1),
@@ -117,8 +78,6 @@ impl Scrollback {
     }
 
     /// Forget the history and return to the live view.
-    ///
-    /// Returns whether anything changed, so callers can skip a repaint.
     pub fn clear(&mut self) -> bool {
         let changed = !self.rows.is_empty() || self.view != 0;
         self.rows.clear();
@@ -127,13 +86,6 @@ impl Scrollback {
     }
 
     /// Append a row that has just left the top of the screen.
-    ///
-    /// A scrolled-back user keeps reading the same absolute rows: the view offset
-    /// moves with the ring (`view + 1`), so the shown window does not jump when
-    /// background output scrolls. When the ring is full the oldest row is dropped
-    /// and the view is clamped — a window that was already at the oldest row can
-    /// no longer hold all of its content, and that is the one case where scrolling
-    /// up has to advance.
     pub fn push(&mut self, row: Row) {
         if self.rows.len() == self.capacity {
             self.rows.pop_front();
@@ -145,8 +97,6 @@ impl Scrollback {
     }
 
     /// Scroll the view by `delta` rows: positive shows older text, negative
-    /// returns towards the live screen. Clamped to `[0, len]`; returns whether the
-    /// view actually moved.
     pub fn scroll(&mut self, delta: i32) -> bool {
         let before = self.view;
         let target = self.view as i64 + delta as i64;
@@ -163,11 +113,6 @@ impl Scrollback {
     }
 
     /// The history row shown at screen row `screen_row`, when the view is scrolled.
-    ///
-    /// Screen row `r` with a view of `v` shows history index `len - v + r` for
-    /// `r < v`, and live grid row `r - v` otherwise (the caller supplies those).
-    /// Returns `None` when `screen_row` is not part of the history part of the
-    /// view, or when no rows are retained.
     pub fn view_row(&self, screen_row: usize) -> Option<&Row> {
         if screen_row >= self.view || self.view == 0 {
             return None;
@@ -177,7 +122,6 @@ impl Scrollback {
     }
 
     /// The text of the top row of the current view (history when scrolled, or the
-    /// caller's live row when not), for diagnostics; trailing blanks are trimmed.
     pub fn view_top_text(&self) -> Option<alloc::string::String> {
         let row = if self.view == 0 {
             return None;

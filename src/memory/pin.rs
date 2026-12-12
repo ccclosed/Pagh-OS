@@ -1,11 +1,5 @@
 //! Ядерная обёртка учёта пиннинга кадров (S4).
-//!
-//! Чистая таблица — `memory/pin_table.rs` (общая с host-тестами). Здесь она под
-//! `Spinlock` и связана с PMM: `capture_user` пиннит кадры клиента, `free_frame`
-//! откладывает освобождение до последнего `unpin_frame`.
-//!
 //! Порядок локов: `COW_REFS` → `PINS` → `PMM`; `PINS` никогда не держится во
-//! время захвата `PMM` (unpin отпускает его до `free_frame`).
 
 use crate::memory::pin_table::PinTable;
 use crate::sync::spinlock::Spinlock;

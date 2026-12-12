@@ -1,10 +1,4 @@
 //! Минимальные AF_UNIX stream-сокеты —
-//! socket(41)/connect(42)/accept(43)/bind(49)/listen(50)/getsockname(51)/accept4(288).
-//!
-//! Слушатели живут в глобальном реестре по пути; соединение — пара
-//! перекрёстно связанных ядерных байтовых очередей (тот же примитив, что
-//! socketpair(53)). Это ровно та поверхность, которая нужна nvim/libuv для
-//! `server_start` (uv_pipe bind/listen/accept) и `nvim --remote` (connect).
 #![allow(dead_code)]
 
 use alloc::collections::BTreeMap;
@@ -36,15 +30,10 @@ const SO_ERROR: u64 = 4;
 const SO_ACCEPTCONN: u64 = 30;
 
 /// Глобальный реестр слушателей: привязанный путь sockaddr_un -> общее
-/// состояние слушателя. Побеждает самый новый bind для пути; записи давно
-/// закрытых слушателей перезаписываются при повторном bind (пути сокетов на
-/// практике уникальны для запуска).
 static LISTENERS: Spinlock<BTreeMap<String, Arc<UnixListenerState>>> =
     Spinlock::new(BTreeMap::new());
 
 /// Разобрать `struct sockaddr_un` из памяти пользователя в его путь.
-/// Абстрактное пространство имён (ведущий NUL) и autobind (пустое имя)
-/// отвергаются.
 fn read_sockaddr_un(addr: u64, addrlen: u64) -> Result<String, Errno> {
     if addrlen < 2 || addrlen as usize > 2 + SUN_PATH_MAX + 8 {
         return Err(Errno::EINVAL);
@@ -70,8 +59,6 @@ fn read_sockaddr_un(addr: u64, addrlen: u64) -> Result<String, Errno> {
 }
 
 /// `socket` (41): только AF_UNIX + SOCK_STREAM (на стороне Linux нет сетевого
-/// стека). SOCK_NONBLOCK запоминается и применяется, когда сокет становится
-/// слушателем или соединением; SOCK_CLOEXEC сразу помечает fd.
 pub fn sys_socket(domain: u64, ty: u64, _protocol: u64) -> Result<u64, Errno> {
     if domain != AF_UNIX {
         return Err(Errno::EINVAL);
@@ -131,9 +118,6 @@ pub fn sys_listen(fd: u64, _backlog: u64) -> Result<u64, Errno> {
 }
 
 /// `connect` (42): найти путь в реестре, поставить серверную пару концов в
-/// очередь слушателя и сразу стать подключённым сокетом (у ядерных потоков нет
-/// задержки рукопожатия). ENOENT заменяет ECONNREFUSED, когда никто не
-/// слушает.
 pub fn sys_connect(fd: u64, addr: u64, addrlen: u64) -> Result<u64, Errno> {
     let path = read_sockaddr_un(addr, addrlen)?;
     let listener = LISTENERS.lock().get(&path).cloned().ok_or(Errno::ENOENT)?;
@@ -159,8 +143,6 @@ pub fn sys_connect(fd: u64, addr: u64, addrlen: u64) -> Result<u64, Errno> {
 }
 
 /// `accept4` (288): вынуть подключение из очереди в свежий fd. Соблюдает
-/// O_NONBLOCK слушателя (EAGAIN) и флаги SOCK_NONBLOCK/SOCK_CLOEXEC принятого
-/// дескриптора; иначе блокируется, уступая CPU.
 pub fn sys_accept4(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
@@ -196,7 +178,6 @@ pub fn sys_accept4(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64) -> Result<u
         match attempt {
             Some(newfd) => {
                 // Партнёр принятого AF_UNIX-соединения безымянный: сообщаем
-                // только семейство, как Linux.
                 if addr != 0 && addrlen_ptr != 0 && check_user_ptr_writable(addrlen_ptr, 4).is_ok()
                 {
                     let want = unsafe { core::ptr::read_unaligned(addrlen_ptr as *const u32) };
@@ -218,8 +199,6 @@ pub fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64) -> Result<u64, Errno> {
 }
 
 /// `getsockname` (51): сообщить привязанный путь для слушателей и безымянный
-/// адрес для подключённых/непривязанных сокетов (uv использует это, чтобы
-/// напечатать имя pipe).
 pub fn sys_getsockname(fd: u64, addr: u64, addrlen_ptr: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(addrlen_ptr, 4)?;
     let path: Option<String> = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
@@ -252,19 +231,6 @@ const SO_RCVTIMEO: u64 = 20;
 const SO_SNDTIMEO: u64 = 21;
 
 /// `setsockopt` (54): `SO_RCVTIMEO`/`SO_SNDTIMEO` реализованы, остальное
-/// принимается и игнорируется.
-///
-/// Таймауты — не косметика: Rust-std ставит `SO_RCVTIMEO` из
-/// `UnixStream::set_read_timeout`, и раньше эта опция молча проглатывалась.
-/// Клиент PDP (`pagh-files`) опрашивал события через `poll(100ms)`, но `recv`
-/// не возвращал `EAGAIN` никогда, поэтому `poll` не возвращался: события
-/// ЧИТАЛИСЬ, а кадр после них не перерисовывался, и watchdog печатал
-/// `pid=7 stuck in recvfrom (nr=45)` сотни секунд.
-///
-/// Значение — `struct timeval` (`tv_sec`, `tv_usec`, оба 64-битные на
-/// x86_64). Отрицательные компоненты — `EINVAL`, как в Linux; таймаут
-/// округляется ВВЕРХ до миллисекунды, чтобы `tv_usec = 1` не стал нулём
-/// (ноль означал бы «ждать вечно», противоположность просьбе вызывающего).
 pub fn sys_setsockopt(
     fd: u64,
     level: u64,
@@ -279,7 +245,6 @@ pub fn sys_setsockopt(
         return Ok(0);
     }
     // `socklen_t` — 4 байта; `struct timeval` — 16. Linux принимает длину
-    // меньще структуры (tv_usec = 0), поэтому читаем сколько дали.
     if optlen == 0 || optval == 0 {
         return Ok(0);
     }
@@ -293,8 +258,6 @@ pub fn sys_setsockopt(
         return Err(Errno::EINVAL);
     };
     // Настройка — на ОЧЕРЕДИ направления, а не на fd: `recv` этого сокета
-    // смотрит в `rx`, `send` — в `tx`, и обе половины делят настройку с
-    // `dup`/`fork`-копиями дескриптора, как в Linux.
     compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
         Some(OpenObject::Socket { rx, tx }) => {
             if optname == SO_RCVTIMEO {
@@ -305,18 +268,12 @@ pub fn sys_setsockopt(
             Ok(0)
         }
         // Остальные виды дескрипторов: опция не применима, но Linux на
-        // `ENOTSOCK`-объектах отвечает `ENOTSOCK` только когда опция реально
-        // опрашивается — прежнее «принять и забыть» поведение сохраняем для
-        // pipe/прочих, чтобы не сломать libuv-косметику.
         _ => Ok(0),
     })
     .unwrap_or(Err(Errno::EBADF))
 }
 
 /// `getsockopt` (55): отвечаем только `SOL_SOCKET`/`SO_ERROR` — «нет
-/// ожидающей асинхронной ошибки» (0), что libuv опрашивает после неблокирующего
-/// connect. Всё остальное — EINVAL, чтобы вызывающие откатывались к умолчаниям,
-/// а не разбирали неинициализированную память.
 pub fn sys_getsockopt(
     _fd: u64,
     level: u64,
@@ -328,9 +285,6 @@ pub fn sys_getsockopt(
         return Err(Errno::EINVAL);
     }
     // SO_TYPE — то, что uv_guess_handle из libuv спрашивает сразу после того,
-    // как fstat сообщил S_IFSOCK для stdio-дескрипторов канала встроенного nvim.
-    // Отказ на нём делал весь канал UV_UNKNOWN_HANDLE и вешал рукопожатие
-    // msgpack-RPC (TUI вечно ждал на мёртвом pipe).
     let value: u32 = match optname {
         SO_ERROR => 0,      // нет ожидающей асинхронной ошибки
         SO_TYPE => 1,       // SOCK_STREAM
@@ -353,13 +307,8 @@ pub fn sys_getsockopt(
 // ─── sendmsg (46) / recvmsg (47): AF_UNIX SCM_RIGHTS ─────────────────────────
 
 /// Флаги `sendmsg`, которые принимает AF_UNIX SOCK_STREAM.
-///
-/// `MSG_OOB`/`MSG_PEEK` не входят: молча их проигнорировать значило бы
-/// отправить/принять не то, что попросили, а Linux на stream-сокете для
-/// `MSG_OOB` отвечает `EOPNOTSUPP`.
 const SENDMSG_FLAGS: u64 = (cmsg::MSG_DONTWAIT | cmsg::MSG_EOR | cmsg::MSG_NOSIGNAL) as u64;
 /// Флаги `recvmsg`: разовая неблокирующая операция и close-on-exec для
-/// принятых дескрипторов.
 const RECVMSG_FLAGS: u64 = (cmsg::MSG_DONTWAIT | cmsg::MSG_CMSG_CLOEXEC) as u64;
 /// Флаги `recvfrom` на подключённый stream: только разовая неблокируемость.
 const RECVFROM_FLAGS: u64 = cmsg::MSG_DONTWAIT as u64;
@@ -381,7 +330,6 @@ struct Msghdr {
 }
 
 /// Прочитать `struct msghdr` из пользовательской памяти после проверки всех
-/// 56 байт. Поля читаются `read_unaligned`: `msghdr` в C-программах выровнен,
 /// но контракт syscall-слоя не полагается на выравнивание указателя.
 fn read_msghdr(addr: u64) -> Result<Msghdr, Errno> {
     check_user_ptr(addr, cmsg::MSGHDR_SIZE as u64)?;
@@ -402,8 +350,6 @@ fn read_msghdr(addr: u64) -> Result<Msghdr, Errno> {
 }
 
 /// Записать назад поля `struct msghdr`, которые ядро обязано обновить:
-/// `msg_namelen`, `msg_controllen`, `msg_flags`. Указатель перепроверяется
-/// здесь, а не только на входе: вызов мог блокироваться и уступать CPU, а
 /// сосед по `CLONE_VM` — снять страницу (TOCTOU-контракт `io_sys`).
 fn write_msghdr_out(addr: u64, namelen: u32, controllen: u64, flags: u32) -> Result<(), Errno> {
     check_user_ptr_writable(addr, cmsg::MSGHDR_SIZE as u64)?;
@@ -418,11 +364,6 @@ fn write_msghdr_out(addr: u64, namelen: u32, controllen: u64, flags: u32) -> Res
 }
 
 /// Собрать данные `sendmsg` из массива `struct iovec` (16 байт: base + len).
-///
-/// Предел — [`super::abi::MAX_SOCKET_IO`]: sum длин больше него отвергается
-/// `EMSGSIZE` до аллокации (тот же класс, что `socket_payload_len` у
-/// `sendto`/`recvfrom` — нельзя дать вызывающему заказать аллокацию сырым
-/// счётчиком).
 fn gather_iovecs(iov: u64, iovlen: u64) -> Result<Vec<u8>, Errno> {
     if iovlen == 0 {
         return Ok(Vec::new());
@@ -459,9 +400,6 @@ fn gather_iovecs(iov: u64, iovlen: u64) -> Result<Vec<u8>, Errno> {
 }
 
 /// Суммарная ёмкость приёмных iovec, урезанная до `MAX_SOCKET_IO`.
-///
-/// Ёмкость больше предела не ошибка: Linux принимает буфер больше сообщения,
-/// а ядро просто не выделяет/не копирует сверх своего предела.
 fn recv_capacity(iov: u64, iovlen: u64) -> Result<u64, Errno> {
     if iovlen == 0 {
         return Ok(0);
@@ -480,9 +418,6 @@ fn recv_capacity(iov: u64, iovlen: u64) -> Result<u64, Errno> {
 }
 
 /// Разложить принятые байты по пользовательским iovec.
-///
-/// Недостача ёмкости (iovec-массив уменьшили между подсчётом и копией) —
-/// `EFAULT`, а не молча усечённый результат.
 fn scatter_iovecs(iov: u64, iovlen: u64, data: &[u8]) -> Result<(), Errno> {
     let mut off = 0usize;
     for i in 0..iovlen {
@@ -508,12 +443,6 @@ fn scatter_iovecs(iov: u64, iovlen: u64, data: &[u8]) -> Result<(), Errno> {
 }
 
 /// Установить принятые объекты в fd-таблицу получателя.
-///
-/// Каждый `SCM_RIGHTS`-fd — отдельный dup: получатель получает НОВЫЙ номер, а
-/// отправитель сохраняет свой. `cloexec` — семантика `MSG_CMSG_CLOEXEC`
-/// (дескрипторы вычищаются при `execve`, `task/process.rs` зовёт
-/// `FdTable::close_cloexec`). Если таблица кончилась, уже установленные
-/// дескрипторы закрываются — частичной доставки не бывает.
 fn install_received(objects: Vec<PassedFd>, cloexec: bool) -> Result<Vec<u32>, Errno> {
     let mut installed: Vec<u32> = Vec::with_capacity(objects.len());
     let mut iter = objects.into_iter();
@@ -555,19 +484,6 @@ enum MsgTarget {
 }
 
 /// `sendmsg` (46): данные и/или `SCM_RIGHTS` в AF_UNIX SOCK_STREAM.
-///
-/// Поддержано:
-///  * данные из `msg_iov` (короткая запись и блокировка — как `write(2)`);
-///  * cmsg `SOL_SOCKET`/`SCM_RIGHTS` с массивом `int fd` — несколько fd и
-///    несколько cmsg в одном вызове, суммарно до [`cmsg::SCM_MAX_FD`];
-///  * каждый fd валидируется в таблице ОТПРАВИТЕЛЯ (`EBADF`), получателю
-///    уходит dup — отправитель свой дескриптор не теряет;
-///  * `MSG_DONTWAIT`/`MSG_NOSIGNAL`/`MSG_EOR`.
-///
-/// Отказы: `EBADF` (нет fd или передан несуществующий fd), `ENOTSOCK` (не
-/// сокет), `ENOTCONN` (AF_UNIX не подключён), `EINVAL` (битые/неизвестные
-/// cmsg, неизвестные флаги), `ENOBUFS` (control-буфер больше предела),
-/// `EMSGSIZE` (iovec больше 1 МиБ), `EAGAIN`/`EPIPE`.
 pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !SENDMSG_FLAGS != 0 {
         return Err(Errno::EINVAL);
@@ -578,12 +494,10 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::ENOBUFS);
     }
     // Собственный предел копии control-буфера (см. cmsg::MAX_CONTROL): на
-    // 64 КиБ заканчивается любое законное AF_UNIX-cmsg.
     if hdr.controllen > cmsg::MAX_CONTROL as u64 {
         return Err(Errno::ENOBUFS);
     }
     // Предел ДО `iovlen * sizeof(iovec)`: сырой u64-счётчик иначе переполнял
-    // бы умножение. Linux отвечает на это EMSGSIZE (UIO_MAXIOV).
     if hdr.iovlen > cmsg::IOV_MAX as u64 {
         return Err(Errno::EMSGSIZE);
     }
@@ -614,8 +528,6 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     match target {
         MsgTarget::InetTcp => {
             // SCM_RIGHTS через TCP не передаётся: честный отказ вместо тихой
-            // потери дескрипторов (Linux их тоже не передаёт, но здесь
-            // пользователь узнает об этом сразу).
             if !fds.is_empty() {
                 return Err(Errno::EINVAL);
             }
@@ -647,9 +559,6 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                             }
                             let obj = cs.fds.get(raw as u32).ok_or(Errno::EBADF)?;
                             // dup: получатель получит собственную запись в
-                            // таблице, отправитель не теряет свой fd. Режим
-                            // доступа (`f_flags`) наследуется — Linux dup его
-                            // сохраняет, и PROT_WRITE mmap принятого memfd
                             // обязан остаться разрешённым.
                             let flags = cs
                                 .fds
@@ -666,10 +575,6 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                 )
             };
             // SOCK_STREAM без байтов данных: Linux не создаёт запись в потоке,
-            // поэтому ancillary data не передаются (проверено: sendmsg(0 байт +
-            // валидный fd) = 0, получатель ничего не видит). Валидация fd выше
-            // уже отработала — Linux и на пустом сообщении отвечает EBADF за
-            // неоткрытый fd, поэтому shortcut стоит после неё.
             if data.is_empty() {
                 drop(objects.take());
                 return Ok(0);
@@ -690,8 +595,6 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                     }
                     PipeWriteResult::Broken => {
                         // Часть уже ушла — возвращаем короткую запись. fd к
-                        // этому моменту привязаны к первому чанку; если не
-                        // привязаны (written == 0), они просто не переданы.
                         if written == 0 {
                             return Err(Errno::EPIPE);
                         }
@@ -705,8 +608,6 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                             break;
                         }
                         // Закрытый из соседнего потока ПИШУЩИЙ fd очередь не
-                        // замечает (счётчики считают концы, а syscall держит
-                        // `Arc`): без этой перепроверки ожидание было бы вечным.
                         let timed_out = deadline
                             .as_ref()
                             .is_some_and(|d| d.expired(crate::task::scheduler::ticks()));
@@ -736,19 +637,6 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
 }
 
 /// `sendto` (44) на подключённый AF_UNIX `SOCK_STREAM`.
-///
-/// Rust-std на static-musl реализует `UnixStream::write` через `send(...,
-/// MSG_NOSIGNAL)` — это syscall `sendto`, а не `write`, поэтому без этой ветки
-/// дочерний `pagh-desktop-demo` получал `EINVAL` на первом же `hello` и умирал
-/// с `os error 22` (а сервер — без клиента). Поток-семантика та же, что у
-/// `write`/`sendmsg` на `OpenObject::Socket`: пишем в очередь получателя, при
-/// `WouldBlock` блокируемся, если не `MSG_DONTWAIT`/`O_NONBLOCK`; на закрытом
-/// конце — `EPIPE`.
-///
-/// `dest_addr` подключённого stream-сокета не нужен: NULL/нулевая длина —
-/// норма (так зовут `send`), ненулевой адрес принимается как no-op? Нет:
-/// этот слой поддерживает только подключённые пары, поэтому ненулевой адрес —
-/// `EINVAL` (честный отказ, а не тихое игнорирование).
 pub fn sys_sendto_unix(
     fd: u64,
     buf: u64,
@@ -764,9 +652,6 @@ pub fn sys_sendto_unix(
         return Err(Errno::EINVAL);
     }
     // Поток байтов не имеет границ записи: длиннее [MAX_SOCKET_IO] — это не
-    // ошибка, а короткая запись (Linux копирует сколько помещается и возвращает
-    // счётчик; `write_all` вызывающего доносит остаток). Тот же предел остаётся
-    // границей одной аллокации/копии.
     let len = super::abi::stream_send_len(len);
     let tx = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
         None => Err(Errno::EBADF),
@@ -812,8 +697,6 @@ pub fn sys_sendto_unix(
                     };
                 }
                 // Закрытый из соседнего потока пишущий fd очередь не заметит
-                // (см. `endpoint_write_verdict`); `SO_SNDTIMEO` обрывает
-                // ожидание полноценной очереди.
                 let timed_out = deadline
                     .as_ref()
                     .is_some_and(|d| d.expired(crate::task::scheduler::ticks()));
@@ -822,7 +705,6 @@ pub fn sys_sendto_unix(
                     super::sock_wait::WriteStep::TimedOut => {
                         return if written == 0 {
                             // Linux: блокирующий `send` с истёкшим таймаутом —
-                            // `EAGAIN` (короткая запись остаётся короткой).
                             Err(Errno::EAGAIN)
                         } else {
                             Ok(written as u64)
@@ -842,12 +724,6 @@ pub fn sys_sendto_unix(
 }
 
 /// `recvfrom` (45) на подключённый AF_UNIX `SOCK_STREAM`.
-///
-/// Зеркало [`sys_sendto_unix`]: Rust-std `UnixStream::read` зовёт `recv(...)`,
-/// то есть `recvfrom`. У подключённой stream-пары адреса отправителя нет:
-/// если вызывающий передал непустые `src_addr`/`addr_len`, ядро пишет длину 0
-/// (Linux `recv` сам передаёт NULL, а libuv — NULL/0). `MSG_DONTWAIT`
-/// действует на один вызов, `EPIPE`/`EAGAIN` — как у `read`.
 pub fn sys_recvfrom_unix(
     fd: u64,
     buf: u64,
@@ -860,7 +736,6 @@ pub fn sys_recvfrom_unix(
         return Err(Errno::EINVAL);
     }
     // Ёмкость буфера вызывающего; ядро вправе урезать её до предела, но не
-    // должно выделять по сырому u64 (та же защита, что в UDP-пути).
     let cap = super::abi::socket_payload_len(len, false)?;
     check_user_ptr_writable(buf, cap)?;
     let rx = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
@@ -878,7 +753,6 @@ pub fn sys_recvfrom_unix(
     let mut data: Vec<u8> = vec![0u8; cap as usize];
     let nonblock = rx.nonblocking() || flags & cmsg::MSG_DONTWAIT as u64 != 0;
     // `SO_RCVTIMEO` фиксируется на входе вызова (как в Linux: смена посреди
-    // ожидания не продлевает/не обрывает уже идущий `recv`).
     let deadline = super::sock_wait::Deadline::from_ticks(
         crate::arch::x86_64::apic::ms_to_ticks(rx.rcv_timeout_ms()),
         crate::task::scheduler::ticks(),
@@ -902,7 +776,6 @@ pub fn sys_recvfrom_unix(
                     timed_out,
                 ) {
                     // Сон до ближайшего тика (1 мс), а не `yield_current()`:
-                    // уступка оставляла задачу готовой, поэтому блокирующий
                     // `recv` выедал CPU и на каждом витке брал compat-лок.
                     super::sock_wait::ReadStep::Sleep => crate::task::scheduler::sleep_ticks(1),
                     super::sock_wait::ReadStep::TimedOut => return Err(Errno::EAGAIN),
@@ -924,23 +797,12 @@ pub fn sys_recvfrom_unix(
 }
 
 /// Решение для блокирующего чтения, у которого очередь ответила `WouldBlock`.
-///
-/// Очередей ожидания в ядре нет: чтение СПИТ до ближайшего тика и перечитывает
-/// очередь. Но закрытие ЧИТАЮЩЕГО fd из соседнего потока не выставляет EOF —
-/// счётчики `readers`/`writers` живут на общую очередь, а сам syscall держит её
-/// `Arc`. Без этой перепроверки задача спала бы вечно; watchdog печатал
-/// `stuck in syscall ? (nr=45 arg0=0x3 closed)` (см. `super::sock_wait`).
-///
 /// `dup` другого дескриптора на ту же очередь оставляет владение, поэтому
-/// закрытие одного из дубликатов законное ожидание не прерывает.
 pub(crate) fn endpoint_wait_verdict(rx: &PipeEndpoint) -> super::sock_wait::WaitVerdict {
     super::sock_wait::wait_verdict(endpoint_reads_queue(rx), rx.writers())
 }
 
 /// Ссылается ли ещё хоть один fd текущего процесса на ЧИТАЮЩИЙ конец этой
-/// очереди. Вынесено из [`endpoint_wait_verdict`], чтобы блокирующее чтение
-/// могло передать этот факт в [`super::sock_wait::read_step`] вместе с
-/// признаком истёкшего `SO_RCVTIMEO`.
 pub(crate) fn endpoint_reads_queue(rx: &PipeEndpoint) -> bool {
     let id = rx.queue_id();
     // `None` (нет compat-состояния) — читать эту очередь больше некому: EBADF.
@@ -948,19 +810,12 @@ pub(crate) fn endpoint_reads_queue(rx: &PipeEndpoint) -> bool {
 }
 
 /// Решение для блокирующей ЗАПИСИ, у которой очередь ответила `WouldBlock`.
-///
-/// Зеркало [`endpoint_wait_verdict`] с другой стороны: закрытие ПИШУЩЕГО fd из
-/// соседнего потока не меняет счётчики очереди (syscall держит её `Arc`), и без
 /// перепроверки владения `sendto`/`sendmsg`/`write` уступали бы CPU вечно —
-/// watchdog печатал `stuck in syscall ? (nr=1 arg0=0x3 closed)`. Уход пира
-/// (закрытие читающего fd или `shutdown(SHUT_RD)`) чинится сам: следующая
-/// перезапись отвечает `Broken`, то есть `EPIPE`.
 pub(crate) fn endpoint_write_verdict(tx: &PipeEndpoint) -> super::sock_wait::WriteVerdict {
     super::sock_wait::write_verdict(endpoint_writes_queue(tx))
 }
 
 /// Ссылается ли ещё хоть один fd текущего процесса на ПИШУЩИЙ конец этой
-/// очереди (пара к [`endpoint_reads_queue`]).
 pub(crate) fn endpoint_writes_queue(tx: &PipeEndpoint) -> bool {
     let id = tx.queue_id();
     // `None` (нет compat-состояния) — писать в эту очередь больше некому.
@@ -968,13 +823,10 @@ pub(crate) fn endpoint_writes_queue(tx: &PipeEndpoint) -> bool {
 }
 
 /// Куда свёлся `shutdown(2)`: подключённая AF_UNIX-пара или TCP.
-///
 /// Снимок `Arc` берётся под compat-локом и отпускается до любых блокирующих
 /// действий (инвариант 4 из `AGENTS.md`): сама операция только ставит флаг и,
-/// для TCP, отправляет FIN.
 enum ShutTarget {
     /// Конец socketpair: `rx` — очередь, которую он читает, `tx` — в которую
-    /// пишет.
     UnixStream {
         rx: Arc<PipeEndpoint>,
         tx: Arc<PipeEndpoint>,
@@ -984,29 +836,10 @@ enum ShutTarget {
 }
 
 /// `shutdown` (48): закрыть направление подключённого сокета.
-///
-/// Linux-семантику закрепляет чистая политика [`super::sock_shutdown`]:
-///  * `SHUT_WR` — пишущая половина закрыта: пир-читатель получает `EOF`
-///    (`Ok(0)`), собственная запись — `EPIPE`. У AF_UNIX ставится флаг очереди
-///    (`PipeState::write_shut`), поэтому блокирующийся в `yield_current()`
-///    читатель просыпается на следующем перечитывании; у TCP уходит FIN
-///    (`net::tcp_shutdown_wr`), а сокет остаётся в таблице стека и принимает
-///    дальше;
-///  * `SHUT_RD` — приём закрыт: последующие `recv`/`read` отвечают `Ok(0)`, а
-///    пир при записи в AF_UNIX-очередь получает `EPIPE` (никто не заберёт
-///    байты);
-///  * `SHUT_RDWR` — обе половины.
-///
-/// Отказы в порядке Linux (проверено пробой на хосте): `EBADF` (нет fd),
-/// `ENOTSOCK` (не сокет: файл, pipe, консоль), `EINVAL` (не 0/1/2 — даже у
-/// несоединённого сокета), `ENOTCONN` (TCP до `connect`, UDP). AF_UNIX без
-/// соединения (несвязанный, слушающий) Linux НЕ отвергает: там закрывать
-/// нечего, ответ `0`. Повторный вызов идемпотентен и успешен.
 pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
     use super::sock_shutdown::{self, Action, FdKind};
 
     // Снимок: вид дескриптора и (для подключённых сокетов) его объект. Лок
-    // отпускается здесь же.
     let (kind, target) = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
         None => (FdKind::Absent, None),
         Some(OpenObject::Socket { rx, tx }) => (
@@ -1025,7 +858,6 @@ pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
             (kind, Some(ShutTarget::Tcp(Arc::clone(sock))))
         }
         // AF_UNIX без соединения — успешный no-op (как Linux); UDP и TCP до
-        // connect политика отвергает через `FdKind`.
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
             (FdKind::UnixUnconnected, None)
         }
@@ -1058,22 +890,6 @@ pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
 }
 
 /// `recvmsg` (47): данные и `SCM_RIGHTS` из AF_UNIX SOCK_STREAM.
-///
-/// Поведение повторяет Linux (проверено пробником на хосте, см.
-/// `docs/desktop-b.md` §6.4):
-///  * данные до позиции cmsg читаются как обычный поток; войдя в чанк с cmsg,
-///    вызов забирает дескрипторы и не идёт дальше границы этого чанка;
-///  * cmsg без места в control-буфере не пишется, а fd закрываются, при этом
-///    выставляется `MSG_CTRUNC`; частичное размещение доставляет столько fd,
-///    сколько влезло;
-///  * `msg_controllen` на выходе — использованная ёмкость (Linux-значение);
-///  * `msg_flags` на выходе — входные флаги плюс `MSG_CTRUNC`;
-///  * `msg_namelen = 0` — у подключённого AF_UNIX stream адреса нет;
-///  * `MSG_CMSG_CLOEXEC` помечает принятые fd `FD_CLOEXEC`.
-///
-/// Отказы: `EBADF`, `ENOTSOCK`, `ENOTCONN`, `EINVAL` (флаги/iovec), `ENOBUFS`
-/// (control-буфер больше INT_MAX), `EAGAIN`, `EMFILE` (fd-таблица получателя),
-/// `EFAULT`.
 pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !RECVMSG_FLAGS != 0 {
         return Err(Errno::EINVAL);
@@ -1110,7 +926,6 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
         match rx.read_scm(&mut buf) {
             ScmReadResult::Data(scm) => {
                 // 1. Данные — в iovec вызывающего (ошибка здесь ещё не
-                //    устанавливает дескрипторы, так что утечки нет).
                 scatter_iovecs(hdr.iov, hdr.iovlen, &buf[..scm.n])?;
                 // 2. Дескрипторы — в таблицу получателя, лишние — закрыть.
                 let mut out_flags = flags as u32;
@@ -1134,13 +949,11 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                         let fds_i32: Vec<i32> = installed.iter().map(|&f| f as i32).collect();
                         let mut control: Vec<u8> = vec![0u8; plan.cmsg_len];
                         // plan_rights и encode_rights делят одну раскладку:
-                        // буфера ровно cmsg_len, поэтому None невозможен.
                         if cmsg::encode_rights(&mut control, &fds_i32).is_none() {
                             return Err(Errno::EINVAL);
                         }
                         if let Err(e) = super::io_sys::copy_out_pub(hdr.control, &control) {
                             // cmsg не доставлен — установленные fd закрываем,
-                            // иначе они утекли бы в таблицу получателя.
                             let _ = compat::with_current_compat(|cs| {
                                 for f in installed {
                                     let _ = cs.fds.close(f);

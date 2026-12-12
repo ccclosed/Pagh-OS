@@ -20,10 +20,6 @@ const FUTEX_WAKE_BITSET: u64 = 10;
 const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
 /// Реестр кооперативных ожидающих. Билеты позволяют FUTEX_WAKE вернуть и
-/// отпустить ровно нужное число ожидающих, хотя у текущего планировщика ещё нет
-/// заблокированного состояния TCB. Ключ включает pid, чтобы одинаковые
-/// виртуальные адреса в несвязанных адресных пространствах никогда не делили
-/// очередь.
 #[derive(Default)]
 struct WaitQueue {
     next_ticket: u64,
@@ -74,7 +70,6 @@ fn register_waiter(queue_key: (u64, u64), bitset: u32) -> u64 {
 }
 
 /// Убрать ожидающего или потребить его токен пробуждения. Возвращает true,
-/// только когда его выбрал FUTEX_WAKE.
 fn finish_wait(queue_key: (u64, u64), ticket: u64) -> bool {
     let mut queues = FUTEX_QUEUES.lock();
     let mut was_woken = false;
@@ -121,9 +116,6 @@ fn wake_waiters(queue_key: (u64, u64), maximum: u64, bitset: u32) -> u64 {
 }
 
 /// Кооперативная реализация futex с точным реестром ожидающих на билетах.
-/// WAIT по-прежнему уступает CPU кооперативно, но WAKE теперь выбирает не более
-/// `val` подходящих ожидающих, сообщает точное число и соблюдает маски
-/// WAIT/WAKE_BITSET.
 pub fn sys_futex(
     uaddr: u64,
     op: u64,
@@ -200,25 +192,12 @@ pub fn sys_futex(
 }
 
 // bash с job control зовёт wait4 с WUNTRACED (и WCONTINUED с Linux 2.6.10).
-// Оба теперь настоящие: остановленного ребёнка паркует сигнальный путь
-// (`signal::stop_current_group`) и сообщает `(stopsig << 8) | 0x7f`, а ребёнок,
-// возобновлённый SIGCONT, сообщает `0xffff`. Каждое событие сообщается ОДИН раз —
-// отчёт потребляет запись реестра (`compat::reap_child_stop` /
-// `reap_child_continued`), поэтому цикл ожидания продвигается, а не повторяет
-// отчёт.
 pub const WNOHANG: u64 = 1;
 pub const WUNTRACED: u64 = 2;
 pub const WCONTINUED: u64 = 8;
 const RUSAGE_SIZE: u64 = 18 * 8;
 
 /// Опубликовать результат `wait4(2)` в указатели status/rusage вызывающего.
-///
-/// Оба выходных указателя проверялись один раз на входе в syscall, но цикл
-/// ожидания ниже уступает CPU неограниченно долго, и поток-сосед по CLONE_VM
-/// может снять их отображение в этом окне. Повторная проверка обоих прямо перед
-/// записью оставляет исчезнувший буфер при `-EFAULT` вместо записи из ring 0,
-/// падающей в режиме ядра с остановкой машины; проверка обоих до записи любого
-/// означает, что частичный результат не публикуется.
 fn publish_wait_result(status: u64, rusage: u64, code: u32) -> Result<(), Errno> {
     if status != 0 {
         check_user_ptr_writable(status, 4)?;
@@ -258,9 +237,6 @@ pub fn sys_wait4(pid: u64, status: u64, options: u64, rusage: u64) -> Result<u64
     let parent = crate::task::scheduler::current_pid();
     loop {
         // Порядок отчёта: реальный выход перекрывает смену состояния (путь
-        // выхода удаляет ожидающие отчёты stop/continue ребёнка), затем stop
-        // (WUNTRACED), затем continue (WCONTINUED). Каждая ветка потребляет своё
-        // событие.
         if let Some((child, code)) = crate::task::compat::reap_child(parent, wanted) {
             publish_wait_result(status, rusage, wait_status_exited(code))?;
             return Ok(child);
@@ -285,7 +261,6 @@ pub fn sys_wait4(pid: u64, status: u64, options: u64, rusage: u64) -> Result<u64
         }
         // Доставимый сигнал → -EINTR (SIGCHLD пока не доставляется — wait4
         // остаётся на опросе, — но сигнал в стиле `^C` обязан разбудить
-        // ожидающего).
         if crate::arch::x86_64::linux::signal::has_deliverable_current() {
             return Err(Errno::EINTR);
         }
@@ -338,18 +313,11 @@ fn runerr(e: crate::task::process::RunError) -> Errno {
     }
 }
 /// execve(59), путь инструкции `syscall`: заменить CR3/образ и вернуться через
-/// sysretq прямо на точку входа нового ELF с новым начальным стеком System V.
 pub fn sys_execve(regs: &mut SavedRegs, path: u64, argv: u64, envp: u64) -> Result<u64, Errno> {
     let mut budget = 0usize;
     let pathb = exec_cstr(path, &mut budget)?;
     let path = String::from_utf8(pathb).map_err(|_| Errno::EINVAL)?;
     // Право на исполнение проверяется ЗДЕСЬ, на границе syscall, до любой работы
-    // с образом/памятью. Root всё равно нуждается хотя бы в одном x-бите
-    // (`Creds::may`); отсутствующий путь оставляется `exec_linux_image`, который
-    // сообщает ENOENT.
-    //
-    // Заодно запоминаются `mode`/`owner` цели: по ним Linux (`bprm_fill_uid`)
-    // решает setuid/setgid уже ПОСЛЕ успешной загрузки образа, поэтому биты
     // применяются ниже, а не здесь — неудачный exec не должен менять ids.
     let exec_bits = match crate::task::process::exec_target_node(&path) {
         Some(node) => {
@@ -373,10 +341,7 @@ pub fn sys_execve(regs: &mut SavedRegs, path: u64, argv: u64, envp: u64) -> Resu
     let er: Vec<&[u8]> = ev.iter().map(|v| v.as_slice()).collect();
     let image = crate::task::process::exec_linux_image(&path, &ar, &er).map_err(runerr)?;
     // ── setuid/setgid-on-exec (A1) ──────────────────────────────────────────
-    // Linux применяет биты только к успешному exec; образ уже установлен, так
     // что дальше ошибки нет. `S_ISUID` → `euid = suid =` владелец файла,
-    // `S_ISGID` → `egid = sgid =` группа файла; real ids и supplementary-наборы
-    // не трогаются (это делает `su` через `setgroups(2)`).
     if let Some((mode, owner)) = exec_bits {
         let current = crate::task::compat::current_creds();
         let next = current.exec_setid(mode, owner);
@@ -403,11 +368,8 @@ pub fn sys_execve(regs: &mut SavedRegs, path: u64, argv: u64, envp: u64) -> Resu
     regs.rcx = image.entry;
     // Путь инструкции `syscall` (musl): хвост выхода восстанавливает user RSP из
     // per-task слота по +120 прямо над фреймом SavedRegs, поэтому execve обязан
-    // переписать ИМЕННО этот слот; старый глобал на выходе не читается.
     unsafe { ((regs as *mut SavedRegs as *mut u64).add(15)).write(image.initial_rsp) };
     // vfork/posix_spawn: успешный exec — момент, когда родитель имеет право
-    // продолжиться (Linux CLONE_VFORK будит его именно здесь). Вызов дешёвый и
-    // no-op для обычных задач: карта ожиданий пуста.
     crate::task::scheduler::vfork_child_done(crate::task::scheduler::current_pid());
     Ok(0)
 }
@@ -423,10 +385,6 @@ const CLONE_PARENT_SETTID: u64 = 0x100000;
 const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 const CLONE_CHILD_SETTID: u64 = 0x01000000;
 /// `CLONE_DETACHED` (0x400000): устаревший флаг «не нужен ptrace-родитель»,
-/// современный Linux его игнорирует, но musl `pthread_create` его передаёт.
-/// Без него каждый `std::thread::spawn` из static-musl-бинаря получал ENOSYS,
-/// а musl превращал это в `EAGAIN` ("failed to spawn thread") — именно так
-/// падал reader-поток `pagh-desktop` на первом подключении клиента.
 const CLONE_DETACHED: u64 = 0x400000;
 const CLONE_SUPPORTED: u64 = 0xff
     | CLONE_VM
@@ -443,21 +401,8 @@ const CLONE_SUPPORTED: u64 = 0xff
 const CLONE_VFORK: u64 = 0x4000;
 const FORK_SUPPORTED: u64 = 0xff | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
 /// vfork/`posix_spawn` (`CLONE_VM|CLONE_VFORK`, без CLONE_THREAD) использует
-/// тот же набор, что fork, плюс два флага формы.
 const VFORK_SUPPORTED: u64 = FORK_SUPPORTED | CLONE_VM | CLONE_VFORK;
 /// `clone` поддерживает три формы, встречающиеся в compat-бинарях:
-///   * thread clone (CLONE_VM|CLONE_THREAD) — общее адресное пространство;
-///   * fork (без CLONE_VM; glibc fork() = SIGCHLD|CHILD_SETTID|CHILD_CLEARTID)
-///     — глубоко скопированное адресное пространство, ребёнок получает rax=0,
-///     родитель — pid;
-///   * vfork/posix_spawn (CLONE_VM|CLONE_VFORK без CLONE_THREAD, так зовут
-///     musl/glibc `posix_spawn`, а за ними Rust-std `Command::spawn` на
-///     static-musl). Реализовано через COW-fork + блокировку родителя до
-///     `execve`/выхода ребёнка: совместная память vfork не нужна
-///     `posix_spawn`, а копия безопаснее (см.
-///     `process::vfork_linux_process`). Раньше эта форма отвечала ENOSYS, и
-///     `pagh-desktop` не мог запустить ребёнка (`os error 38`).
-/// CLONE_VM БЕЗ CLONE_THREAD и CLONE_VFORK (прямой vfork-хак) остаётся ENOSYS.
 pub fn sys_clone(
     regs: &SavedRegs,
     flags: u64,
@@ -472,8 +417,6 @@ pub fn sys_clone(
             return Err(Errno::ENOSYS);
         }
         // Стек по умолчанию = user RSP вызывающего из per-task слота по +120
-        // над фреймом SavedRegs (глобальная царапина к моменту нашего выполнения
-        // может уже принадлежать потоку-соседу).
         let stack = if child_stack == 0 {
             unsafe { ((regs as *const SavedRegs as *const u64).add(15)).read() }
         } else {
@@ -481,18 +424,6 @@ pub fn sys_clone(
         };
         check_user_ptr(stack.saturating_sub(8), 8)?;
         // Зарегистрировать CompatState ребёнка ДО того, как он сможет
-        // выполниться: spawn ставит ребёнка в очередь, поэтому и постановка, и
-        // регистрация compat идут с выключенными прерываниями (та же схема, что в
-        // `fork_linux_process`). Иначе тик мог бы запланировать ребёнка между
-        // двумя шагами и маршрутизировать его первые syscall'ы как нативные.
-        //
-        // Выходные указатели TID проверяются и пишутся ВНУТРИ того же окна с
-        // выключенными прерываниями. Проверка до spawn и запись после него
-        // оставляли окно вытеснения, в котором поток-сосед, разделяющий это
-        // адресное пространство (CLONE_VM), мог снять страницу, и запись из ring 0
-        // падала с остановкой машины. С замаскированными прерываниями между
-        // проверкой и записью не может выполниться другая задача, а плохой
-        // указатель отказывает до появления ребёнка.
         let tls_value = if flags & CLONE_SETTLS != 0 {
             Some(tls)
         } else {
@@ -519,7 +450,6 @@ pub fn sys_clone(
                 crate::memory::vmm::current_pml4_phys(),
             ) {
                 // У родителя нет compat-состояния: никогда не оставлять
-                // полузапущенного ребёнка в ротации.
                 crate::task::scheduler::remove_ready_pids(&[child]);
                 return Err(Errno::EINVAL);
             }
@@ -542,8 +472,6 @@ pub fn sys_clone(
             return Err(Errno::ENOSYS);
         }
         // musl `__clone` передаёт стек ребёнка явно; glibc posix_spawn — свой
-        // mmap-стек. Ноль — бесполезный кадр (упадёт первым push'ем), поэтому
-        // отвергаем до появления ребёнка.
         if child_stack == 0 {
             return Err(Errno::EINVAL);
         }
@@ -575,7 +503,6 @@ pub fn sys_clone(
             e
         })?;
         // Как Linux: не возвращаться в userspace, пока ребёнок не exec'нёт или
-        // не выйдет. Ребёнок будит нас из execve/reap-пути.
         crate::task::scheduler::vfork_wait(child);
         crate::info!(
             "[linux] vfork: parent pid={} child pid={} exec-or-exit",
@@ -598,12 +525,6 @@ pub fn sys_clone(
         0
     };
     // Оба выходных указателя TID передаются `fork_linux_process`, который
-    // проверяет и публикует их в своём окне с выключенными прерываниями сразу
-    // после постановки ребёнка в очередь. Предварительная проверка здесь и запись
-    // после fork оставляли два окна, в которых поток-сосед, разделяющий
-    // адресное пространство родителя (CLONE_VM), мог снять буфер — запись из
-    // ring 0 останавливала машину, — а сам ребёнок мог выполниться и снять
-    // страницу `child_tid` до того, как пост-fork трансляция запишет через неё.
     let parent_tid_out = if flags & CLONE_PARENT_SETTID != 0 {
         parent_tid
     } else {

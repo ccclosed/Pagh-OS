@@ -30,8 +30,6 @@ mod pkg;
 mod provision;
 mod security;
 /// Boot-time стенд self-test Linux-совместимости, компилируется только с cargo-фичами
-/// `lx_selftest`, `lx_livetest`, `lx_bigindex` или `lx_tlsbig`, так что
-/// обычная сборка/загрузка не меняется.
 #[cfg(any(
     feature = "lx_selftest",
     feature = "lx_livetest",
@@ -83,12 +81,6 @@ pub static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
 pub static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
 /// Загруженные загрузчиком файлы (записи `module_path:` в `limine.conf`).
-///
-/// Путь хранения использует это, чтобы найти образ диска, едущий рядом с
-/// ядром — сам загрузочный носитель становится диском системы, что и делает
-/// машину без поддерживаемого накопителя вообще пригодной (см.
-/// `drivers::memdisk`). Запрос безусловный и стоит одного поиска ответа; без
-/// настроенных модулей ответ просто пустой.
 #[used]
 #[no_mangle]
 #[link_section = ".requests"]
@@ -99,19 +91,9 @@ pub(crate) static KERNEL_BASE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static KERNEL_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// Собственный boot-стек ядра.
-///
 /// ПОЧЕМУ ЯДРО НЕ ИСПОЛЬЗУЕТ СТЕК ЗАГРУЗЧИКА. Limine передаёт управление со
-/// стеком, размер которого выбрал под свои нужды, и каждый вызов ядра до
-/// установки стеков задач планировщиком идёт по нему. Это работает, пока не
-/// перестаёт: при BIOS-загрузке добавление одного вызова в boot-путь увело
 /// легитимную глубину за лимит, переполнение легло на память, которую Limine
-/// положил под стек, и ядро умерло, выбирая инструкцию из уже не замапленной
-/// страницы — краш, который появляется и исчезает от несвязанных изменений
 /// кода, характерный признак переполнения стека, а не логической ошибки.
-/// Собственный стек делает boot-путь независимым от размеров загрузчика.
-///
-/// 128 KiB — половина стека задачи ядра (`KERNEL_STACK_PAGES`), намного больше,
-/// чем boot-путь когда-либо использовал, и это `.bss`: места в образе не стоит.
 #[repr(align(16))]
 struct BootStack([u8; BOOT_STACK_BYTES]);
 
@@ -126,7 +108,6 @@ pub fn _start() -> ! {
     // reference to `BOOT_STACK` is the address taken here (the stack is used by
     // value, never read through the static). Setting RSP to its top does not
     // invalidate anything the compiler holds in registers: the `asm!` block
-    // diverges, so no stack slot of this function is live across it.
     unsafe {
         let top = core::ptr::addr_of!(BOOT_STACK) as u64;
         let top = (top + BOOT_STACK_BYTES as u64) & !0xF;
@@ -146,7 +127,6 @@ fn panic(info: &PanicInfo) -> ! {
     if let Some(loc) = info.location() {
         kprint!("[PANIC] {}:{} — ", loc.file(), loc.line());
         // Паника фатальна (`panic = "abort"`): на машине без serial-порта экран —
-        // единственный свидетель, так что скажите и там.
         drivers::earlyfb::errorln(format_args!("PANIC at {}:{}", loc.file(), loc.line()));
     } else {
         kprint!("[PANIC] ");

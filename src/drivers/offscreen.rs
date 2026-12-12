@@ -1,32 +1,7 @@
 //! Пиксельная поверхность offscreen-сессии терминального окна.
-//!
-//! Сессия `1..` рисует во **свою** копию экрана тех же размеров, что boot
-//! (`framebuffer::dimensions()`), а композитор блитит её в окно. Здесь живёт
 //! сама память: кадры PMM, запиненные pin-ссылкой (`pmm::cow_ref`) ровно как
-//! поверхность `/dev/vtconsole0` ([`super::vtsurface`]).
-//!
 //! # Почему кадры, а не один буфер
-//!
-//! Клиент отображает поверхность через `mmap(PROT_READ, MAP_SHARED)` постранично:
-//! syscall-слой мапит каждый кадр отдельным листом (как у `vtconsole0`), поэтому
 //! кадры не обязаны быть физически смежными. Ядро пишет в них через HHDM
-//! (`vmm::phys_to_virt`), то есть без отдельного окна kernel-VA: `flush`
-//! раскладывает строку прямоугольника по страницам через чистую
-//! [`super::fb_surface::chunk_at`].
-//!
-//! # Жизнь кадров
-//!
-//! Поверхность аллоцируется при первом спавне сессии и живёт до перезагрузки:
-//! `munmap`/exit клиента отпускают **свою** ссылку отображения, но не кадры
-//! поверхности. Переоткрытие окна (`open` после `exit`) переиспользует ту же
-//! память — клиент обязан смотреть на `generation`, чтобы не принять новый
-//! кадр за продолжение старого (это и есть смысл поля в ABI).
-//!
-//! # Поколение кадра
-//!
-//! `generation` инкрементируется на **каждый** flush сессии (контракт `vtfb1`),
-//! а не на каждую операцию рисования: клиент по нему понимает, что поверхность
-//! изменилась, и не блитит её зря.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -60,14 +35,6 @@ fn slot(session: usize) -> Option<usize> {
 }
 
 /// Аллоцировать поверхность сессии (идемпотентно).
-///
-/// Возвращает геометрию поверхности. Повторный вызов для уже
-/// аллоцированной сессии — no-op, который возвращает существующую геометрию:
-/// переоткрытие окна переиспользует кадры (см. модульную документацию).
-///
-/// `None` — PMM не смог выдать кадры или геометрия невозможна; вызывающий
-/// (`framebuffer::init_session`) тогда честно не поднимает консоль сессии, и
-/// `open(/dev/vtfb1)` вернёт `ENODEV`, а не пустое окно.
 pub fn alloc(session: usize, width: usize, height: usize, bpp: usize) -> Option<Geometry> {
     let index = slot(session)?;
     let geometry = fb_surface::geometry(width, height, bpp)?;
@@ -79,7 +46,6 @@ pub fn alloc(session: usize, width: usize, height: usize, bpp: usize) -> Option<
     while pages.len() < geometry.pages {
         let Some(frame) = pmm::alloc_frame() else {
             // Откат: вернуть всё, что успели взять, чтобы неудачный спавн не
-            // вычерпал пул (in-QEMU selftest сравнивает free frames до/после).
             for &frame in &pages {
                 if pmm::cow_unref(frame) {
                     pmm::free_frame(frame);
@@ -105,10 +71,7 @@ pub fn alloc(session: usize, width: usize, height: usize, bpp: usize) -> Option<
 }
 
 /// Освободить поверхность сессии (in-QEMU selftest / перезагрузка сессии).
-///
 /// Возвращает кадры в PMM только когда ушла последняя pin-ссылка; если клиент
-/// всё ещё держит отображение, кадры остаются, а поверхность становится
-/// «пустой» — следующий `alloc` возьмёт новые.
 pub fn free(session: usize) {
     let Some(index) = slot(session) else {
         return;
@@ -124,8 +87,6 @@ pub fn free(session: usize) {
 }
 
 /// Информация о поверхности для `VTFBIOGET_INFO`/`mmap`-клиента.
-///
-/// `None` — поверхность не аллоцирована (сессия не запущена, окно не
 /// открывалось), и `open`/`ioctl` обязаны ответить `ENODEV`.
 pub fn info(session: usize) -> Option<super::vtfb_abi::VtfbInfo> {
     let geometry = geometry(session)?;
@@ -139,10 +100,6 @@ pub fn info(session: usize) -> Option<super::vtfb_abi::VtfbInfo> {
 }
 
 /// `read(2)`-снимок поверхности: 24-байтный заголовок, затем пиксели.
-///
-/// Заголовок собирается на момент чтения (в нём `generation`), пиксели — из
-/// кадров. План раскладки — чистая [`super::vtfb_abi::read_plan`], поэтому
-/// границы заголовка/пикселей не дублируются здесь руками.
 pub fn read_snapshot(session: usize, offset: usize, out: &mut [u8]) -> usize {
     let Some(info) = info(session) else {
         return 0;
@@ -196,15 +153,7 @@ pub fn page(session: usize, page: u64) -> Option<u64> {
 }
 
 /// Скопировать прямоугольник shadow-буфера писателя в поверхность.
-///
-/// `back`/`pitch`/`bpp` — раскладка писателя (`FramebufferWriter::back`): шаг
-/// может быть шире строки поверхности, поэтому копирование идёт построчно.
-/// Каждый flush инкрементирует `generation` — это единственное место, где она
-/// меняется.
-///
-/// Прямоугольник предварительно клипуется по геометрии поверхности; пустое
 /// пересечение — no-op, который не двигает `generation` (клиент не должен
-/// видеть «кадр», которого нет).
 pub fn write_rect(
     session: usize,
     x: usize,
@@ -265,9 +214,6 @@ pub fn write_rect(
 }
 
 /// Линейное чтение поверхности с `offset` (fallback `read(2)`).
-///
-/// Возвращает число фактически скопированных байт — не больше, чем осталось до
-/// конца поверхности.
 pub fn read_at(session: usize, offset: usize, out: &mut [u8]) -> usize {
     let Some(index) = slot(session) else {
         return 0;

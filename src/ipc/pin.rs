@@ -1,9 +1,5 @@
 //! Чистый план захвата пользовательского диапазона для `capture_user` (S4).
-//!
 //! Только `core`, без аллокаций и `unsafe`: модуль общий с host-тестами
-//! (`#[path]`), поэтому здесь нет ядерных зависимостей и разыменования
-//! пользовательских указателей. Арифметика страниц/head/tail и политика прав
-//! листа проверяются на хосте (P72), а не только в QEMU.
 
 #![allow(dead_code)]
 
@@ -43,10 +39,8 @@ pub struct PinPlan {
 
 impl PinPlan {
     /// Построить план; `Ok(None)` для пустого диапазона.
-    ///
     /// `Efault` повторяет контракт `validate::check_user_range`: адрес на
     /// границе user/kernel, переполнение `start + len` или выход за
-    /// `USER_ADDR_MAX` отвергаются до обхода страниц.
     pub fn new(start: u64, len: u64) -> Result<Option<Self>, CaptureError> {
         if len == 0 {
             return Ok(None);
@@ -120,7 +114,6 @@ impl PinPlan {
     }
 
     /// Нужна ли bounce-страница: сервер не должен видеть соседние байты
-    /// клиентской страницы.
     pub fn needs_bounce(&self, index: u64) -> bool {
         if index >= self.pages {
             return false;
@@ -176,10 +169,6 @@ pub struct ServerMap {
 }
 
 /// Политика одной страницы.
-///
-/// Отсутствующий/непользовательский лист — `EFAULT`; huge page и частичный
-/// MMIO — `EINVAL`; запись требует приватного записываемого листа
-/// (`COW`/`RO`/read-only — `EACCES`). Чтение всегда мапится read-only.
 pub fn page_policy(
     facts: LeafFacts,
     access: CaptureAccess,

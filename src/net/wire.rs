@@ -1,17 +1,4 @@
 //! Свои сетевые wire-типы + чистые хелперы encode/decode.
-//!
-//! Заменяет каждый тип `smoltcp::wire`, который использовало ядро. Всё здесь
-//! чистое: байтовые срезы на входе, значения на выходе, без глобалов, железа и
-//! аллокаций — так что модуль host-includable (та же дисциплина, что
-//! `net/http.rs`), и property-тесты могут проверять его напрямую.
-//!
-//! Покрытые слои:
-//!   * Ethernet II framing (14-байтовый заголовок)
-//!   * ARP (RFC 826) сборка/разбор пакета
-//!   * IPv4-заголовок сборка/разбор (+ поля фрагментации), internet checksum
-//!   * ICMP echo request/reply
-//!   * UDP датаграмма сборка/разбор
-//!   * TCP-заголовок сегмента сборка/разбор (опции: MSS, window scaling)
 
 use alloc::string::String;
 use core::fmt;
@@ -207,7 +194,6 @@ impl Ipv6Addr {
     }
 
     /// Build a link-local address fe80::<EUI-64-derived IID> from a MAC
-    /// (flip the U/L bit, insert ff:fe in the middle).
     pub const fn link_local_from_mac(mac: Mac) -> Ipv6Addr {
         let m = mac.0;
         Ipv6Addr([
@@ -234,7 +220,6 @@ impl Ipv6Addr {
 impl fmt::Display for Ipv6Addr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // RFC 5952: lowercase hex, compress the LONGEST run of >=2 zero groups,
-        // leftmost on ties.
         let groups: [u16; 8] =
             core::array::from_fn(|i| u16::from_be_bytes([self.0[i * 2], self.0[i * 2 + 1]]));
         let mut best_start = usize::MAX;
@@ -298,9 +283,6 @@ impl fmt::Display for Ipv6Cidr {
 }
 
 /// Parse an IPv6 text address (with optional `::` compression). Pure.
-///
-/// Handles embedded IPv4 tails (`::ffff:1.2.3.4`), zone suffixes (`%eth0`,
-/// ignored — this kernel has a single interface), and rejects multiple `::`.
 pub fn parse_ipv6_literal(s: &str) -> Option<Ipv6Addr> {
     let s = s.split('%').next()?;
 
@@ -313,7 +295,6 @@ pub fn parse_ipv6_literal(s: &str) -> Option<Ipv6Addr> {
     }
 
     /// Parse one colon-separated run into <=8 groups; an IPv4 dotted-quad may
-    /// occupy the final two groups.
     fn parse_run(run: &str) -> Option<alloc::vec::Vec<u16>> {
         let mut groups = alloc::vec::Vec::new();
         // An empty run ("", from leading/trailing "::") contributes nothing.
@@ -412,7 +393,6 @@ pub fn parse_ipv4_literal(s: &str) -> Option<Ipv4Addr> {
 }
 
 /// Either an IPv4 or an IPv6 address. Transport endpoints and the neighbor
-/// layer carry this so every socket is dual-stack.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpAddr {
     V4(Ipv4Addr),
@@ -466,7 +446,6 @@ pub fn parse_ip_literal(s: &str) -> Option<IpAddr> {
 // ─── Internet checksum ───────────────────────────────────────────────────────
 
 /// One's-complement internet checksum over one or more byte slices.
-/// Odd lengths are padded with a zero byte. Returns the folded complement.
 pub fn checksum(parts: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
     let mut carry_byte: Option<u8> = None;
@@ -500,8 +479,6 @@ pub fn checksum(parts: &[&[u8]]) -> u16 {
 }
 
 /// Verify an internet checksum over `header` where the checksum field itself
-/// lives at `cksum_off`. Returns true when the computed sum (field treated as
-/// zero) equals the stored value.
 pub fn checksum_valid(header: &[u8], cksum_off: usize) -> bool {
     if cksum_off + 2 > header.len() {
         return false;
@@ -521,7 +498,6 @@ pub const ETHERTYPE_ARP: u16 = 0x0806;
 pub const ETHERTYPE_IPV6: u16 = 0x86DD;
 
 /// Build an Ethernet II frame: `dst/src` MACs, `ethertype`, `payload`.
-/// Returns a fresh heap buffer.
 pub fn eth_frame(dst: Mac, src: Mac, ethertype: u16, payload: &[u8]) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::with_capacity(ETH_HDR_LEN + payload.len());
     out.extend_from_slice(&dst.0);
@@ -614,7 +590,6 @@ pub const IPV4_FLAG_DF: u16 = 1 << 14;
 pub const IPV4_FLAG_MF: u16 = 1 << 13;
 
 /// Build an IPv4 header (IHL=5, no options) followed by `payload`, computing
-/// the header checksum. Returns a fresh heap buffer containing the full packet.
 pub fn ipv4_build(
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -659,7 +634,6 @@ pub struct Ipv4Header {
 }
 
 /// Parse an IPv4 header and validate its checksum. Returns the header plus the
-/// payload slice (trimmed to `total_len` when the frame carried padding).
 pub fn ipv4_parse(p: &[u8]) -> Option<(Ipv4Header, &[u8])> {
     if p.len() < IPV4_HDR_MIN {
         return None;
@@ -740,9 +714,6 @@ pub struct Ipv6Header {
 }
 
 /// Parse an IPv6 packet: fixed header + skip Hop-by-Hop / Routing /
-/// Destination-Options extension headers. Fragmented packets are returned with
-/// `proto == IPV6_EXT_FRAGMENT` and `payload_off` pointing at the fragment
-/// header so the caller can run reassembly.
 pub fn ipv6_parse(pkt: &[u8]) -> Option<(Ipv6Header, &[u8])> {
     if pkt.len() < IPV6_HDR_LEN || pkt[0] >> 4 != 6 {
         return None;
@@ -768,8 +739,6 @@ pub fn ipv6_parse(pkt: &[u8]) -> Option<(Ipv6Header, &[u8])> {
     let mut hops = 0;
     while matches!(nh, IPV6_EXT_HOPBYHOP | IPV6_EXT_ROUTING | IPV6_EXT_DESTOPT) {
         // The 8-byte fixed part of every extension header must be fully in
-        // bounds: the length octet at off+1 is part of it (crafted packets
-        // ending exactly at `end` previously read pkt[off+1] out of bounds).
         if off + 2 > end || off + 2 > pkt.len() {
             return None;
         }
@@ -790,7 +759,6 @@ pub fn ipv6_parse(pkt: &[u8]) -> Option<(Ipv6Header, &[u8])> {
 }
 
 /// Parse a fragment header at `payload` start (proto was 44). Returns
-/// `(ident, offset_bytes, more_fragments, data_after_frag_header)`.
 pub fn ipv6_fragment_parse(payload: &[u8]) -> Option<(u32, usize, bool, &[u8])> {
     if payload.len() < 8 {
         return None;
@@ -860,7 +828,6 @@ pub const ND_OPT_PREFIX_INFO: u8 = 3;
 
 /// Build an ICMPv6 message with the MANDATORY pseudo-header checksum.
 /// `msg` must have its checksum bytes (offsets 2..4) zeroed — this helper
-/// writes them.
 #[allow(clippy::too_many_arguments)]
 pub fn icmpv6_build(
     src: Ipv6Addr,
@@ -1010,7 +977,6 @@ pub struct PrefixInfo {
 }
 
 /// Extract the first Prefix Information option from an RA message body
-/// (`msg` starts at the ICMPv6 header). Verifies the checksum.
 pub fn ra_parse_prefix(src: Ipv6Addr, dst: Ipv6Addr, msg: &[u8]) -> Option<PrefixInfo> {
     if msg.len() < 16 || msg[0] != ICMPV6_ROUTER_ADVERT {
         return None;
@@ -1044,7 +1010,6 @@ pub fn ra_parse_prefix(src: Ipv6Addr, dst: Ipv6Addr, msg: &[u8]) -> Option<Prefi
         }
         if opt == ND_OPT_PREFIX_INFO && len >= 32 {
             // Layout: type(0) len(1) PREFIX-LEN(2) FLAGS(3) valid(4..8)
-            //         preferred(8..12) reserved(12..16) prefix(16..32).
             let prefix_len = msg[i + 2];
             let flags = msg[i + 3];
             let valid = u32::from_be_bytes([msg[i + 4], msg[i + 5], msg[i + 6], msg[i + 7]]);
@@ -1123,7 +1088,6 @@ pub fn ipv6_multicast_mac(addr: Ipv6Addr) -> Mac {
 pub const UDP_HDR_LEN: usize = 8;
 
 /// Build a UDP datagram with pseudo-header checksum. Returns the full datagram
-/// ready to hand to [`ipv4_build`] / [`ipv6_build`].
 pub fn udp_build(src: IpEndpoint, dst: IpEndpoint, payload: &[u8]) -> alloc::vec::Vec<u8> {
     let udp_len = (UDP_HDR_LEN + payload.len()) as u16;
     let mut p = alloc::vec::Vec::with_capacity(UDP_HDR_LEN + payload.len());
@@ -1159,8 +1123,6 @@ pub fn udp_build(src: IpEndpoint, dst: IpEndpoint, payload: &[u8]) -> alloc::vec
 }
 
 /// Parse a UDP datagram (payload of an IPv4/IPv6 packet). Returns
-/// `(src_endpoint, dst_endpoint, payload)`; verifies the checksum when non-zero.
-/// For IPv6 the checksum is mandatory and always verified.
 pub fn udp_parse(
     src_ip: IpAddr,
     dst_ip: IpAddr,
@@ -1313,7 +1275,6 @@ pub mod heapless_shim {
 }
 
 /// Parse a TCP segment header and validate its checksum against the enclosing
-/// IPv4 pseudo-header.
 pub fn tcp_parse(src_ip: IpAddr, dst_ip: IpAddr, seg: &[u8]) -> Option<(TcpHeader, &[u8])> {
     if seg.len() < TCP_HDR_MIN {
         return None;
@@ -1379,7 +1340,6 @@ pub fn tcp_parse(src_ip: IpAddr, dst_ip: IpAddr, seg: &[u8]) -> Option<(TcpHeade
     }
 
     // Checksum over pseudo-header + segment: recompute with the field treated
-    // as zero and require an exact match with the stored value.
     let stored = u16::from_be_bytes([seg[16], seg[17]]);
     let mut buf = alloc::vec::Vec::with_capacity(40 + seg.len());
     match (&src_ip, &dst_ip) {
@@ -1413,7 +1373,6 @@ pub fn tcp_parse(src_ip: IpAddr, dst_ip: IpAddr, seg: &[u8]) -> Option<(TcpHeade
 }
 
 /// Build a TCP segment. `options` must be a multiple of 4 bytes (already
-/// padded by the caller). The checksum is computed over the pseudo-header.
 #[allow(clippy::too_many_arguments)]
 pub fn tcp_build(
     src: IpEndpoint,
@@ -1465,7 +1424,6 @@ pub fn tcp_build(
 }
 
 /// Encode up to four SACK blocks as a padded TCP option block
-/// (NOP NOP + kind 5). Empty input yields an empty block.
 pub fn sack_option(blocks: &[(u32, u32)]) -> alloc::vec::Vec<u8> {
     let n = blocks.len().min(4);
     if n == 0 {
@@ -1656,7 +1614,6 @@ mod tests {
 
         let solicit = neighbor_solicit(my_ip, my_mac, target);
         // Solicitation goes to the solicited-node multicast address:
-        // ff02::1:ffXX:XXXX carries the target's low 24 bits.
         let sn = target.solicited_node();
         assert_eq!(&sn.0[..12], &[0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]);
         assert_eq!(&sn.0[13..], &target.0[13..]);
@@ -1685,8 +1642,6 @@ mod tests {
         let my_mac = Mac([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
 
         // Build a minimal RA carrying one Prefix Information option:
-        // /64 prefix 2001:db8:abcd:: on-link+autonomous, valid 3600s.
-        // Body after the 4-byte ICMPv6 header.
         let mut body = alloc::vec::Vec::new();
         body.push(64); // current hop limit
         body.push(0x18); // M/O flags

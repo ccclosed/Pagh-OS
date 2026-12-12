@@ -1,31 +1,5 @@
 //! Своя TCP-реализация (RFC 793 + подмножество современной практики).
-//!
-//! Что реализовано (честный охват):
-//!   * Полный автомат соединения: CLOSED/LISTEN/SYN-SENT/SYN-RCVD/
-//!     ESTABLISHED/FIN-WAIT-1/FIN-WAIT-2/CLOSE-WAIT/LAST-ACK/CLOSING/TIME-WAIT.
-//!   * Активное открытие (`connect`) и пассивное (`listen`, несколько
-//!     одновременных детей на листенер).
-//!   * Sliding-window flow control С window scaling (RFC 7323), согласование MSS,
-//!     немедленные ACK (без delayed-ACK).
-//!   * Ретрансмиссия с оценкой RTO Jacobson/Karels, алгоритм Karn,
-//!     экспоненциальный backoff, persist-style зондирование нулевого окна и
-//!     ограниченный бюджет повторов на фазу (сдача connect => refused).
-//!   * Congestion control: slow start + congestion avoidance (Reno), fast
-//!     retransmit по трём дублирующим ACK. SACK пока нет (задокументированный
-//!     пробел; Reno-recovery остаётся корректным и без него, просто менее
-//!     эффективен при потерях).
-//!   * Очередь приёма вне порядка с генерацией duplicate-ACK.
-//!   * Graceful close в обе стороны; обработка/генерация RST; TIME-WAIT с
-//!     сокращённым (2 с) 2*MSL, уместным для hobby kernel.
-//!
-//! Осознанные упрощения (задокументированы, безопасны на разумных путях):
-//!   * Сегменты, начинающиеся ДО rcv_nxt, трактуются как чистые дубликаты и
-//!     отвечаются свежим ACK (без частичного overlap coalescing).
-//!   * Нет опций SACK / timestamps.
-//!   * Urgent pointer парсится и игнорируется.
-//!
 //! Каждая точка входа выполняется под локом стека из thread-контекста (поток
-//! опроса сети или потоки сисколлов, зовущие примитивы `net::`), так что
 //! внутренний локинг здесь не нужен.
 
 use alloc::collections::VecDeque;
@@ -35,9 +9,6 @@ use super::wire::{self, tcp_build, tcp_parse, IpAddr, IpEndpoint};
 use super::Stack;
 
 /// Delayed-ACK policy (RFC 1123 §4.2.3.1 permits holding one segment's ACK):
-/// emit an ACK every `N` in-order segments. Each outgoing frame is a VM exit
-/// under QEMU, so halving the ACK rate measurably increases throughput; the
-/// tail guard below bounds any hold-off to [`TAIL_ACK_DELAY_TICKS`].
 const ACK_EVERY_N: u8 = 2;
 /// Max ticks an in-order segment may wait for a coalesced ACK.
 const TAIL_ACK_DELAY_TICKS: u64 = 16;
@@ -51,7 +22,6 @@ const RTO_INIT_MS: u32 = 300;
 /// Maximum RTO backoff.
 const RTO_MAX_MS: u32 = 30_000;
 /// Retries before a connect gives up (~tens of seconds worst case; callers
-/// impose their own shorter deadlines on top).
 const CONNECT_MAX_RETRIES: u32 = 5;
 /// Retries before an established connection is declared dead.
 const DATA_MAX_RETRIES: u32 = 15;
@@ -147,7 +117,6 @@ pub struct TcpSock {
     refused: bool,
 
     // SACK (RFC 2013/2883)
-    /// Both sides advertised SACK-Permitted during handshake.
     sack_ok: bool,
     /// We included SACK-Permitted in our SYN / SYN-ACK.
     offered_sack: bool,
@@ -246,7 +215,6 @@ impl TcpSock {
     }
 
     /// Window-scale factor offered for `rx_cap`: smallest s with
-    /// `(rx_cap >> s) <= 65535`, capped per RFC 7323.
     fn offer_scale(rx_cap: usize) -> u8 {
         let mut s = 0u8;
         let mut cap = rx_cap >> 8; // work in announced-field domain
@@ -314,9 +282,6 @@ impl TcpSock {
     }
 
     /// Drain received bytes into `dst`. Returns bytes copied. Flags a
-    /// window-update ACK when the app freed a meaningful chunk of the receive
-    /// buffer — otherwise the peer only learns the window reopened after its
-    /// (multi-second) persist probe.
     pub fn recv_slice(&mut self, dst: &mut [u8]) -> usize {
         let n = core::cmp::min(dst.len(), self.rx.len());
         for slot in dst.iter_mut().take(n) {
@@ -359,9 +324,7 @@ impl TcpSock {
     }
 
     /// Advertised receive-window field for the next outgoing segment.
-    ///
     /// A fully-full receive buffer advertises 0 honestly (the peer must then
-    /// stop and probe); a window update ACK follows once the app drains `rx`.
     fn rcv_wnd_field(&self) -> u16 {
         let free = self.rx_cap - self.rx.len();
         if self.rcv_scale > 0 {
@@ -377,7 +340,6 @@ impl TcpSock {
     }
 
     /// Record peer-reported SACK blocks (clipped to unacked space), keeping
-    /// the list sorted and disjoint.
     fn note_sacked(&mut self, blocks: &wire::heapless_shim::Vec<(u32, u32), 4>) {
         let mut changed = false;
         for &(l, r) in blocks.iter() {
@@ -428,8 +390,6 @@ impl TcpSock {
     }
 
     /// Byte offset (relative to snd_una) of the first unacked, non-SACKed
-    /// byte — the retransmission target. `None` when everything outstanding
-    /// is already covered by SACK blocks.
     fn first_hole(&self) -> Option<usize> {
         let total = self.outstanding_data() as usize;
         let mut off = 0usize;
@@ -453,15 +413,6 @@ impl TcpSock {
 
     /// One-line flow-control snapshot of this socket, for the TLS large-stream
     /// stall watchdog (`net::tls`, issue #19).
-    ///
-    /// When a download stalls, the first question is WHO stopped: the peer
-    /// (it stopped sending because the window we advertised closed), our own
-    /// reader (bytes are buffered in `rx` and nothing drains them), or the
-    /// connection itself (state/timers). The fields below answer exactly that:
-    /// `rx`/`free` show the receive backlog and the space left, `adv_wnd` is
-    /// the window field the next segment will advertise, `wnd_update` says
-    /// whether a window-update ACK is queued, and `rcv_nxt`/`peer_fin_seen`
-    /// show how far the stream got.
     pub(crate) fn diag(&self) -> alloc::string::String {
         alloc::format!(
             "state={:?} rx={}/{} free={} adv_wnd={} rcv_nxt={} rcv_scale={} \
@@ -557,7 +508,6 @@ impl TcpTable {
     }
 
     /// Number of half-open (SYN-RCVD) children of the listener on `port`.
-    /// Used as the accept-backlog occupancy for SYN admission control.
     pub(crate) fn half_open_for(&self, port: u16) -> usize {
         self.socks
             .iter()
@@ -699,10 +649,6 @@ impl TcpTable {
     }
 
     /// Per-poll output pass: transmit new segments, FINs, retransmits.
-    ///
-    /// Free function over the whole stack so per-socket stepping can reach the
-    /// IP/ARP layers below without splitting borrows (the socket table lives
-    /// INSIDE the stack).
     pub(crate) fn poll_all(st: &mut Stack, now: u64) {
         let count = st.tcp.socks.len();
         for h in 0..count {
@@ -757,10 +703,6 @@ fn no_opts() -> alloc::vec::Vec<u8> {
 
 /// SYN / SYN-ACK options: MSS (+ window scale when offered).
 /// MUST stay a multiple of 4 bytes: MSS alone is 4; adding the 1-byte NOP +
-/// 3-byte WS keeps 8. An unaligned block would push trailing bytes past the
-/// declared data offset and they would surface as phantom payload on the wire.
-/// Options for our SYN / SYN-ACK: MSS (+ WS + SACK-Permitted), padded to a
-/// 4-byte boundary with NOPs.
 fn ctrl_options(scale: u8) -> alloc::vec::Vec<u8> {
     let mut o = Vec::new();
     o.extend_from_slice(&[2, 4]);
@@ -803,8 +745,6 @@ fn ack_options_with_sack(s: &TcpSock) -> alloc::vec::Vec<u8> {
 // ─── Listener path ───────────────────────────────────────────────────────────
 
 /// Maximum simultaneously half-open (SYN-RCVD) children per listener. Excess
-/// SYNs are silently dropped — the peer retransmits, giving the backlog time
-/// to drain — so a SYN flood cannot allocate unbounded sockets.
 const LISTEN_BACKLOG: usize = 16;
 
 /// Answer a bare SYN by creating a child socket in SYN-RCVD + SYN-ACK.
@@ -835,8 +775,6 @@ fn listener_input(
         let mut child = TcpSock::new_child(port, src_ep, hdr.seq, iss);
         child.peer_mss = hdr.mss.unwrap_or(DEFAULT_PEER_MSS);
         // Scaling applies only when BOTH SYNs carried the option (RFC 7323):
-        // the client's SYN had no WS option (this is the listener path), so
-        // both scales stay 0 unless the peer offered one.
         child.sack_ok = child.offered_sack && hdr.sack_permitted;
         if let Some(w) = hdr.wscale {
             child.snd_scale = w.min(14);
@@ -872,10 +810,6 @@ fn connected_input(
     now: u64,
 ) {
     // RST: RFC 5961-style validation (simplified) — a blind reset must not
-    // tear down the connection. In SYN-SENT the RST is accepted only when its
-    // ack number acknowledges our SYN (iss+1); otherwise only when its
-    // sequence number falls inside our receive window
-    // [rcv_nxt - rcv_wnd, rcv_nxt + rcv_wnd). Anything else is dropped.
     if hdr.flags & wire::TCP_RST != 0 {
         let (acceptable, ever_established) = {
             let s = st.tcp.get(h).unwrap();
@@ -1026,14 +960,12 @@ fn established_input(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, body: &[u8
 }
 
 /// Process a received ACK: slide the send window, learn the peer window,
-/// update RTT/congestion state, drive FIN-related transitions.
 fn process_ack(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, now: u64) {
     let s = st.tcp.get_mut(h).unwrap();
 
     let valid = seq_lt(s.snd_una, hdr.ack) && seq_le(hdr.ack, s.snd_nxt);
     if valid {
         // Slide: release acknowledged TX bytes (bounded by buffered length —
-        // any excess acknowledges the FIN).
         let advanced = hdr.ack.wrapping_sub(s.snd_una) as usize;
         let drop = advanced.min(s.tx.len());
         for _ in 0..drop {
@@ -1075,7 +1007,6 @@ fn process_ack(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, now: u64) {
         }
 
         // Progress happened: reset the retransmit machinery, restart the timer
-        // while data remains in flight.
         s.rto_deadline = None;
         s.retries = 0;
         s.dup_acks = 0;
@@ -1127,7 +1058,6 @@ fn process_ack(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, now: u64) {
         }
     } else {
         // Not a new ACK: still honour a fresh window advertisement and any
-        // SACK information it carries.
         s.snd_wnd = (hdr.window as u32) << s.snd_scale;
         if hdr.sack_blocks.iter().count() > 0 {
             s.note_sacked(&hdr.sack_blocks);
@@ -1150,7 +1080,6 @@ fn process_ack(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, now: u64) {
 }
 
 /// Try to accept stream bytes + FIN from a segment starting at `seq`.
-/// Returns whether an immediate ACK should be emitted.
 fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> After {
     let s = st.tcp.get_mut(h).unwrap();
     if !s.state.is_data_state() {
@@ -1160,7 +1089,6 @@ fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> 
 
     if seq == rcv {
         // In order: append what fits; anything beyond the buffer is left for
-        // the peer to retransmit (we only ACK what we actually kept).
         let space = s.rx_cap - s.rx.len();
         let n = core::cmp::min(space, body.len());
         for &b in body.iter().take(n) {
@@ -1194,7 +1122,6 @@ fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> 
             s.ooo.push((seq, body.to_vec()));
         }
         // Duplicate-ACK nudges the peer to fill the gap; SACK blocks tell it
-        // exactly which ranges arrived out of order.
         let ack_no = s.rcv_nxt;
         let opts = ack_options_with_sack(s);
         let snd = s.snd_nxt;
@@ -1203,8 +1130,6 @@ fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> 
         After::Nothing
     } else {
         // Segment starts before rcv_nxt. If it EXTENDS past rcv_nxt this is a
-        // partial overlap: trim the already-received front and process the
-        // remainder exactly like an in-order segment.
         let rel = rcv.wrapping_sub(seq) as usize;
         if rel < body.len() {
             let fin2 = fin; // FIN position is recomputed from the trimmed seq
@@ -1222,7 +1147,6 @@ fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> 
 }
 
 /// Consume the peer FIN once every preceding byte is delivered, promoting any
-/// out-of-order segments that became in-order along the way.
 fn consume_fin_and_ooo(st: &mut Stack, h: usize) {
     loop {
         let mut progressed = false;
@@ -1288,7 +1212,6 @@ fn step_sock(st: &mut Stack, h: usize, now: u64) {
     }
 
     // Window update after application reads: without this the peer learns the
-    // window reopened only via its own persist timer (seconds of stall).
     {
         let fire = st
             .tcp
@@ -1527,8 +1450,6 @@ fn timer_step(st: &mut Stack, h: usize, now: u64) {
             );
         } else if outstanding > 0 {
             // Resend starting at the first hole NOT already covered by a SACK
-            // block; when everything outstanding is sacked there is nothing to
-            // recover — just rearm the timer.
             if let Some(off) = s.first_hole() {
                 let n = s.effective_mss().min(s.tx.len() - off);
                 let mut payload = Vec::with_capacity(n);
@@ -1550,10 +1471,7 @@ fn timer_step(st: &mut Stack, h: usize, now: u64) {
             }
         } else if s.snd_wnd == 0 && !s.tx.is_empty() {
             // Persist probe: retransmit the byte AT snd_una (the front of the
-            // send queue) to elicit a window-update ACK from the peer. The
             // sequence number must match that byte's position — probing with
-            // snd_nxt instead would corrupt the stream if the peer accepted
-            // it.
             let b = s.tx.front().copied().unwrap_or(0);
             let seq = s.snd_una;
             let ack_no = s.rcv_nxt;

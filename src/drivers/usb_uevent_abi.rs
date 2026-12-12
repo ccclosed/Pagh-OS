@@ -1,21 +1,9 @@
 //! ABI `/dev/uevent` v2: ровно 144 байта, little-endian, строки — NUL-padded
-//! ASCII.
-//!
 //! Почему отдельный чистый модуль: композитор и Files держат эти смещения у
-//! себя, и единственный способ не разъехаться — host-свойство, которое
-//! фиксирует размер, каждое смещение и все значения `kind`/`flags`/`fs_class`/
-//! `error`. Ядро и тесты компилируют один и тот же файл.
-//!
-//! v1 (128 байт) не смешивается с v2: другой размер и другая `version`, поэтому
-//! v2-читатель отвергает короткую запись, а не читает её первые 128 байт как
-//! «почти v2». `mount[16]` остаётся явным полем: Files открывает точку из
-//! события, а не выводит её из имени устройства, и future `/media/...` не совпадёт
-//! с `dev`. `uuid[16]` — ключ персистентности между reboot (`usbN` не стабилен).
 
 /// `magic` = `"PUEV"` в порядке байтов (little-endian u32).
 pub const MAGIC: u32 = 0x5645_5550;
 /// Версия записи. v1 = 128 байт, v2 = 144; это единственный признак, по
-/// которому читатель понимает, что `uuid` существует.
 pub const VERSION: u16 = 2;
 /// Размер записи v2.
 pub const RECORD_SIZE: usize = 144;
@@ -69,7 +57,6 @@ pub mod error {
 }
 
 /// Одна запись v2 в RAM. Поля — ровно как на проводе; кодирование/декодирование
-/// побайтовое, чтобы не зависеть от выравнивания и `repr(C)` в ABI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub magic: u32,
@@ -91,7 +78,6 @@ pub struct Record {
 
 impl Record {
     /// Нулевая запись с корректными `magic`/`version`: ring инициализируется ею,
-    /// а `encode` всегда переписывает все 144 байта целиком.
     pub const fn zeroed() -> Self {
         Self {
             magic: MAGIC,
@@ -135,7 +121,6 @@ impl Record {
     }
 
     /// Декодировать запись. `None` — чужой `magic` или `version != 2`, то есть
-    /// запись нельзя интерпретировать как v2 (в том числе v1).
     pub fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() < RECORD_SIZE {
             return None;
@@ -166,7 +151,6 @@ impl Record {
 }
 
 /// Скопировать строку в NUL-padded ASCII-поле: не-ASCII → `?`, длина
-/// обрезается до `field.len() - 1`, остаток — NUL.
 pub fn set_str(field: &mut [u8], text: &str) {
     field.fill(0);
     let limit = field.len().saturating_sub(1);

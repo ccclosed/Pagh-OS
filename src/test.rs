@@ -1,13 +1,8 @@
 // test.rs — набор тестов ядра (работает внутри QEMU)
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Число упавших проверок с последнего [`reset_failures`].
-///
-/// `assert_kernel!` не умеет unwind, так что этот счётчик — единственный способ,
-/// которым `run_all` узнаёт, была ли процедура чистой. Безусловная печать `ok` —
-/// это то, из-за чего P21 оставался красным, выглядя зелёным.
 static FAILED_CHECKS: AtomicU32 = AtomicU32::new(0);
 
 pub fn reset_failures() {
@@ -21,11 +16,6 @@ pub fn failed_checks() -> u32 {
 }
 
 /// Проверки текущей процедуры, которые НЕ выполнились, потому что среда их не
-/// поддержала (нет блочного устройства, голодный пул кадров, …).
-///
-/// Пропуск **никогда** не успех: до появления этого счётчика процедура, которая
-/// не могла выполниться, печатала `ok`, так что `SELFTEST SUMMARY: … 0 failed
-/// checks` выглядел зелёным, хотя часть набора вообще не произошла.
 static SKIPPED_CHECKS: AtomicU32 = AtomicU32::new(0);
 
 /// Счётчики пропусков по причинам для текущей работающей процедуры (`reason -> count`).
@@ -34,14 +24,11 @@ static SKIP_REASONS: crate::sync::spinlock::Spinlock<
 > = crate::sync::spinlock::Spinlock::new(alloc::collections::BTreeMap::new());
 
 /// Per-reason skip counts of the whole run. Not cleared by [`reset_failures`]:
-/// the summary is printed after the last routine's reset has wiped the
-/// per-routine map, so without this accumulator the breakdown would print empty.
 static SKIP_REASONS_TOTAL: crate::sync::spinlock::Spinlock<
     alloc::collections::BTreeMap<&'static str, u32>,
 > = crate::sync::spinlock::Spinlock::new(alloc::collections::BTreeMap::new());
 
 /// Clear the run-wide skip accumulator (at the start of every `run_all` pass,
-/// so the count `run_all` returns — and prints — describes ONE pass).
 pub fn reset_skip_totals() {
     SKIP_REASONS_TOTAL.lock().clear();
 }
@@ -137,31 +124,12 @@ mod pmm_tests {
 }
 
 // Property 1: PMM allocate/free round-trip conserves free count.
-//
-// For any sequence of `alloc_frame`/`free_frame` calls where every freed frame
 // was previously allocated and not double-freed, the reported `free_frames()`
-// after the sequence equals the count before, and no frame address is handed
-// out to two live allocations simultaneously.
-//
-// **Validates: Requirements 8.1**
-//
-// Property 2: PMM never allocates reserved memory.
-//
-// For any PMM state initialized from a memory map, no address returned by
-// `alloc_frame` falls below 1 MB and every returned address is page-aligned
-// (the directly-testable surface of the reserved-memory guarantee).
-//
-// **Validates: Requirements 8.2, 8.4**
-//
-// Both routines are NON-DESTRUCTIVE: every frame allocated during the routine
-// is freed before the routine returns, so `free_frames()` is restored to its
-// pre-test value and the rest of the harness / running kernel is undisturbed.
 mod pmm_prop_tests {
     use crate::memory::pmm;
     use alloc::vec::Vec;
 
     /// Tiny xorshift64 PRNG, kept local to the test module so the property
-    /// routines are deterministic and self-contained (no host RNG in no_std).
     struct XorShift64 {
         state: u64,
     }
@@ -183,8 +151,6 @@ mod pmm_prop_tests {
     }
 
     /// Property 1: a randomized sequence of alloc/free operations conserves the
-    /// free count on round-trip and never hands the same frame to two live
-    /// allocations simultaneously.
     pub fn round_trip_conserves_count() {
         let before = pmm::free_frames();
         let mut rng = XorShift64::new(0x2545F4914F6CDD1D);
@@ -252,7 +218,6 @@ mod pmm_prop_tests {
     }
 
     /// Property 2: every address `alloc_frame` returns is at/above 1 MB and is
-    /// page-aligned. Non-destructive: all allocated frames are freed afterward.
     pub fn never_allocates_reserved() {
         let before = pmm::free_frames();
         let mut allocated: Vec<u64> = Vec::new();
@@ -283,24 +248,11 @@ mod pmm_prop_tests {
 }
 
 // Property 15: Contiguous frame allocation is non-overlapping and contiguous.
-//
-// For any successful `alloc_frames_contiguous(n)`, the returned base is
-// page-aligned and `>= 0x100000`; all `n` frames were previously free and are
-// now used (the free count drops by exactly `n`); the run overlaps no other
-// live allocation (neither a separately-held single frame nor any other
-// contiguous run); and freeing every run restores the PMM free count.
-//
-// **Validates: Requirements 2.1, 2.2, 2.3**
-//
-// NON-DESTRUCTIVE: every contiguous run and the held single frame allocated
-// during the routine are freed before it returns, restoring `free_frames()` to
-// its pre-test value.
 mod pmm_contig_prop_tests {
     use crate::memory::pmm;
     use alloc::vec::Vec;
 
     /// Tiny xorshift64 PRNG, kept local so the routine is deterministic and
-    /// self-contained (mirrors the one in `pmm_prop_tests`).
     struct XorShift64 {
         state: u64,
     }
@@ -321,7 +273,6 @@ mod pmm_contig_prop_tests {
     }
 
     /// Two frame ranges `[a, a+na*4096)` and `[b, b+nb*4096)` overlap iff
-    /// `a < b+nb*4096` and `b < a+na*4096`.
     fn runs_overlap(a: u64, na: usize, b: u64, nb: usize) -> bool {
         let ae = a + (na as u64) * 4096;
         let be = b + (nb as u64) * 4096;
@@ -329,15 +280,6 @@ mod pmm_contig_prop_tests {
     }
 
     /// Property 15: contiguous allocations are aligned, above 1 MB, consume
-    /// exactly `n` previously-free frames, never overlap each other or a
-    /// separately-held allocation, and round-trip the free count on free.
-    ///
-    /// Runs ≥100 randomized trials. Each trial holds one separate single frame,
-    /// performs several random-sized contiguous allocations (verifying
-    /// alignment, the exact free-count delta, exclusion of the held frame, and
-    /// mutual non-overlap), then frees every run and the held frame so the trial
-    /// frees every data frame it maps; the page tables `vmm::map` allocates for
-    /// fresh addresses stay charged (documented, no teardown API).
     pub fn contiguous_alloc_non_overlapping() {
         let before = pmm::free_frames();
         let mut rng = XorShift64::new(0x15C0_FFEE_15A1_1000);
@@ -408,31 +350,6 @@ mod pmm_contig_prop_tests {
 }
 
 // Property 3: VMM map/translate consistency.
-//
-// When a page-aligned physical frame is mapped to a virtual page with `map`,
-// an immediately-following `virt_to_phys` of that page returns the mapped
-// frame; after `unmap`, `virt_to_phys` of that page returns no translation.
-//
-// **Validates: Requirements 9.1, 9.2**
-//
-// Property 4: User mapping accessibility propagation.
-//
-// When a page is mapped with `USER_ACCESSIBLE`, every intermediate page-table
-// entry (PML4, PDPT, PD) on that page's walk — and the leaf PTE — also carries
-// `USER_ACCESSIBLE`.
-//
-// **Validates: Requirements 9.3**
-//
-// NON-DESTRUCTIVE / NON-CLOBBERING: both routines pick test virtual addresses
-// in regions that should not collide with live kernel/heap/stack/HHDM
-// mappings, and BEFORE mapping they assert the address is currently unmapped
-// (`virt_to_phys == None`). If a chosen address is unexpectedly already mapped,
-// the routine relocates to another candidate or skips with a passing note
-// rather than clobbering the live mapping. Each leaf data frame allocated is
-// freed before returning so `pmm::free_frames()` is restored. The intermediate
-// page-table frames that `map()` allocates are NOT reclaimed (the VMM has no
-// table-reclaim path); this is a small, deliberate, documented leak — only the
-// leaf data frame is freed.
 mod vmm_prop_tests {
     use crate::memory::pmm;
     use crate::memory::vmm;
@@ -440,9 +357,6 @@ mod vmm_prop_tests {
     use x86_64::VirtAddr;
 
     /// Higher-half canonical candidates for Property 3. These sit above the
-    /// kernel image but outside the heap/stack/HHDM windows the kernel uses, so
-    /// they should be unmapped at test time. We still verify each is unmapped
-    /// before touching it.
     const KERNEL_TEST_VIRTS: [u64; 3] = [
         0xFFFF_8F00_0000_0000,
         0xFFFF_8F00_0010_0000,
@@ -457,8 +371,6 @@ mod vmm_prop_tests {
     ];
 
     /// Pick the first candidate from `cands` that is currently unmapped.
-    /// Returns `None` if every candidate is already mapped (so the caller can
-    /// skip gracefully rather than clobber a live mapping).
     fn first_unmapped(cands: &[u64]) -> Option<u64> {
         for &v in cands {
             if vmm::virt_to_phys(v).is_none() {
@@ -469,8 +381,6 @@ mod vmm_prop_tests {
     }
 
     /// Property 3: map then translate returns the mapped frame (Req 9.1); after
-    /// unmap there is no translation (Req 9.2). Non-destructive: the leaf frame
-    /// is freed afterward.
     pub fn map_translate_unmap_consistency() {
         let before = pmm::free_frames();
 
@@ -499,7 +409,6 @@ mod vmm_prop_tests {
             Ok(()) => {}
             Err(_) => {
                 // Mapping failed (e.g. OOM building intermediates); clean up the
-                // leaf frame and skip.
                 pmm::free_frame(frame);
                 assert_kernel!(true, "vmm map/translate: map failed, skipped");
                 return;
@@ -521,14 +430,9 @@ mod vmm_prop_tests {
         );
 
         // Return the leaf data frame. The PMM free count is *not* restored
-        // exactly: the intermediate page tables `vmm::map` created for these
-        // never-before-used addresses stay charged (the VMM has no teardown API).
-        // That overhead is documented rather than reclaimed.
         pmm::free_frame(frame);
 
         // The single leaf frame round-trips; intermediate tables (if any were
-        // freshly allocated for these never-before-used addresses) are a
-        // documented leak, so we only assert we did not lose the leaf frame.
         assert_kernel!(
             pmm::free_frames() <= before,
             "vmm map/translate: leaf frame freed (intermediate tables may leak)"
@@ -536,9 +440,6 @@ mod vmm_prop_tests {
     }
 
     /// Property 4 / Req 9.3: a USER_ACCESSIBLE leaf forces USER_ACCESSIBLE on
-    /// every intermediate entry (PML4, PDPT, PD) along its walk, and on the leaf
-    /// PTE itself. We walk the tables manually via the HHDM since the VMM does
-    /// not expose intermediate entries. Non-destructive: leaf frame freed.
     pub fn user_accessible_propagates_to_intermediates() {
         // Choose a safe, currently-unmapped lower-half (user) test address.
         let test_virt = match first_unmapped(&USER_TEST_VIRTS) {
@@ -575,14 +476,9 @@ mod vmm_prop_tests {
         let ua = PageTableFlags::USER_ACCESSIBLE;
 
         // Manually walk PML4 -> PDPT -> PD -> PT, asserting USER_ACCESSIBLE at
-        // each level. Reading a table requires dereferencing its HHDM-mapped
-        // physical frame as a `*const PageTable`.
-        //
         // SAFETY: every page-table frame is mapped read-only-for-our-purposes
         // into the HHDM window by Limine (same invariant the VMM's own walker
         // relies on), so `phys_to_virt(table_phys) as *const PageTable` is a
-        // valid, aligned pointer for the lifetime of the kernel address space.
-        // We only read entries here; we never mutate through these references.
         unsafe {
             // PML4 (root).
             let pml4_virt = vmm::phys_to_virt(vmm::current_pml4_phys());
@@ -644,31 +540,13 @@ mod vmm_prop_tests {
 }
 
 // Fork-COW frame ownership (round-2 audit F-r2-arch-1 / F-r2-arch-2).
-//
-// `fork_user_space_cow` shares leaves with `COW_BIT` + `pmm::cow_ref`; every
 // path that detaches a leaf must release exactly one reference and free the
-// frame only when it was the last one. These routines drive the real PMM and
-// page tables for the three properties the audit broke:
-//
-//   * `cow_ref`/`cow_unref` account per address space and never free early
-//     (F-r2-arch-1 root cause; also pins the PMM free guard);
-//   * `vmm::release_user_leaf` frees a private leaf, only unrefs a shared one,
-//     and frees the shared frame when the last PTE goes away (munmap /
-//     mprotect(PROT_NONE) / MAP_FIXED replacement path);
-//   * `vmm::map` refuses to overwrite a live COW leaf, and
-//     `vmm::set_user_leaf_flags` keeps the marker (the exploit's
-//     mprotect(RW) step).
-//
-// Non-destructive: each leaf data frame is allocated and freed exactly once;
-// the intermediate page-table frames `vmm::map` creates for the never-used
-// scratch VAs are a documented leak (same as the existing VMM property tests).
 mod cow_ownership_tests {
     use crate::memory::pmm;
     use crate::memory::vmm::{self, LeafRelease, VmError};
     use x86_64::structures::paging::PageTableFlags;
 
     /// Lower-half scratch candidates (same set as `vmm_prop_tests`). They are
-    /// verified to be unmapped before use.
     const USER_TEST_VIRTS: [u64; 3] = [
         0x0000_6000_0000_0000,
         0x0000_6000_0010_0000,
@@ -684,7 +562,6 @@ mod cow_ownership_tests {
     }
 
     /// COW accounting: two sharers, one release does not free, the second does;
-    /// the PMM's ownership guard refuses an early `free_frame`.
     pub fn refcount_accounting() {
         let before = pmm::free_frames();
         let Some(frame) = pmm::alloc_frame() else {
@@ -756,7 +633,6 @@ mod cow_ownership_tests {
             }
         };
         // COW leaves are read-only in hardware: write access is granted by a
-        // copy-on-write fault, never by a writable shared PTE.
         let cow_flags = PageTableFlags::PRESENT
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE
@@ -807,7 +683,6 @@ mod cow_ownership_tests {
             "re-flagging a COW leaf keeps the marker"
         );
         // Read the raw leaf PTE: `page_flags` intersects the walk hierarchy and
-        // masks leaf-only software bits such as COW_BIT.
         let flags = vmm::walk_pte(va1).expect("COW leaf present").flags();
         assert_kernel!(flags.contains(vmm::COW_BIT), "COW_BIT survives mprotect");
         assert_kernel!(
@@ -871,31 +746,11 @@ mod cow_ownership_tests {
 }
 
 // Property 5: Heap allocations are non-overlapping and aligned.
-//
-// For any sequence of `alloc`/`dealloc` calls, every live allocation returns a
-// pointer satisfying the requested `Layout` alignment, and no two live
-// allocations' byte ranges overlap.
-//
-// **Validates: Requirements 10.3**
-//
-// The routine drives the global allocator (`linked_list_allocator::LockedHeap`)
-// directly through `alloc::alloc::{alloc, dealloc}` so it controls the exact
-// `Layout` (size + power-of-two alignment) of every request. It keeps a `Vec`
-// of live allocations and, on each randomized iteration, either allocates
-// (asserting the returned pointer is aligned and its byte range overlaps no
-// existing live range) or frees one live allocation. The EXACT `Layout` used to
-// allocate is recorded and passed back to `dealloc`, as `GlobalAlloc` requires.
-//
-// NON-DESTRUCTIVE: every allocation still live at the end is freed before the
-// routine returns, restoring the heap to its prior state. The heap is a fixed
-// 256 KB region, so null returns (out-of-memory) are treated as skips, not
-// failures, and sizes/iteration counts are kept modest to avoid exhausting it.
 mod heap_prop_tests {
     use alloc::alloc::{alloc, dealloc, Layout};
     use alloc::vec::Vec;
 
     /// Tiny xorshift64 PRNG, kept local so the routine is deterministic and
-    /// self-contained (mirrors the one in `pmm_prop_tests`).
     struct XorShift64 {
         state: u64,
     }
@@ -916,15 +771,11 @@ mod heap_prop_tests {
     }
 
     /// Two byte ranges `[a, a+sa)` and `[b, b+sb)` overlap iff `a < b+sb` and
-    /// `b < a+sa`.
     fn ranges_overlap(a: usize, sa: usize, b: usize, sb: usize) -> bool {
         a < b + sb && b < a + sa
     }
 
     /// Property 5: across a randomized alloc/dealloc sequence, every live
-    /// allocation is aligned to its requested `Layout` and no two live
-    /// allocations' byte ranges overlap (Req 10.3). Non-destructive: all
-    /// still-live allocations are freed before returning.
     pub fn allocations_non_overlapping_and_aligned() {
         let mut rng = XorShift64::new(0x106EB7A1C9D3F00D);
 
@@ -1023,24 +874,12 @@ mod spinlock_tests {
 }
 
 // Property 6: Spinlock restores interrupt state.
-//
-// For any interrupt-enabled state on entry, acquiring then releasing a
-// `Spinlock` leaves the interrupt flag (RFLAGS.IF) in exactly the state it had
-// before acquisition.
-//
-// **Validates: Requirements 2.3, 2.4**
-//
-// Each routine establishes a known pre-acquisition interrupt state, asserts the
 // lock disables interrupts while held, and asserts that on guard drop the flag
-// is restored to that pre-state. Each routine saves the CPU interrupt state it
-// was entered with and restores it before returning, so the routines do not
-// disturb the rest of the harness.
 mod spinlock_irq_tests {
     use crate::arch::cpu::{disable_interrupts, enable_interrupts, interrupts_enabled};
     use crate::sync::spinlock::Spinlock;
 
     /// Pre-state = interrupts disabled. After lock/unlock, IF must be restored
-    /// to disabled (its pre-acquisition value).
     pub fn irq_restore_when_disabled() {
         let entry = interrupts_enabled();
 
@@ -1072,7 +911,6 @@ mod spinlock_irq_tests {
     }
 
     /// Pre-state = interrupts enabled. The lock must disable IF while held, and
-    /// on release restore IF to enabled (its pre-acquisition value).
     pub fn irq_restore_when_enabled() {
         let entry = interrupts_enabled();
 
@@ -1107,9 +945,6 @@ mod scheduler_tests {
     use alloc::vec::Vec;
 
     /// The live LAPIC timer tick requeues the preempted current task into
-    /// READY_QUEUE at arbitrary moments, so pop order is not deterministic
-    /// while interrupts are open. Mask ticks and snapshot-drain the queue;
-    /// `resume` restores the drained tasks in their original order.
     fn quiesce() -> (bool, Vec<Tcb>) {
         let entry_if = interrupts_enabled();
         disable_interrupts();
@@ -1203,28 +1038,11 @@ mod elf_tests {
 }
 
 // Property 8: ELF loader rejects malformed binaries.
-//
-// For any byte buffer that is NOT a valid little-endian 64-bit ET_EXEC x86_64
-// ELF — bad magic, wrong class, wrong data encoding, wrong type, wrong machine,
-// bad version, truncated headers, a program-header table out of bounds, a
-// segment file range out of bounds, `p_filesz > p_memsz`, or a non-canonical /
 // overflowing virtual address — `ElfLoader::load` returns `Err` rather than
-// mapping memory or panicking.
-//
-// **Validates: Requirements 13.2**
-//
-// NON-DESTRUCTIVE: every case here is a REJECTION case. `ElfLoader::load`
-// validates the full program-header table BEFORE it creates the user PML4 or
-// maps a single segment, so each call below returns `Err` without allocating a
-// PML4, allocating frames, or installing a foreign CR3 — the live kernel
-// address space is never touched. The happy-path (`is_ok`) case is intentionally
-// NOT exercised here (it would create + leak a user PML4 and frames); the
-// existing `elf_tests::valid` routine covers the happy path once.
 mod elf_prop_tests {
     use crate::vfs::elf::{Elf64Header, Elf64ProgramHeader, ElfLoader};
 
     // Header field offsets (little-endian on disk), per the ELF64 spec and the
-    // exact layout produced by `elf_tests::make_elf`.
     const EI_CLASS: usize = 4; // u8  : 2 == ELFCLASS64
     const EI_DATA: usize = 5; // u8  : 1 == ELFDATA2LSB
     const E_TYPE: usize = 16; // u16 : 2 == ET_EXEC
@@ -1233,15 +1051,12 @@ mod elf_prop_tests {
     const E_PHOFF: usize = 32; // u64 : program-header table file offset
 
     // Program-header field offsets *within* the phdr (phdr begins at the end of
-    // the ELF header, i.e. at `size_of::<Elf64Header>()`).
     const P_OFFSET: usize = 8; // u64 : file offset of segment data
     const P_VADDR: usize = 16; // u64 : virtual address of segment
     const P_FILESZ: usize = 32; // u64 : bytes of segment in file
     const P_MEMSZ: usize = 40; // u64 : bytes of segment in memory
 
     /// Build a valid LE 64-bit ET_EXEC x86_64 ELF with a single PT_LOAD program
-    /// header, identical in layout to `elf_tests::make_elf`. Each mutation case
-    /// starts from a fresh copy of this so corruptions are independent.
     fn make_elf(entry: u64) -> alloc::vec::Vec<u8> {
         let hs = core::mem::size_of::<Elf64Header>();
         let ps = core::mem::size_of::<Elf64ProgramHeader>();
@@ -1289,7 +1104,6 @@ mod elf_prop_tests {
     }
 
     /// Tiny xorshift64 PRNG, local + deterministic (mirrors the other property
-    /// modules in this file). Used only for the bounded fuzz loop.
     struct XorShift64 {
         state: u64,
     }
@@ -1310,9 +1124,6 @@ mod elf_prop_tests {
     }
 
     /// Property 8: every malformed-binary mutation is rejected with `Err`, and
-    /// none of them maps memory or panics (they all return before the loader
-    /// creates a PML4). Each case starts from a fresh valid baseline and applies
-    /// exactly one corruption.
     pub fn rejects_malformed() {
         let ph = ph_base();
 
@@ -1419,7 +1230,6 @@ mod elf_prop_tests {
         // --- p_filesz > p_memsz ----------------------------------------------
         let mut d = make_elf(0x401000);
         // Keep the file range valid (filesz fits in the buffer) but make memsz
-        // smaller so the filesz>memsz check is what triggers the rejection.
         put_u64(&mut d, ph + P_FILESZ, 32);
         put_u64(&mut d, ph + P_MEMSZ, 16);
         assert_kernel!(ElfLoader::load(&d).is_err(), "rejects p_filesz > p_memsz");
@@ -1448,22 +1258,9 @@ mod elf_prop_tests {
     }
 
     /// Bounded fuzz loop: take a valid ELF, flip a random byte somewhere in the
-    /// header / program-header region, and assert `load()` runs to completion.
     /// Because `no_std` cannot catch a panic, part of the value of this routine is
     /// simply that it returns at all — a panic inside `load` aborts the kernel.
-    ///
     /// Every iteration also checks the PMM: a **rejected** load must leave
-    /// `pmm::free_frames()` exactly as it found it. That is the regression this
-    /// routine exists for — a single mutation of `p_memsz` used to allocate and
-    /// map segment pages, fail, and keep all of them (443 MiB of the pool in one
-    /// call, after which the guest could not spawn a process at all).
-    ///
-    /// An `Ok` iteration maps a live user address space that the returned
-    /// `ElfProcess` owns; the test drops it, so such iterations (rare: only flips
-    /// in fields that stay loadable, e.g. `p_align`) legitimately consume frames.
-    /// They are counted and reported rather than treated as a leak; the routine
-    /// below fuzzes only fields that must be rejected, which pins the invariant
-    /// with no exemptions.
     pub fn fuzz_header_no_panic() {
         let hs = core::mem::size_of::<Elf64Header>();
         let ps = core::mem::size_of::<Elf64ProgramHeader>();
@@ -1492,11 +1289,6 @@ mod elf_prop_tests {
                 Ok(proc) => {
                     accepted += 1;
                     // An `Ok` load hands back a live address space that this test
-                    // now owns: release it, or the loop retains ~1.8k frames per
-                    // iteration and starves every routine that runs after it (the
-                    // pool was measured going from 113 620 free frames to 0 inside
-                    // this one routine, after which anything spawning a kernel
-                    // thread panicked and took the suite's verdict with it).
                     if crate::task::scheduler::drop_exclusive_user_space(proc.pml4_phys) {
                         released += 1;
                     } else {
@@ -1538,9 +1330,6 @@ mod elf_prop_tests {
     }
 
     /// Every mutation of a field that **must** invalidate an image is rejected
-    /// before the loader allocates anything: `free_frames()` is untouched.
-    ///
-    /// This is the strict half of the fuzz property — no `Ok` exemption here.
     pub fn rejected_images_never_touch_the_pmm() {
         const MAX: u64 = ElfLoader::MAX_IMAGE_BYTES;
         let p = ph_base();
@@ -1548,7 +1337,6 @@ mod elf_prop_tests {
 
         // Each case mutates a field that cannot stay valid, either in the header
         // or in the single program header. `load` must refuse all of them in its
-        // validation pass, i.e. before the first `alloc_frame`.
         let cases: &[(&str, usize, u64)] = &[
             ("magic", 0, 0),
             ("class", EI_CLASS, 1),
@@ -1584,7 +1372,6 @@ mod elf_prop_tests {
                 "rejected image consumes no PMM frame (nothing is allocated)"
             );
             // Report the refusal reason (the `Err` string), not the result
-            // struct: `ElfProcess` has no `Debug`.
             let reason = match result {
                 Err(e) => e,
                 Ok(_) => "accepted",
@@ -1597,8 +1384,6 @@ mod elf_prop_tests {
         }
 
         // `e_phentsize` below the ELF64 program-header size: a `u16` write, so the
-        // neighbouring `e_phnum` stays 1 — a `u64` write would zero it and an image
-        // with no program headers legitimately loads "nothing" (Ok).
         let mut d = make_elf(0x401000);
         put_u16(&mut d, 54, 8);
         let before = crate::memory::pmm::free_frames();
@@ -1613,7 +1398,6 @@ mod elf_prop_tests {
         );
 
         // `p_filesz > p_memsz` (the bss tail would be negative) is its own case:
-        // it needs two fields set together.
         let mut d = make_elf(0x401000);
         put_u64(&mut d, p + P_FILESZ, 0x2000);
         put_u64(&mut d, p + P_MEMSZ, 0x1000);
@@ -1631,7 +1415,6 @@ mod elf_prop_tests {
 
     /// The exact leak this fix closes: a legal-looking but huge `p_memsz` used to
     /// be mapped eagerly, fail on PMM exhaustion, and keep every frame. It must
-    /// now be refused *before* the first allocation, and the documented mutation
     /// value (443 MiB) must leave the pool untouched.
     pub fn oversized_segment_is_refused_before_allocating() {
         let p = ph_base();
@@ -1652,12 +1435,6 @@ mod elf_prop_tests {
 
     /// The rollback guard itself, with real frames: mapping three pages and then
     /// dropping the guard must return every frame to the PMM **and** leave no live
-    /// translation behind (unmap before free).
-    ///
-    /// The loader's own late-failure paths (allocator exhaustion, a failing
-    /// `vmm::map`, a translation that vanished under it) cannot be triggered
-    /// deterministically from a test fixture, so the guard they rely on is
-    /// exercised directly.
     pub fn mapped_frames_guard_rolls_back() {
         use crate::vfs::elf::MappedFrames;
         use x86_64::structures::paging::PageTableFlags;
@@ -1696,9 +1473,6 @@ mod elf_prop_tests {
             "guard test: rollback unmaps the page"
         );
         // `vmm::map` also allocated the PDPT/PD/PT chain for this fresh range (3
-        // frames) and the guard deliberately does not free page tables — it owns
-        // data frames only. So the bound is exactly those 3: any further loss
-        // means a data frame was not returned.
         let consumed = before.saturating_sub(crate::memory::pmm::free_frames());
         assert_kernel!(
             consumed <= 3,
@@ -1708,17 +1482,6 @@ mod elf_prop_tests {
 }
 
 // Property 9: Logging level filter monotonicity.
-//
-// For any active level L, a message at level M is enabled iff M is at or above
-// L in severity. With the facade's numbering (more verbose = higher number),
-// `enabled(M)` is true iff `(M as u8) <= (L as u8)`.
-//
-// **Validates: Requirements 3.2, 3.3**
-//
-// The routine saves the current active level on entry and restores it before
-// returning, so it does not disturb global logging state used by later boot
-// logging. It iterates every active level L over all 5 levels, and for each L
-// iterates every message level M over all 5 levels, asserting the iff relation.
 mod log_tests {
     use crate::log::{self, Level};
 
@@ -1750,22 +1513,11 @@ mod log_tests {
 }
 
 /// Regression tests for the log mirror's fixed-size line buffer.
-///
-/// These live in the in-QEMU suite rather than in `host-tests` because
-/// `logfile.rs` pulls in the ring's spinlock and the VFS flusher; only
-/// `FixedLine` is pure, and that is the type the test drives. The bug it pins
 /// down is a real crash: `panic = "abort"`, so an out-of-bounds write in the
-/// formatter is not a red test, it is a dead machine.
 mod logfile_tests {
     use core::fmt::Write;
 
     /// A log line longer than `LINE_MAX` must be truncated, never overrun.
-    ///
-    /// `FixedLine::write_str` used to truncate by writing the newline marker
-    /// when `len == LINE_MAX - 1` and returning; the `core::fmt` machinery then
-    /// kept calling `write_str` for the remaining pieces of the same message,
-    /// and the next call wrote `buf[LINE_MAX]` — `index out of bounds: len is
-    /// 200 but index is 200`. An E2E run hit it while formatting an ext2
     /// superblock dump into an `[ERROR]` line; on a real machine the same panic
     /// kills the kernel, because `panic = "abort"`.
     pub fn overlong_line_is_truncated_not_panicking() {
@@ -1838,18 +1590,9 @@ mod vfs_tests {
 }
 
 // ============================================================================
-// ============================================================================
 // procfs: синтетический /proc (issue #11, контракт docs/procfs.md)
-// ============================================================================
-//
-// Read-only по построению: только `lookup_path` / `readdir` / `read` / `size`.
-// Ничто здесь не открывает дескриптор, не ставит `CompatState`, не трогает PMM или
 // IF и не мутирует VFS, так что процедура неразрушающая (AGENTS.md инвариант 8)
-// Nothing here opens a descriptor, installs `CompatState`, touches the PMM or IF,
 // or mutates the VFS, so the routine is non-destructive (AGENTS.md invariant 8)
-// and safe to run from the shell thread — which has no `CompatState`, which is
-// exactly why the `/proc/self` half of the contract is asserted to be *invisible*
-// here (the Linux-process half is verified end to end from a guest binary).
 mod procfs_tests {
     use crate::arch::x86_64::linux::mem::{MmapBacking, MmapRegion, VmRegionSet};
     use crate::sync::spinlock::Spinlock;
@@ -1949,10 +1692,7 @@ mod procfs_tests {
             "procfs: /proc readdir order"
         );
         // The `MountNode` wrapper does not forward `fs_ino`, so `/proc` itself
-        // reports the synthetic (FNV) identity of the mount name — the documented
         // status quo (docs/procfs.md §2.3). What must hold is that the files below
-        // it carry real, distinct, path-stable inodes, so `getdents64` and `stat`
-        // cannot disagree about a file's identity.
         let mut seen_inos: Vec<u64> = Vec::new();
         for name in [
             "cpuinfo",
@@ -1988,10 +1728,7 @@ mod procfs_tests {
         );
 
         // ── /proc/net/dev: шапки дословно + живая строка eth0 ───────────────
-        //
         // Контракт docs/procfs.md §15: две Linux-шапки и по строке на
-        // интерфейс с 16 числовыми полями. Канала может не быть (QEMU без
-        // NIC и без xHCI) — тогда честны только шапки, и это SKIP, не FAIL.
         let net_node = match vfs::lookup_path("/proc/net") {
             Ok(n) => n,
             Err(_) => {
@@ -2030,7 +1767,6 @@ mod procfs_tests {
             Some(stats) => {
                 let row = net_lines.next().unwrap_or("");
                 // Имя печатается шириной 6, как `%6s` в Linux; префикс строим
-                // из имени канала, а не из литерала eth0.
                 let prefix = alloc::format!("{:>6}:", stats.name);
                 let rest = row.strip_prefix(prefix.as_str()).unwrap_or("");
                 assert_kernel!(
@@ -2138,7 +1874,6 @@ mod procfs_tests {
         assert_eq_kernel!(idle_field, "0.00", "procfs: idle field is 0.00");
 
         // ── /proc/version, /proc/filesystems, /proc/loadavg (slice 3) ────────
-        // The version is this crate's real version, not a Linux release string.
         let version = read_path("/proc/version");
         let version_text = core::str::from_utf8(&version).unwrap_or("");
         assert_kernel!(
@@ -2175,7 +1910,6 @@ mod procfs_tests {
         }
 
         // Three numerically valid averages, then live scheduler counts and the
-        // last allocated pid.
         let loadavg = read_path("/proc/loadavg");
         let loadavg_text = core::str::from_utf8(&loadavg).unwrap_or("");
         let fields: Vec<&str> = loadavg_text.trim_end_matches('\n').split(' ').collect();
@@ -2263,8 +1997,6 @@ mod procfs_tests {
         );
 
         // ── /proc/stat: real tick accounting, Linux shape, no catch-all ──────
-        // Two reads separated by one second of ticks: every bucket is monotonic
-        // and the user+system+idle total advances by roughly TICK_HZ. The
         // renderer must format counters, never derive time from the wall clock.
         let stat_node = match vfs::lookup_path("/proc/stat") {
             Ok(n) => n,
@@ -2391,8 +2123,6 @@ mod procfs_tests {
         );
 
         // ── the ENOENT matrix: no wildcard, no invented files ────────────────
-        // `/proc/version`, `/proc/filesystems`, `/proc/loadavg` and
-        // `/proc/sys/kernel/*` are real nodes now; the per-pid family, the mount
         // table and unknown sysctl names must still be ENOENT (no catch-all).
         for path in [
             "/proc/1",
@@ -2437,9 +2167,6 @@ mod procfs_tests {
         }
 
         // ── /proc/self is invisible to a task without CompatState ────────────
-        // The shell thread that runs these tests is not a Linux process; the
-        // contract (docs/procfs.md §5.5) says such a caller gets ENOENT instead
-        // of a fabricated process.
         assert_kernel!(
             matches!(vfs::lookup_path("/proc/self"), Err(VfsError::NotFound)),
             "procfs: /proc/self is ENOENT without CompatState"
@@ -2447,8 +2174,6 @@ mod procfs_tests {
     }
 
     /// A synthetic compat state for the fdinfo/limits checks. The pid is above
-    /// any real allocator range and no task is ever scheduled under it; the
-    /// state is removed before returning. Mirrors the signal tests' discipline.
     fn synth(pid: u64) -> CompatState {
         CompatState::new(
             FdTable::with_standard_streams(),
@@ -2469,10 +2194,6 @@ mod procfs_tests {
     }
 
     /// `/proc/<pid>/fdinfo/<n>` and `/proc/<pid>/limits` over a REAL synthetic
-    /// fd table: pos/flags/mnt_id/ino are the live descriptor's values,
-    /// `limits` renders the target's real rlimit overrides and kernel defaults,
-    /// a closed fd and a dead pid are ENOENT. Also proves the `/proc/self/*`
-    /// aliases and the absence of fabricated `mnt_id`/`ino` for stdio.
     pub fn fdinfo_and_limits() {
         const FAKE: u64 = 0x7F00_0111;
         let me = scheduler::current_pid();
@@ -2582,7 +2303,6 @@ mod procfs_tests {
         compat::with_pid_compat(FAKE, |cs| cs.fds.close(created_fd));
 
         // Stdio has no VFS mount/inode; 0 is the documented sentinel, never a
-        // fabricated id.
         let stdio = text_of(&alloc::format!("/proc/{FAKE}/fdinfo/0"));
         assert_eq_kernel!(
             line(&stdio, "mnt_id:"),
@@ -2685,9 +2405,6 @@ mod procfs_tests {
     }
 
     /// A synthetic task of thread group `tgid`: the same shape `synth` builds,
-    /// plus the fields `clone_current_compat` rewrites for a real thread clone
-    /// (`tid` = pid, shared `tgid`/`pgid`, the creating task as parent) and the
-    /// process image inherited by every thread.
     fn thread_state(pid: u64, tgid: u64, ppid: u64) -> CompatState {
         let mut st = synth(pid);
         st.tid = pid;
@@ -2700,15 +2417,6 @@ mod procfs_tests {
     }
 
     /// `/proc/<pid>/maps` file identity (slice 7, `docs/procfs.md` §14).
-    ///
-    /// The maps renderer used to print `00:00 0` for every line, including the
-    /// PT_LOAD segments of the executable and file-backed `mmap`s — files that
-    /// do have a real `stat(2)` identity. This routine drives the renderer over
-    /// a synthetic `CompatState` with a known image inode and a file-backed
-    /// `mmap` (same instrument as the fdinfo/limits and task-tree routines) and
-    /// pins the exact columns: a file-backed line carries `08:00 <ino> <path>`
-    /// (the values `stat` reports) and the captured file offset, while
-    /// anonymous/heap/stack lines keep the honest `00:00 0` with no pathname.
     pub fn maps_file_identity() {
         const FAKE: u64 = 0x7F00_4001;
         /// The image inode the launch path would have captured (`path_ino`).
@@ -2738,7 +2446,6 @@ mod procfs_tests {
             cs.interp_path.clear();
             let mut vm = cs.vm.lock();
             // A file-backed mapping at 0x2000_0000 and an anonymous one at
-            // 0x3000_0000; the heap/stack lines come from the renderer itself.
             vm.mmaps.push(MmapRegion {
                 base: 0x2000_0000,
                 pages: 1,
@@ -2834,17 +2541,9 @@ mod procfs_tests {
     }
 
     /// `/proc/<pid>/task` and `/proc/self/task` (slice 6, `docs/procfs.md`
-    /// §13): the per-thread view over the live compat registry.
-    ///
-    /// Synthetic registry entries are the same instrument `fdinfo_and_limits`
-    /// uses: the registry IS the kernel's thread model (a thread is a pid whose
-    /// `CompatState.tgid` is its process id), so this routine drives the real
-    /// directory/`stat`/`status` code paths over a real thread GROUP. It also
-    /// saves and restores the calling task's own entry, so the routine is
     /// non-destructive (AGENTS.md invariant 8).
     pub fn task_tree() {
         // Above any pid the allocator hands out during the suite; all four are
-        // valid `/proc` components (`parse_pid_component` caps at `i32::MAX`).
         const LEADER: u64 = 0x7F00_2001;
         const THREAD1: u64 = 0x7F00_2002;
         const THREAD2: u64 = 0x7F00_2003;
@@ -2859,7 +2558,6 @@ mod procfs_tests {
         compat::install_compat(THREAD2, thread_state(THREAD2, LEADER, LEADER));
         compat::install_compat(OTHER, thread_state(OTHER, OTHER, 1));
         // Per-thread state, not group state: THREAD1 has a pending signal that
-        // its leader and sibling do not.
         compat::with_pid_compat(THREAD1, |cs| cs.sig_pending = 0b1);
 
         let pid_dir = match vfs::lookup_path(&alloc::format!("/proc/{LEADER}")) {
@@ -2945,7 +2643,6 @@ mod procfs_tests {
         let close = stat.rfind(')').unwrap_or(stat.len());
         let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
         // Fields 3..52 => 50 tokens after the comm; thread count is field 20,
-        // i.e. index 17 (`docs/procfs.md` §4.5/§13).
         assert_eq_kernel!(
             fields.len(),
             50,
@@ -3075,8 +2772,6 @@ mod integration {
     use alloc::vec::Vec;
 
     /// Same quiesce/resume discipline as `scheduler_tests`: mask ticks and
-    /// snapshot-drain READY_QUEUE so the assertions below are deterministic
-    /// on a live preemptive kernel.
     fn quiesce() -> (bool, Vec<Tcb>) {
         let entry_if = interrupts_enabled();
         disable_interrupts();
@@ -3121,54 +2816,20 @@ mod integration {
 }
 
 // Property 7: Scheduler context-switch register layout symmetry.
-//
-// For any thread frame built by `kernel_thread_spawn`, the byte layout it
-// constructs matches EXACTLY the order in which `irq32_stub`/
-// `scheduler_tick_irq` restore registers and `iretq` consumes its frame — so a
-// freshly spawned kernel thread begins executing at its entry function with a
-// valid stack: the entry pointer lands in `rdi`, RIP = trampoline, and
-// RSP = stack_top.
-//
-// **Validates: Requirements 11.1, 11.2**
-//
-// This contract is genuinely hard to exercise by *running* a thread inside the
-// harness (doing so would hijack the current CPU's control flow), so we
-// validate the LAYOUT CONTRACT structurally instead. We build a replica of the
-// exact frame `kernel_thread_spawn` writes — in a local heap buffer so no real
-// kernel stack is touched — using sentinel values we control, then assert that
-// indexing the buffer the SAME way the restore path consumes it recovers those
-// sentinels at the expected offsets.
-//
-// The real, end-to-end proof that the layout is correct is the QEMU boot, which
-// now reaches the interactive shell (a kernel thread spawned via this exact
-// path). This routine is a fast, deterministic REGRESSION GUARD: if anyone
-// reorders the spawn writes or the stub's pop sequence, the offsets asserted
 // here stop matching and the test fails, documenting and locking the contract.
-//
-// NON-DESTRUCTIVE: the routine only allocates a local `Vec<u64>` (dropped on
-// return) and reads/writes that buffer; it never touches a live kernel stack,
-// scheduler queue, or the running thread's control flow.
 mod scheduler_layout_tests {
     use alloc::vec;
 
     /// The replica frame is 21 machine words = 1 RFLAGS-for-popfq word + 15 GPR
-    /// slots + a 5-word `iretq` frame (RIP, CS, RFLAGS, RSP, SS — long-mode
-    /// iretq always pops all five, even ring0 -> ring0). Index `i` of
-    /// the buffer sits at byte offset `i * 8` from the final `kernel_rsp`, with
-    /// index 0 being the LOWEST address (where the restore path begins popping).
     const FRAME_WORDS: usize = 21;
 
     // ── Word indices, mirroring `kernel_thread_spawn`'s documented layout ───
-    //   index = byte_offset / 8 (offsets are from the final kernel_rsp).
     const IDX_POPFQ: usize = 0; // [+0]   RFLAGS consumed by `popfq`
                                 // 15 GPR pops, r15 first (lowest addr) … rax last (highest addr):
-                                //   r15=1, r14=2, r13=3, r12=4, r11=5, r10=6, r9=7, r8=8, rbp=9,
-                                //   rdi=10, rsi=11, rdx=12, rcx=13, rbx=14, rax=15
     const IDX_RDI: usize = 10; // [+80]  rdi slot — MUST hold `entry`
     const IDX_RIP: usize = 16; // [+128] RIP slot — MUST hold the trampoline
 
     // Recognizable sentinels we plant and then expect to read back. These stand
-    // in for the real values `kernel_thread_spawn` writes.
     const RFLAGS_FOR_POPFQ: u64 = 0x002; // exactly what spawn writes at [+0]: IF=0 invariant
     const ENTRY: u64 = 0xAABBCCDD_11223344; // kernel-thread entry fn pointer
     const TRAMPOLINE_RIP: u64 = 0xCAFEBABE_DEADBEEF; // trampoline address
@@ -3178,31 +2839,16 @@ mod scheduler_layout_tests {
     const SS_SENTINEL: u64 = 0x0000_0000_0000_0010; // kernel data selector-ish
 
     /// Property 7: the spawn frame layout is symmetric with the restore order.
-    ///
-    /// We populate a replica frame with the SAME values at the SAME offsets that
     /// `kernel_thread_spawn` writes, then assert the crucial invariants that the
-    /// restore path (`popfq` + 15 GPR pops + `iretq`) relies on:
-    ///   - word[0] is the popfq RFLAGS word,
-    ///   - the rdi pop (10th GPR pop = index 10, byte +80) reads `entry`,
-    ///   - the iretq frame's RIP (index 16, +128) is the trampoline,
-    ///   - the iretq frame's RSP (index 19, +152) is stack_top.
     pub fn context_switch_layout_symmetry() {
         // Local heap replica; index 0 = lowest address (final kernel_rsp).
-        // `word[i]` is at byte offset `i * 8`. Dropped at end → non-destructive.
         let mut frame: alloc::vec::Vec<u64> = vec![0u64; FRAME_WORDS];
 
         // ── Write the SAME values kernel_thread_spawn writes, same offsets ──
-        // [+0] RFLAGS consumed by `popfq`.
         frame[IDX_POPFQ] = RFLAGS_FOR_POPFQ;
 
         // 15 GPR slots (indices 1..=15). All zero except the rdi slot, which
-        // carries the entry pointer — this is the crux of the contract: after
-        // the 15 pops complete, rdi holds `entry`.
-        //
         // index 10 (byte +80) is the rdi slot and MUST hold `entry`, mirroring
-        // irq32_stub's pop order: pop r15, r14, r13, r12, r11, r10, r9, r8,
-        // rbp, **rdi (10th pop)**, rsi, rdx, rcx, rbx, rax. Reordering either
-        // the spawn writes or the stub pops breaks this and trips the assert.
         frame[IDX_RDI] = ENTRY;
 
         // ── iretq frame (indices 16..=20) ──────────────────────���───────────
@@ -3213,7 +2859,6 @@ mod scheduler_layout_tests {
         frame[20] = SS_SENTINEL; // [+160] SS (popped by iretq)
 
         // ── Assert the symmetry contract by indexing as the restore consumes ──
-        // 1) `popfq` consumes word[0].
         assert_eq_kernel!(
             frame[IDX_POPFQ],
             RFLAGS_FOR_POPFQ,
@@ -3221,7 +2866,6 @@ mod scheduler_layout_tests {
         );
 
         // 2) The 15 GPR pops (r15 first at index 1 … rax last at index 15) map
-        //    so the rdi pop reads index 10 (+80): entry lands in rdi.
         assert_eq_kernel!(
             frame[IDX_RDI],
             ENTRY,
@@ -3237,7 +2881,6 @@ mod scheduler_layout_tests {
 
         // 4) The iretq frame's RSP (index 19 / +152) holds stack_top: long-mode
         //    iretq always pops RSP and SS, so a synthetic ring0 frame must
-        //    provide both words or the restore reads past the stack top.
         assert_eq_kernel!(
             frame[19],
             IRET_RSP,
@@ -3245,7 +2888,6 @@ mod scheduler_layout_tests {
         );
 
         // Buffer is exactly the ring0 spawn-frame size: 1 + 15 + 5 words.
-        // would mean the layout we are guarding no longer matches the spec.
         assert_eq_kernel!(
             frame.len(),
             FRAME_WORDS,
@@ -3257,29 +2899,7 @@ mod scheduler_layout_tests {
 }
 
 // virtio-blk block-device tests (Task 3).
-//
-// These run against the real `"virtio-blk0"` device registered at boot. When no
-// device is present (no virtio-blk in QEMU), every routine SKIPS gracefully
-// with a passing note rather than failing, so the harness stays green on
-// configurations without a disk (R17.4).
-//
-// All routines are strictly NON-DESTRUCTIVE: each reads a scratch sector's
-// original contents first, performs its writes, verifies, then restores the
-// original bytes and re-reads to confirm the restore — so the on-disk image is
-// left exactly as it was found. Scratch sectors are chosen near the top of a
-// 64 MiB image, well clear of where the ext2 filesystem will live.
-//
-// Property 14: Block read/write round-trip.
-//   For any aligned buffer written to a sector and read back at the same
-//   sector with the same length, the bytes read equal the bytes written.
-//   **Validates: Requirements 3.2, 3.3, 3.6**
-//
 // Property 16: Virtqueue buffers are never aliased (no double-use).
-//   Writing distinct patterns to distinct sectors and reading them back yields
-//   each sector's own pattern with no cross-contamination — evidence the
-//   virtqueue/HAL buffer discipline keeps each in-flight buffer owned by
-//   exactly one party (the directly observable surface of R2.6).
-//   **Validates: Requirements 2.6**
 mod virtio_blk_tests {
     use crate::drivers::{self, BlockDevice};
     use alloc::sync::Arc;
@@ -3287,14 +2907,11 @@ mod virtio_blk_tests {
     /// 512-byte sector size of the virtio-blk device.
     const SECTOR: usize = 512;
     /// Scratch sectors near the top of a 64 MiB (131072-sector) image. If the
-    /// device is smaller, the bounded read/write returns `Err` and the routine
-    /// skips gracefully.
     const SCRATCH_A: u64 = 130_000;
     const SCRATCH_B: u64 = 130_001;
     const SCRATCH_C: u64 = 130_002;
 
     /// Tiny xorshift64 PRNG (mirrors the others in this file) so the routines
-    /// are deterministic and self-contained.
     struct XorShift64 {
         state: u64,
     }
@@ -3320,7 +2937,6 @@ mod virtio_blk_tests {
     }
 
     /// Basic boot-style self-test (Task 3.2): write a known pattern to a scratch
-    /// sector, read it back and assert equality, then restore the original.
     pub fn round_trip_self_test() {
         let dev = match device() {
             Some(d) => d,
@@ -3372,9 +2988,6 @@ mod virtio_blk_tests {
     }
 
     /// Property 14: randomized block read/write round-trip over a scratch
-    /// sector. Each iteration writes a fresh random pattern and asserts the
-    /// read-back is identical. Restores the original sector at the end.
-    /// **Validates: Requirements 3.2, 3.3, 3.6**
     pub fn block_round_trip() {
         let dev = match device() {
             Some(d) => d,
@@ -3425,11 +3038,6 @@ mod virtio_blk_tests {
     }
 
     /// Property 16: distinct buffers to distinct sectors never alias. Write
-    /// three different patterns to three different sectors (interleaving the
-    /// writes), then read each back and confirm it holds *its own* pattern with
-    /// no cross-contamination — the observable surface of the single-owner
-    /// virtqueue buffer discipline. Restores all three originals.
-    /// **Validates: Requirements 2.6**
     pub fn virtqueue_buffers_not_aliased() {
         let dev = match device() {
             Some(d) => d,
@@ -3454,10 +3062,6 @@ mod virtio_blk_tests {
         }
 
         // Randomized: ≥100 iterations, each writing three distinct random
-        // patterns to the three sectors (interleaved so several distinct
-        // buffers pass through the queue before any verification), then reading
-        // each back and confirming it holds *its own* pattern with no
-        // cross-contamination.
         let mut rng = XorShift64::new(0x16_A11A5_0000_0016);
         for _ in 0..128 {
             let mut pats = [[0u8; SECTOR]; 3];
@@ -3470,12 +3074,10 @@ mod virtio_blk_tests {
                     *b = (s >> 33) as u8;
                 }
                 // Guarantee the three patterns are distinct so any aliasing is
-                // observable (tag the leading byte uniquely per sector).
                 pats[k][0] = 0x10 * (k as u8 + 1);
             }
 
             // Interleave writes so multiple distinct buffers pass through the
-            // queue before any verification.
             for k in 0..3 {
                 assert_kernel!(
                     dev.write_block(sectors[k], &pats[k]) == Ok(SECTOR),
@@ -3505,15 +3107,6 @@ mod virtio_blk_tests {
 }
 
 // ─── NVMe PRP-list / data path глубины очереди ───────────────────────────────
-//
-// These routines run only when an NVMe namespace was registered at boot (the
-// normal QEMU/e2e path uses virtio-blk and skips them). They are deliberately
-// READ-ONLY: on real hardware `nvme0` is the machine's whole namespace, not a
-// scratch partition, so a write/restore test would risk user data if the kernel
-// died between the two operations. The reads still exercise both new paths:
-// a 640 KiB request is split into multi-page commands (PRP>2 → PRP list) and
-// batched four commands deep, then every 4 KiB page is compared against an
-// independent one-page read (PRP2=0).
 mod nvme_tests {
     use crate::drivers::{self, BlockDevice};
     use alloc::sync::Arc;
@@ -3570,7 +3163,6 @@ mod nvme_tests {
         );
 
         // Each 4 KiB page is read through the single-page (PRP1-only) path and
-        // compared with the corresponding page of the PRP-list transfer.
         let mut one = vec![0u8; PAGE];
         let mut mismatch: Option<usize> = None;
         for page in 0..(total / PAGE) {
@@ -3591,7 +3183,6 @@ mod nvme_tests {
         );
 
         // The 640 KiB request needs 10 commands; the driver must have had more
-        // than one in flight for at least one of the batches.
         let depth = crate::drivers::nvme::max_io_batch_depth();
         assert_kernel!(
             depth >= 2,
@@ -3601,13 +3192,7 @@ mod nvme_tests {
 }
 
 // ─── RAM-mock BlockDevice для property-тестов ext2 + журнала ─────────────────
-//
-// A `Spinlock`-guarded byte buffer addressed at the 512-byte sector granularity
 // the `BlockDevice` trait uses (the ext2/journal layers issue 4096-byte FS-block
-// IO = 8 sectors per call). Supports CRASH INJECTION: after N successful
-// `write_block` calls, every subsequent write silently no-ops (the call still
-// returns `Ok`), simulating power loss that truncates a write sequence at an
-// arbitrary point — exactly what the journal atomicity tests need.
 pub mod mock_block {
     use crate::drivers::BlockDevice;
     use crate::fs::ext2::structs::{BS, SECTORS_PER_BLOCK};
@@ -3624,8 +3209,6 @@ pub mod mock_block {
         /// Opt-in operation log (see [`MockBlockDevice::record_trace`]).
         trace: Option<Vec<Op>>,
         /// Volatile write-cache model (see [`MockBlockDevice::enable_volatile_cache`]):
-        /// the last image a `flush` made stable, and the writes sitting in the
-        /// cache since then as `(start, end, bytes)`.
         volatile: bool,
         stable: Vec<u8>,
         cache: Vec<(usize, usize, Vec<u8>)>,
@@ -3666,9 +3249,6 @@ pub mod mock_block {
         }
 
         /// After `n` successful `write_block` calls, drop all later writes.
-        /// The counter restarts from zero here, so a crash window counts only
-        /// writes made while this injection is armed — independent of earlier
-        /// device activity such as the journal-format superblock write.
         pub fn set_crash_after(&self, n: u32) {
             let mut inner = self.inner.lock();
             inner.crash_after = Some(n);
@@ -3705,7 +3285,6 @@ pub mod mock_block {
         }
 
         /// Start recording the operation log (writes + flushes). Opt-in so the
-        /// bulk round-trip tests do not accumulate a trace they never read.
         pub fn record_trace(&self) {
             self.inner.lock().trace = Some(Vec::new());
         }
@@ -3728,12 +3307,6 @@ pub mod mock_block {
         }
 
         /// Model a device with a **volatile write cache** from here on: writes
-        /// land in the cache, and only [`BlockDevice::flush`] makes them stable.
-        ///
-        /// P21 asserts where the journal *places* its barriers; this is what
-        /// lets a test assert what the barriers are *for*. Enable it after
-        /// installing the pre-state, since everything written before this call
-        /// counts as already stable.
         pub fn enable_volatile_cache(&self) {
             let mut inner = self.inner.lock();
             inner.volatile = true;
@@ -3747,10 +3320,6 @@ pub mod mock_block {
         }
 
         /// Power loss: the device keeps the last image it made stable and, of
-        /// the writes still in its cache, an arbitrary **suffix** of `keep`
-        /// entries (a real cache lands what it happens to land). Everything
-        /// else is lost, the crash injection is cleared and the write counter
-        /// restarts, as after a reboot.
         pub fn power_loss(&self, keep: usize) {
             let mut inner = self.inner.lock();
             if inner.volatile {
@@ -3820,8 +3389,6 @@ pub mod mock_block {
         }
 
         /// Record the WAL's durability barrier. The mock has no volatile cache,
-        /// so this only has to be observable — the ordering test asserts where
-        /// the journal places it.
         fn flush(&self) -> Result<(), ()> {
             let mut inner = self.inner.lock();
             inner.flushes += 1;
@@ -3839,20 +3406,6 @@ pub mod mock_block {
 }
 
 // ─── property-процедуры ext2 + WAL journal ──────────────────────────────────
-//
-// All routines run against the RAM-mock `BlockDevice` (no real disk). They use
-// a deterministic xorshift PRNG and are non-destructive (each builds its own
-// fresh mock). Properties exercised:
-//
-// Property 10: Journal replay reaches the committed post-state.   R10.6, R11.1
-// Property 11: Uncommitted transactions leave the pre-state.       R10.1-3, R11.2
-// Property 12: Replay idempotence.                                 R11.3, R11.4
-// Property 13: Journal record integrity detects corruption.        R12.1, R12.2
-// Property 18: Filesystem operation round-trip.                    R6.3, R9.3-5
-// Property 19: ext2 dir entry rec_len/name_len round-trip + tiling. R7.2,7.3,7.5
-// Property 20: Freshly formatted ext2 superblock is valid.         R4.1,4.2,4.5,4.6
-// Regression: `replace_contents` truncates, so a shorter rewrite leaves no tail
-// (the `write`/`cp`/`nano`-save bug), and the keyboard's caps-XOR-shift rule.
 mod fs_prop_tests {
     use super::mock_block::{MockBlockDevice, Op};
     use crate::fs::ext2::alloc as ext2alloc;
@@ -3922,7 +3475,6 @@ mod fs_prop_tests {
 
     /// Pick `k` distinct block numbers in `[lo, hi)` using `rng`. Used to
     /// randomize the journal target set across iterations. `hi - lo` must be
-    /// >= `k`; with `fs_blocks = 16` and `lo = 2` there are 14 candidates.
     fn distinct_targets(rng: &mut XorShift64, k: usize, lo: u64, hi: u64) -> Vec<u64> {
         let mut out: Vec<u64> = Vec::new();
         let span = hi - lo;
@@ -3938,14 +3490,7 @@ mod fs_prop_tests {
     }
 
     /// Property 10: a committed transaction is fully replayed to the post-state,
-    /// for a crash injected at any point during/after checkpointing.
-    ///
-    /// Runs ≥100 randomized iterations against the RAM-mock device: each picks a
-    /// random target set, random pre/post block contents, and a random crash
-    /// point in the window where the commit record HAS landed (`[count+2,
     /// 2*count+3]`, through checkpoint + super write). Recovery must reach the
-    /// committed post-state on every target.
-    /// **Validates: Requirements 10.6, 11.1**
     pub fn p10_replay_committed_post_state() {
         let fs_blocks = 16u64;
         let log_blocks = 32u64;
@@ -3959,7 +3504,6 @@ mod fs_prop_tests {
             let (dev, area) = make_journal(fs_blocks, log_blocks);
 
             // Random pre/post state for each target block (distinct seeds so the
-            // post-state genuinely differs from the pre-state).
             let pre: Vec<Vec<u8>> = targets.iter().map(|_| filled(rng.next() as u32)).collect();
             let post: Vec<Vec<u8>> = targets
                 .iter()
@@ -3997,13 +3541,7 @@ mod fs_prop_tests {
     }
 
     /// Property 11: a transaction whose commit record never landed leaves every
-    /// target block at the pre-state.
-    ///
-    /// Runs ≥100 randomized iterations: random target set, random pre/post
-    /// contents, and a random crash point BEFORE the commit record lands
-    /// (`[0, count+1]`: descriptor + up to `count` data blocks written, but
     /// never the commit record). Recovery must leave every target at pre-state.
-    /// **Validates: Requirements 10.1, 10.2, 10.3, 11.2**
     pub fn p11_uncommitted_leaves_pre_state() {
         let fs_blocks = 16u64;
         let log_blocks = 32u64;
@@ -4050,11 +3588,6 @@ mod fs_prop_tests {
     }
 
     /// Property 12: running recover twice yields the same state as once.
-    ///
-    /// Runs ≥100 randomized iterations: random target set + contents, commit
-    /// crashed right after the commit record (so replay has real work), then
-    /// `recover` once and twice and compare.
-    /// **Validates: Requirements 11.3, 11.4**
     pub fn p12_replay_idempotence() {
         let fs_blocks = 16u64;
         let log_blocks = 32u64;
@@ -4076,7 +3609,6 @@ mod fs_prop_tests {
             }
 
             // Commit, crashing right after the commit record (no checkpoint), so
-            // the replay actually has work to do.
             let mut j = Journal::open(dev.clone(), area).expect("open");
             let mut txn = j.begin();
             for (i, &t) in targets.iter().enumerate() {
@@ -4110,13 +3642,7 @@ mod fs_prop_tests {
     }
 
     /// Property 13: corrupting a committed txn (data or commit record) makes
-    /// recover treat it as uncommitted; it is not applied.
-    ///
-    /// Runs ≥100 randomized iterations: random target set + contents, commit
-    /// landed but not checkpointed, then a random corruption flavour (a logged
     /// data block, or the commit record's seq) is injected. Recovery must NOT
-    /// apply the txn (every target stays at pre-state).
-    /// **Validates: Requirements 12.1, 12.2**
     pub fn p13_corruption_detected() {
         let fs_blocks = 16u64;
         let log_blocks = 32u64;
@@ -4158,7 +3684,6 @@ mod fs_prop_tests {
                 dev.poke_block(data_fs_block, &blk);
             } else {
                 // Corrupt the commit record's seq (commit at log position
-                // 1+count; seq sits at struct offset 8 due to repr(C) alignment).
                 let commit_fs_block = log_start + 1 + count;
                 dev.poke_byte(commit_fs_block, 8, 0xAA);
                 dev.poke_byte(commit_fs_block, 9, 0x55);
@@ -4177,7 +3702,6 @@ mod fs_prop_tests {
     }
 
     /// Number of FS blocks a freshly formatted image + journal needs (matches
-    /// the layout constants in `ext2::mod`). 256 ext2 + 1 journal super + 64 log.
     const FMT_TOTAL_BLOCKS: usize = 256 + 1 + 64;
 
     fn fresh_formatted() -> Arc<MockBlockDevice> {
@@ -4187,8 +3711,6 @@ mod fs_prop_tests {
     }
 
     /// Property 18: filesystem operation round-trip (write/read, mkdir/readdir,
-    /// rm/lookup) over the mock.
-    /// **Validates: Requirements 6.3, 9.3, 9.4, 9.5**
     pub fn p18_fs_op_round_trip() {
         let dev = fresh_formatted();
         let fs = Ext2Fs::mount_fs(dev.clone()).expect("mount");
@@ -4225,7 +3747,6 @@ mod fs_prop_tests {
         );
 
         // nano save primitive: truncate frees old content, then a shorter rewrite
-        // has the exact new size with no stale suffix.
         node.truncate(0).expect("vfs truncate");
         assert_eq_kernel!(node.size(), 0, "P18: truncate resets size");
         let mut empty_probe = [0u8; 8];
@@ -4267,10 +3788,6 @@ mod fs_prop_tests {
         );
 
         // Randomized round-trip: ≥100 iterations of create/write/read/unlink
-        // with random content and sizes (single-block up to multi-block via
-        // indirect pointers), each verifying the bytes survive the journaled
-        // write path. Each file is removed before the next so disk space stays
-        // bounded over the run.
         let mut rng = XorShift64::new(0x18_5EED_0000_0018);
         for iter in 0..128u64 {
             let name = alloc::format!("rt{:x}.bin", iter.wrapping_mul(2654435761));
@@ -4316,11 +3833,7 @@ mod fs_prop_tests {
     }
 
     /// `lookup_entry` that records a failed check instead of panicking.
-    ///
     /// The kernel is built with `panic = "abort"`: an `.expect()` on a lookup a
-    /// regression made `NotFound` would abort the machine and take the entire
-    /// self-test suite (and the serial evidence for every other routine) down
-    /// with it.
     fn lookup_checked(fs: &Ext2Fs, dir: u32, name: &str) -> Option<u32> {
         match fs.lookup_entry(dir, name) {
             Ok(ino) => Some(ino),
@@ -4335,7 +3848,6 @@ mod fs_prop_tests {
     /// Run an operation the test expects to succeed, recording a failed check
     /// instead of panicking. The kernel uses `panic = "abort"`, so a regression
     /// must show up as `FAIL: ...` plus a non-zero summary, never as a machine
-    /// abort that would also hide every other routine's verdict.
     fn check_ok<T>(r: Result<T, FsError>, what: &str) -> Option<T> {
         match r {
             Ok(v) => Some(v),
@@ -4348,7 +3860,6 @@ mod fs_prop_tests {
     }
 
     /// `vfs::lookup_path_walk` without panicking (see `check_ok`): a walk error is
-    /// recorded as a failed check instead of aborting the machine.
     fn walk_ok(path: &str, follow: bool) -> Option<Arc<dyn crate::vfs::VfsNode>> {
         match crate::vfs::lookup_path_walk(path, follow) {
             Ok(n) => Some(n),
@@ -4373,12 +3884,6 @@ mod fs_prop_tests {
     }
 
     /// Link resolution over the **mounted** ext2 tree (issue #18, contract
-    /// `docs/EXT2-LINKS.md` §4.6/§7.4): `stat`/`open` follow the final link while
-    /// `lstat`/`readlink` do not, relative targets resolve against the link's own
-    /// directory, an intermediate link is followed, `..` after a jump belongs to
-    /// the target, and a link cycle ends in `TooManyLinks` instead of a hang.
-    ///
-    /// Creates its scratch entries under `/mnt` and removes every one of them.
     pub fn ext2_link_walk_resolution() {
         let mnt = match crate::vfs::lookup_path("/mnt") {
             Ok(n) => n,
@@ -4389,10 +3894,6 @@ mod fs_prop_tests {
             }
         };
         // Scratch names must survive a *persistent* disk: `tools/e2e.py` copies
-        // the repo's `disk.img`, so leftovers from an earlier boot are still
-        // here. `mnt.remove()` on a non-empty directory fails (`AlreadyExists`),
-        // and the following `create_dir` then fails too — the routine used to
-        // pass only on a pristine disk. Empty the leftovers first.
         let purge = |name: &str| {
             if let Ok(node) = mnt.lookup(name) {
                 if node.is_directory() {
@@ -4457,7 +3958,6 @@ mod fs_prop_tests {
             }
         };
         // A file *inside* the scratch directory (a name containing '/' is
-        // rejected by the writer — see the guard check below).
         let inner_ok = match dir.create_file("inner") {
             Ok(f) => f.write(0, b"inner").is_ok(),
             Err(_) => false,
@@ -4529,7 +4029,6 @@ mod fs_prop_tests {
             );
         }
         // A link to a *file* with components after it is ENOTDIR (not a silent
-        // walk into the file's block map).
         assert_eq_kernel!(
             walk_err("/mnt/lxwalk_abs/..", true),
             Some(crate::vfs::link_walk::WalkError::NotDir),
@@ -4581,14 +4080,6 @@ mod fs_prop_tests {
     }
 
     /// Regression: replacing a file with a shorter payload must not leave the
-    /// old tail behind.
-    ///
-    /// This is the VFS half of the `write`/`cp` commands and of `nano`'s save:
-    /// `write f BBB` after `write f AAAAAAAAAAAAAAAAAAAA` used to leave a
-    /// 20-byte file whose bytes were `BBBAAAAAAAAAAAAAAAAA`, because the command
-    /// wrote at offset 0 and never truncated. A later `nano f` then displayed
-    /// that stale tail. The routine exercises `vfs::replace_contents` (the fixed
-    /// command path) on the mounted ext2 and removes its scratch entry.
     pub fn ext2_replace_contents_truncates() {
         let mnt = match crate::vfs::lookup_path("/mnt") {
             Ok(n) => n,
@@ -4635,14 +4126,7 @@ mod fs_prop_tests {
     }
 
     /// ext2 symbolic links and hard links (issue #18; contract `docs/EXT2-LINKS.md`
-    /// §2, §3, §6).
-    ///
-    /// Covers the fast/slow layout boundary (59 inline, 60 via a data block),
-    /// verbatim targets, hard-link identity through one shared inode,
-    /// link-count-aware `unlink` (a surviving name keeps its data), release of
     /// the last name, the `rmdir` path still freeing a directory, the safety
-    /// rules that keep a symlink inode out of the regular-file write/read paths,
-    /// and persistence across a remount.
     pub fn ext2_symlink_hardlink_round_trip() {
         use crate::fs::ext2::symlink as symlink_pure;
         let dev = fresh_formatted();
@@ -4693,7 +4177,6 @@ mod fs_prop_tests {
         );
 
         // Boundaries: 59 bytes still fast, 60 bytes already slow (the NUL has to
-        // fit inside the 60-byte i_block, so the last fast target is 59 bytes).
         let t59: Vec<u8> = core::iter::repeat(b'a').take(59).collect();
         let t60: Vec<u8> = core::iter::repeat(b'b').take(60).collect();
         let ino59 = check_ok(
@@ -4774,7 +4257,6 @@ mod fs_prop_tests {
             "symlink: refused writes leave the target intact"
         );
         // The VFS node for a symlink must not expose readable content either:
-        // a fast link's inline bytes are target text, not block pointers.
         let root_node = fs.root_node();
         match root_node.lookup("fast.link") {
             Ok(link_node) => {
@@ -4800,7 +4282,6 @@ mod fs_prop_tests {
         let a_ino = check_ok(fs.create(root, "a.txt", false), "create a.txt").unwrap_or(0);
         let _ = check_ok(fs.write_file(a_ino, 0, content), "write a.txt");
         // Measured immediately before the link: `link` must not allocate a block
-        // (a directory-growth allocation would show up here too, and that is
         // exactly what "no new block for the link itself" must not hide).
         let free_before_link = fs.superblock().s_free_blocks_count;
         let _ = check_ok(fs.link(root, "b.txt", a_ino), "link b.txt");
@@ -4911,8 +4392,6 @@ mod fs_prop_tests {
         }
 
         // ── fast symlink unlink must free NOTHING ────────────────────────
-        // A fast link keeps its target text in `i_block`: freeing it through the
-        // regular block map would free the blocks whose numbers spell the target.
         let free_before_fast = fs.superblock().s_free_blocks_count;
         let inodes_before_fast = fs.superblock().s_free_inodes_count;
         if check_ok(fs.unlink(root, "fast.link"), "unlink fast.link").is_some() {
@@ -4939,7 +4418,6 @@ mod fs_prop_tests {
         );
 
         // ── rmdir still releases a directory whole ────────────────────────
-        // (a directory's i_links_count counts `.`/`..`, so the link-count rule
         // must not be applied to it: that would leak the inode and its block).
         let free_before_dir = fs.superblock().s_free_blocks_count;
         let inodes_before_dir = fs.superblock().s_free_inodes_count;
@@ -4961,7 +4439,6 @@ mod fs_prop_tests {
         }
 
         // ── remount: the journaled state persists ────────────────────────
-        // `fast.link` was unlinked above; the surviving links are edge59 (fast)
         // and edge60 (slow) — one of each layout must survive the remount.
         match Ext2Fs::mount_fs(dev.clone()) {
             Ok(fs2) => {
@@ -4993,7 +4470,6 @@ mod fs_prop_tests {
 
     /// Property 19: ext2 directory entry rec_len/name_len round-trip and the
     /// rec_len tiling invariant over insert/remove sequences.
-    /// **Validates: Requirements 7.2, 7.3, 7.5**
     pub fn p19_dir_entry_roundtrip_and_tiling() {
         // Single-entry round-trip across a spread of name lengths.
         for &nl in &[1usize, 2, 3, 4, 5, 8, 16, 100, 200, 255] {
@@ -5030,7 +4506,6 @@ mod fs_prop_tests {
         }
 
         // Randomized insert/remove sequence: the rec_len chain must always tile
-        // [0, BS) exactly (iter_entries returns Ok iff it tiles cleanly).
         let mut rng = XorShift64::new(0xD15EA5E_0000_0007);
         let mut block = vec![0u8; BS];
         ext2dir::init_empty_block(&mut block);
@@ -5068,13 +4543,7 @@ mod fs_prop_tests {
     }
 
     /// Property 20: a freshly formatted superblock is valid and self-consistent.
-    ///
-    /// Runs ≥100 iterations, each formatting a fresh RAM-mock device (with a
-    /// randomized amount of trailing padding so the backing buffer differs) and
     /// re-validating every superblock/group-descriptor invariant. Format is
-    /// deterministic, so this also confirms the format path is stable across
-    /// repeated runs.
-    /// **Validates: Requirements 4.1, 4.2, 4.5, 4.6**
     pub fn p20_formatted_superblock_valid() {
         let mut rng = XorShift64::new(0x20_F00D_0000_0020);
 
@@ -5140,22 +4609,11 @@ mod fs_prop_tests {
     }
 
     /// Property 21 (issue #15): the journal places a durability barrier exactly
-    /// where the crash-consistency argument needs it.
-    ///
-    /// The WAL's ordering claim is: log records become durable before anything is
-    /// checkpointed, and the checkpointed images become durable before the head
-    /// advance declares the log empty. On a device with a volatile write cache
-    /// (real NVMe) that is only true if a flush separates those steps — this test
-    /// pins the exact operation order, because "no ordering bug" is otherwise
-    /// invisible on the RAM mock and on QEMU's file-backed virtio-blk.
-    ///
-    /// **Validates: Requirements 10.1–10.6, 11.1–11.4**
     pub fn p21_journal_flushes_at_transaction_boundaries() {
         let fs_blocks = 16u64;
         let log_blocks = 32u64;
         let (dev, area) = make_journal(fs_blocks, log_blocks);
         // The mock records the *sector* index the `BlockDevice` trait uses, so
-        // every expectation below is an FS block times SECTORS_PER_BLOCK.
         let s = SECTORS_PER_BLOCK as u64;
         let super_block = area.super_block * s;
         dev.record_trace();
@@ -5167,7 +4625,6 @@ mod fs_prop_tests {
         j.commit(txn).expect("commit");
 
         // desc + 2 data + commit in the log, then the barrier, then the two
-        // checkpoint images, then the barrier, then the journal superblock.
         let expected = alloc::vec![
             Op::Write(super_block + s),     // descriptor
             Op::Write(super_block + 2 * s), // data 1
@@ -5187,7 +4644,6 @@ mod fs_prop_tests {
 
         // Recovery of a transaction that was committed but never checkpointed
         // (power loss between the two barriers) must also flush the replayed
-        // images before it persists the emptied log.
         let mut txn = j.begin();
         j.log_block(&mut txn, 9, &filled(0xC3));
         dev.set_crash_after(3); // drop the checkpoint and the head advance
@@ -5198,7 +4654,6 @@ mod fs_prop_tests {
         let mut j2 = Journal::open(dev.clone(), area).expect("reopen");
         let replayed = j2.recover().expect("recover");
         // The first transaction is still in the log (its head advance was the
-        // last write that landed), so recovery replays both — idempotently.
         assert_kernel!(replayed >= 1, "P21: the committed transaction replayed");
 
         let trace = dev.trace();
@@ -5209,7 +4664,6 @@ mod fs_prop_tests {
         );
         // `get(len - 2)`, not `trace[len - 2]`: a short trace (recovery replayed
         // nothing) would underflow the index and, with `panic = "abort"`, kill
-        // the machine instead of failing this check.
         assert_eq_kernel!(
             trace.get(trace.len().wrapping_sub(2)),
             Some(&Op::Flush),
@@ -5222,27 +4676,6 @@ mod fs_prop_tests {
     }
 
     /// Property 24 (issue #15, review of the flush PR): the barriers are what a
-    /// **volatile write cache** makes necessary — and P21's flush counter cannot
-    /// see that, because a counter cannot lose a write.
-    ///
-    /// On power loss a real cache keeps the last image it made stable plus an
-    /// arbitrary *suffix* of the writes still in it. The test sweeps every crash
-    /// point inside `commit` against every surviving suffix (`power_loss(keep)`)
-    /// and asserts two things:
-    ///
-    /// 1. **Never torn.** After a crash anywhere inside `commit`, both targets
-    ///    of a two-block transaction are either both at their pre-state or both
-    ///    at their post-state. Drop the log-before-checkpoint barrier and a
-    ///    cache that lands only the last checkpoint leaves exactly the mix this
-    ///    forbids.
-    /// 2. **Acknowledged is durable.** Once `commit` has returned, any surviving
-    ///    suffix still leaves the transaction applied: the checkpoint reached
-    ///    the medium before the head advance, so recovery either replays it or
-    ///    finds it already checkpointed. Drop the checkpoint-before-head-advance
-    ///    barrier and a cache that lands only the superblock loses a transaction
-    ///    the caller was told was committed.
-    ///
-    /// **Validates: Requirements 10.1–10.6, 11.1–11.4**
     pub fn p24_volatile_cache_cannot_tear_or_lose_a_commit() {
         let fs_blocks = 16u64;
         let log_blocks = 32u64;
@@ -5252,7 +4685,6 @@ mod fs_prop_tests {
         let post = filled(0x22_0000);
 
         // ── 1. crash inside `commit` × surviving suffix ──────────────────────
-        // Eight writes is the whole of a two-target commit; sweeping past the
         // end simply means "no crash", which must be equally consistent.
         for crash_at in 1..=8u32 {
             for keep in 0..=8usize {
@@ -5305,25 +4737,11 @@ mod fs_prop_tests {
     }
 
     /// Property 22 (issue #35): recovery decides liveness from the persisted
-    /// sequence number, not from `head == tail`.
-    ///
-    /// The randomized P10–P12 exercise the crash window statistically; this pins
-    /// the two deterministic directions that the removed `head == tail` guard got
-    /// wrong, one per direction:
-    ///
-    /// 1. a transaction committed *after* the last journal-superblock update —
-    ///    exactly the window `commit` leaves between the commit record and the
     ///    head advance — must be replayed even though the on-disk head/tail still
-    ///    describe the previous (empty-looking) state;
-    /// 2. records the superblock has already acknowledged are **checkpointed**
     ///    and must never be replayed, or an older image lands on top of newer
-    ///    data — which is the case the old guard existed to prevent.
-    ///
-    /// **Validates: Requirements 10.6, 11.1, 11.3**
     pub fn p22_recovery_keys_liveness_off_the_persisted_seq() {
         let fs_blocks = 16u64;
         // Large enough that the third transaction below cannot wrap onto the
-        // first one's slots.
         let log_blocks = 16u64;
 
         // ── direction 1: head advance lost, log holds the committed txn ──────
@@ -5332,7 +4750,6 @@ mod fs_prop_tests {
         let mut txn = j.begin();
         j.log_block(&mut txn, 5, &filled(0x11));
         // Descriptor + data + commit record land; the checkpoint and the head
-        // advance are lost with the power.
         dev.set_crash_after(3);
         let _ = j.commit(txn);
         dev.clear_crash();
@@ -5350,10 +4767,6 @@ mod fs_prop_tests {
         );
 
         // ── direction 2: acknowledged records are never replayed ─────────────
-        // A (block 5 <- 0xA1) and B (block 5 <- 0xB2) both commit; the superblock
-        // acknowledges B, so the log still holds A's record while next_seq has
-        // moved past it. A third transaction then crashes before its superblock
-        // update, leaving recovery with two stale records in front of it.
         let (dev, area) = make_journal(fs_blocks, log_blocks);
         let mut j = Journal::open(dev.clone(), area).expect("open");
         let mut txn = j.begin();
@@ -5404,26 +4817,6 @@ mod fs_prop_tests {
     }
 
     /// Property 23 (review of #35/#38): stale ring content can never be mistaken
-    /// for a live record — not after a reclaimed wrap, not after a reformat.
-    ///
-    /// Two directions, one per hole found while reviewing the seq-based liveness
-    /// rule:
-    ///
-    /// 1. **Reclaim + crash.** When the ring lacks room, `commit` drops the
-    ///    oldest live records (`tail = head` in memory) and then writes a record
-    ///    that wraps onto exactly the slot the old on-disk `tail` named. If that
-    ///    reclaimed tail were only persisted at the end of `commit`, a crash
-    ///    after the commit record would leave an on-disk `tail` pointing at a
-    ///    data block — recovery would stop there and drop the committed
-    ///    transaction. The reclaimed tail is made durable *before* the record is
-    ///    written, so both targets are replayed.
-    /// 2. **Format over a live ring.** `Journal::format` resets `next_seq` to 1
-    ///    and (by itself) leaves the ring intact; the previous incarnation's
-    ///    first record then carries `seq == 1`, satisfies the new chain check,
-    ///    and its stale images would be replayed into the fresh filesystem.
-    ///    `format` invalidates the head of the ring, so recovery replays nothing.
-    ///
-    /// **Validates: Requirements 10.6, 11.1, 11.3**
     pub fn p23_stale_ring_cannot_resurrect_records() {
         let fs_blocks = 16u64;
         let log_blocks = 16u64;
@@ -5432,15 +4825,12 @@ mod fs_prop_tests {
         let (dev, area) = make_journal(fs_blocks, log_blocks);
         let mut j = Journal::open(dev.clone(), area).expect("open");
         // Five single-target transactions fill the ring to head == 15, tail == 0,
-        // leaving free == 1: the next one has to reclaim.
         for (i, target) in [2u64, 3, 4, 5, 6].iter().enumerate() {
             let mut txn = j.begin();
             j.log_block(&mut txn, *target, &filled(0x100 + i as u32));
             j.commit(txn).expect("filling commit");
         }
         // Two targets: the durable reclaimed tail (1 write), descriptor + 2 data
-        // + commit record (4 more) land; both checkpoints and the final head
-        // advance are lost with the power.
         let mut txn = j.begin();
         j.log_block(&mut txn, 7, &filled(0x77));
         j.log_block(&mut txn, 8, &filled(0x88));
@@ -5476,8 +4866,6 @@ mod fs_prop_tests {
         );
 
         // Reformat the device, then let the fresh filesystem put its own content
-        // into the block the old incarnation had written. The old ring is still
-        // physically present beyond the journal superblock.
         Journal::format(&*dev, area).expect("reformat");
         dev.poke_block(5, &filled(0x55));
 
@@ -5496,17 +4884,12 @@ mod fs_prop_tests {
 }
 
 // Property 18 (real-device variant, Task 5.4*): filesystem operation round-trip
-// through the VFS over the REAL virtio-blk disk. Guarded on a device being
-// present (skips otherwise). Non-destructive: it creates a uniquely-named temp
-// file, writes/reads/verifies it, then removes it, leaving the on-disk
-// filesystem exactly as found.
 mod fs_real_device_tests {
     use crate::drivers;
     use crate::fs::ext2::Ext2Fs;
     use alloc::vec;
 
     /// Property 18 over the real device.
-    /// **Validates: Requirements 6.3, 9.3, 9.4, 9.5**
     pub fn p18_fs_op_round_trip_real_device() {
         let blk = match drivers::get_block("virtio-blk0") {
             Some(b) => b,
@@ -5558,24 +4941,8 @@ mod fs_real_device_tests {
 }
 
 // Property 17: NIC polling preserves frames (no loss under bounded buffering).
-//
-// Light/structural routine (Task 6.4*). The real end-to-end proof is host
-// `ping`/UDP echo against the running guest; here we validate the *buffer
-// recycling discipline* the RX ring model upholds (e1000 driver + stack): when
-// frames arrive (bounded by the RX ring depth), the poll loop pops each
-// completed buffer exactly once, delivers its frame to the stack exactly once,
 // and returns the buffer to the ring exactly once. The invariants that make this lossless and
-// aliasing-free are: (a) every arrived frame is delivered exactly once and in
-// arrival order (R13.6); (b) no buffer is ever "in flight" (taken from the
-// ring) twice simultaneously (no aliasing, R13.7 / Property 17).
-//
-// We model the ring + receive/consume/recycle cycle with a tiny in-kernel
 // simulation (no NIC required) and assert these invariants across many
-// randomized arrival/drain interleavings bounded by the ring depth.
-//
-// **Validates: Requirements 13.6, 13.7**
-//
-// NON-DESTRUCTIVE: pure in-memory simulation; touches no hardware or globals.
 mod net_phy_prop_tests {
     use alloc::vec::Vec;
 
@@ -5605,11 +4972,6 @@ mod net_phy_prop_tests {
     const SENTINEL_FREE: u64 = u64::MAX;
 
     /// A modeled RX ring of `QUEUE_SIZE` buffers. `slots[i] == Some(id)` means
-    /// buffer `i` is in the ring (armed); `id == SENTINEL_FREE` means armed but
-    /// empty, otherwise it holds completed frame `id`. `None` means the buffer
-    /// is currently "in flight" (popped, not yet recycled). This is the precise
-    /// ownership model `SmolDevice` upholds: a buffer is owned by EITHER the
-    /// ring (`Some`) OR the consumer (`None`), never both.
     struct ModelNic {
         slots: [Option<u64>; QUEUE_SIZE],
         next_id: u64,
@@ -5618,7 +4980,6 @@ mod net_phy_prop_tests {
     impl ModelNic {
         fn new() -> Self {
             // All buffers armed and empty initially (mirrors `VirtIONet::new`
-            // pre-arming every RX buffer).
             ModelNic {
                 slots: [Some(SENTINEL_FREE); QUEUE_SIZE],
                 next_id: 1,
@@ -5626,8 +4987,6 @@ mod net_phy_prop_tests {
         }
 
         /// Simulate one frame arriving: fill the first armed-empty buffer.
-        /// Returns the assigned frame id, or `None` if the ring is full
-        /// (legitimate bounded-buffer backpressure).
         fn arrive(&mut self) -> Option<u64> {
             for slot in self.slots.iter_mut() {
                 if *slot == Some(SENTINEL_FREE) {
@@ -5648,7 +5007,6 @@ mod net_phy_prop_tests {
         }
 
         /// `receive()`: pop the armed buffer holding the smallest frame id
-        /// (arrival order), mark it in-flight (`None`), and return its slot+id.
         fn receive(&mut self) -> Option<(usize, u64)> {
             let mut best: Option<(usize, u64)> = None;
             for (i, s) in self.slots.iter().enumerate() {
@@ -5679,8 +5037,6 @@ mod net_phy_prop_tests {
     }
 
     /// Property 17: across randomized arrival/drain interleavings bounded by the
-    /// ring depth, every frame that entered the ring is delivered exactly once
-    /// in arrival order and no buffer is ever popped while already in flight.
     pub fn p17_poll_preserves_frames() {
         let mut rng = XorShift64::new(0x1517_C0DE_F00D_1700);
 
@@ -5694,13 +5050,11 @@ mod net_phy_prop_tests {
                 let r = rng.next();
                 if (r & 1) == 0 {
                     // Arrival (dropped when the ring is full — legitimate
-                    // bounded buffering; frames that DID enter are tracked).
                     if let Some(id) = nic.arrive() {
                         arrived.push(id);
                     }
                 } else if nic.can_recv() {
                     // Drain one: receive -> consume(deliver) -> recycle, exactly
-                    // as the RX-ring + poll loop do.
                     let (slot, id) = nic.receive().expect("can_recv => receive");
                     assert_kernel!(
                         !in_flight.contains(&slot),
@@ -5742,26 +5096,7 @@ mod net_phy_prop_tests {
 }
 
 // ─── linux::kill(2), гостевые проверки (issue #12) ──────────────────────────
-//
-// The pure half of `kill(2)` (argument decoding, target classification, errno
-// matrix) is proven on the host by `host-tests` P51 and `abi::supported_set_is_exact`.
-// These routines cover what a host test cannot: the real dispatcher routing of
-// nr 62 (the gate + the arm + the handler together) and the registry-backed
-// target resolution.
-//
-// NON-DESTRUCTIVE by construction:
-//   * the synthetic `CompatState`s are installed for three pids far above any pid
-//     `scheduler::next_pid` hands out and are removed before returning; nothing
-//     is ever scheduled under them;
-//   * every check uses `sig == 0` (the existence probe, which queues nothing) or
-//     an invalid signal that is rejected before the registry is consulted, so no
-//     pending bit and no `PENDING_APPROX` accounting is touched;
-//   * the dispatcher calls pass `reentry_allowed = 0`, so the interrupt flag of
-//     the calling thread is left exactly as it was.
-//
 // Deliberately NOT here (issue #12 t8/t9): actually delivering a signal (SIGKILL
-// would mark a live pid exiting) and delivery from the timer-tick path — a
-// CPU-bound loop with no syscalls still sees nothing until t9 lands.
 mod linux_signal_tests {
     use crate::arch::x86_64::linux::abi::nr;
     use crate::arch::x86_64::linux::errno::{encode_errno, Errno};
@@ -5775,12 +5110,7 @@ mod linux_signal_tests {
     use alloc::sync::Arc;
 
     /// A pid never produced by `scheduler::next_pid` (which counts up from 1) and
-    /// never spawned as a task.
-    ///
     /// It MUST stay below 2^31: `kill(2)`'s `pid_t` is a 32-bit SIGNED value, so a
-    /// larger raw number sign-extends to a negative `int` and addresses a process
-    /// GROUP instead of a pid — exactly what `kill::decode_pid` implements, and
-    /// what the first version of this routine tripped over.
     const FAKE_PID: u64 = 0x7F00_0001;
     /// Leader of the synthetic thread group [`FAKE_GROUP`] (its tgid == its pid).
     const FAKE_LEADER: u64 = 0x7F00_0002;
@@ -5791,7 +5121,6 @@ mod linux_signal_tests {
     const ABSENT: u64 = 0x7F00_00FF;
 
     /// A minimal synthetic compat state; the VM bookkeeping is never used by the
-    /// signal paths, so an empty region set is sufficient.
     fn synth(tid: u64, tgid: u64) -> CompatState {
         let mut st = CompatState::new(
             FdTable::with_standard_streams(),
@@ -5806,13 +5135,11 @@ mod linux_signal_tests {
     }
 
     /// `kill(2)` nr 62 through the REAL dispatcher, plus the registry-backed
-    /// target resolution and the errno matrix.
     pub fn kill_dispatch_and_errno() {
         compat::install_compat(FAKE_PID, synth(FAKE_PID, FAKE_PID));
         compat::install_compat(FAKE_LEADER, synth(FAKE_LEADER, FAKE_GROUP));
         compat::install_compat(FAKE_MEMBER, synth(FAKE_MEMBER, FAKE_GROUP));
         // The selftest task gets a synthetic state too, so `tgkill`'s self-pair
-        // (`raise()`'s path) can be checked exactly: tgid == tid == this pid.
         let me = scheduler::current_pid();
         compat::install_compat(me, synth(me, me));
 
@@ -5881,17 +5208,12 @@ mod linux_signal_tests {
         );
 
         // ── Dispatcher level: nr 62 is gated in AND routed ──────────────────
-        // The gate (`abi::SUPPORTED_SYSCALLS`), the arm
-        // (`dispatch_supported`'s `sysno::KILL`) and the handler are exercised
-        // together here; the only syscall number whose routing this routine
-        // proves is 62, plus ENOSYS for a number outside the set.
         let call = |nr_raw: u64, a0: u64, a1: u64| -> u64 {
             let mut regs = SavedRegs::default();
             regs.rax = nr_raw;
             regs.rdi = a0;
             regs.rsi = a1;
             // The entry stub is what stores the dispatcher's return value into the
-            // saved `rax` slot; a direct Rust call receives it as the return value.
             crate::arch::x86_64::linux::linux_dispatch(&mut regs, 0)
         };
         assert_eq_kernel!(
@@ -5917,9 +5239,6 @@ mod linux_signal_tests {
 
         // ── tgkill (234): the (tgid, tid) PAIR is what is addressed ─────────
         // From the in-guest verification of issue #12 (finding f1): a nonexistent
-        // tid used to be accepted silently, because `sys_tgkill` ignored its two
-        // addressing arguments. All of these are existence probes (`sig == 0`), so
-        // nothing is delivered.
         let member_tgid = compat::tgid_of(FAKE_MEMBER);
         assert_eq_kernel!(
             misc::sys_tgkill(me, me, 0),
@@ -5972,20 +5291,6 @@ mod linux_signal_tests {
 }
 
 // ─── Controlling-terminal job control, в госте (2.16.0) ─────────────────────
-//
-// Proves on the real machine what the host property `tty_job` cannot: the
-// KERNEL-side terminal state and its two ioctls actually move the foreground
-// process group, the stdin/console read+write paths really queue SIGTTIN /
-// SIGTTOU and return EINTR for a background JOB, a kernel-spawned non-job is
-// exempt, and a group signal reaches EVERY thread group in the process group
-// (the "stops only the last pid" failure this feature replaces).
-//
-// NON-DESTRUCTIVE: the terminal state (foreground pgid + TOSTOP) is saved and
-// restored, the synthetic `CompatState`s use empty VM region sets and pids whose
-// only user is this routine, and every one of them — including the one installed
-// for the CALLING task — is removed before returning. The one user page is
-// allocated from the PMM and freed again, so the PMM-hygiene ledger of `selftest
-// 2` stays balanced.
 mod linux_tty_tests {
     use crate::arch::x86_64::linux::errno::Errno;
     use crate::arch::x86_64::linux::io_sys::{sys_ioctl, sys_read, sys_write};
@@ -6001,12 +5306,9 @@ mod linux_tty_tests {
     use x86_64::structures::paging::PageTableFlags;
 
     /// User-accessible scratch page for the ioctl `int` argument and the zero
-    /// length read/write buffers (a kernel-stack address is not USER_ACCESSIBLE).
     const SCRATCH_VA: u64 = 0x0000_4001_0000_0000;
 
     /// Pids that `scheduler::next_pid` never produces (it counts up from 1) and
-    /// that no task is spawned with. Kept below 2^31: the ioctl argument is a C
-    /// `int`, and a larger raw value would decode as negative.
     const JOB_A: u64 = 0x7E00_0001;
     const JOB_B: u64 = 0x7E00_0002;
     const JOB_C: u64 = 0x7E00_0003;
@@ -6018,7 +5320,6 @@ mod linux_tty_tests {
     const ABSENT: u64 = 0x7E00_00FF;
 
     /// A minimal synthetic compat state (no VM bookkeeping; the signal and fd
-    /// paths never touch it).
     fn synth(tid: u64, tgid: u64, pgid: u64) -> CompatState {
         let mut st = CompatState::new(
             FdTable::with_standard_streams(),
@@ -6072,16 +5373,9 @@ mod linux_tty_tests {
     }
 
     /// Stop-class signals that the background terminal checks queue on the
-    /// CALLING task. They are BLOCKED for the duration of this routine: a stop
-    /// signal parks its receiver at the next tick even in ring 0, and this
-    /// routine runs on the shell thread — parking it would hang the suite. A
-    /// blocked bit is invisible to `tick_action`/`pick_pending_signal` (both
-    /// require pending ∧ ¬blocked), which is exactly what lets the assertions
-    /// below observe the bit without being stopped by it.
     const TEST_STOP_BLOCK: u64 = sigbit(SIGTTIN) | sigbit(SIGTTOU) | sigbit(SIGTSTP);
 
     /// Clear the calling task's pending bits through the registry (blocked bits
-    /// cannot be consumed by `pick_pending_signal`).
     fn clear_own_pending(me: u64) {
         if let Some(mut st) = compat::remove_compat(me) {
             st.sig_pending = 0;
@@ -6097,7 +5391,6 @@ mod linux_tty_tests {
         let shell = ktty::shell_pgid();
 
         // The terminal starts owned by the shell, and the shell's own group is
-        // accepted as a target even though no compat process is in it.
         assert_eq_kernel!(
             ktty::foreground_pgid(),
             shell,
@@ -6105,15 +5398,12 @@ mod linux_tty_tests {
         );
 
         // ── Synthetic registry: the caller + two process groups ─────────────
-        // The caller gets a compat state so `resolve_fd`/`with_current_compat`
-        // see a Linux process; its pgid is GROUP (it is a job of that group).
         let mut mine = synth(me, me, GROUP);
         mine.tty_job = true;
         mine.sig_blocked |= TEST_STOP_BLOCK;
         compat::install_compat(me, mine);
         compat::install_compat(JOB_A, synth(JOB_A, JOB_A, GROUP));
         // A SECOND thread group inside the same process group: this is the case
-        // "stop only the last pid" missed.
         compat::install_compat(JOB_B, synth(JOB_B, JOB_B, GROUP));
         compat::install_compat(JOB_C, synth(JOB_C, JOB_C, OTHER_GROUP));
 
@@ -6157,7 +5447,6 @@ mod linux_tty_tests {
         assert_eq_kernel!(ktty::foreground_pgid(), shell, "fg == shell group");
 
         // A negative C `int` is EINVAL; group 0 and a dead group are EPERM; the
-        // foreground group never moves on a refused call.
         put_pgid(0xFFFF_FFFF);
         assert_eq_kernel!(
             sys_ioctl(0, TIOCSPGRP, SCRATCH_VA),
@@ -6183,7 +5472,6 @@ mod linux_tty_tests {
         );
 
         // ── B. Background read: SIGTTIN + EINTR ─────────────────────────────
-        // The caller is a JOB in GROUP; the terminal is owned by OTHER_GROUP.
         ktty::set_foreground_pgid(OTHER_GROUP);
         ktty::set_tostop(true);
         clear_own_pending(me);
@@ -6241,9 +5529,7 @@ mod linux_tty_tests {
         );
 
         // ── E. A kernel-spawned non-job is exempt ───────────────────────────
-        // Re-install the caller WITHOUT the job flag: this is what apt's
         // verification binary or the selftest harness looks like. It must keep
-        // working while the shell owns the terminal (its pgid is background).
         let mut plain = synth(me, me, GROUP);
         plain.sig_blocked |= TEST_STOP_BLOCK;
         compat::install_compat(me, plain);
@@ -6301,13 +5587,6 @@ mod linux_tty_tests {
     }
 
     /// Per-session tty: у boot-консоли (0) и окна (1) РАЗНЫЕ foreground-группы,
-    /// `TOSTOP`, `winsize`, foreground-pid, защёлки и очереди stdin; `SIGWINCH`
-    /// от `TIOCSWINSZ` идёт foreground-группе ТОЛЬКО своей сессии.
-    ///
-    /// НЕРАЗРУШАЮЩАЯ: сохраняет состояние обеих сессий (fg, tostop, winsize,
-    /// fg-pid) и восстанавливает его; синтетические `CompatState` удаляются,
-    /// `SIGWINCH` им блокируется (иначе тик-consumer съел бы pending-бит до
-    /// проверки). Пользовательская scratch-страница возвращается в PMM.
     pub fn per_session_terminals_and_winsize() {
         use crate::arch::x86_64::linux::signal_frame::SIGWINCH;
         use crate::arch::x86_64::linux::tty::{decode_winsize, encode_winsize, Winsize};
@@ -6512,19 +5791,7 @@ mod linux_tty_tests {
 }
 
 // ─── Сетевые данные для userspace (этап K), в госте ─────────────────────────
-//
-// `/proc/net/dev` и `SIOCGIF*` — два независимых входа к одному состоянию.
-// Host-свойства (`net_counters`, `net_dev`, `net_if_abi`) проверяют чистые
-// кодировщики; здесь проверяется ядерная связка на настоящем стеке: ioctl
-// вызывается напрямую с mapped-страницей (как в `linux_tty_tests::*`), потому
-// что `sys_ioctl` требует compat-fd, а суть — в `net_if_sys::if_ioctl`.
-//
 // Инварианты: неизвестный запрос — `ENOTTY` (не расширяем ioctl-поверхность
-// молча); непригодный указатель — `EFAULT` до записи; отсутствие канала —
-// `ENODEV`; ответы `SIOCGIFADDR/NETMASK` совпадают с `net::ip_config()`,
-// `SIOCGIFFLAGS` несёт IFF_UP и IFF_RUNNING ровно тогда, когда линк поднят,
-// `SIOCGIFHWADDR` — MAC канала, а строки `/proc/net/dev` не убывают между
-// чтениями (счётчики монотонны).
 mod netdata_tests {
     use crate::arch::x86_64::linux::errno::Errno;
     use crate::arch::x86_64::linux::net_if_abi::{
@@ -6538,7 +5805,6 @@ mod netdata_tests {
     use x86_64::structures::paging::PageTableFlags;
 
     /// USER_ACCESSIBLE scratch-страница под 40-байтный `ifreq` (свой адрес, не
-    /// общий с `linux_tty_tests`, чтобы модули не мешали друг другу).
     const SCRATCH_VA: u64 = 0x0000_4002_0000_0000;
 
     fn map_scratch() -> Option<u64> {
@@ -6577,7 +5843,6 @@ mod netdata_tests {
     }
 
     /// `struct ifconf` в начало scratch-страницы: длина по смещению 0,
-    /// указатель буфера — по смещению 8.
     fn put_ifconf(len: i32, buf: u64) {
         // SAFETY: 16 байт начала отображённой страницы; запись полей ifconf.
         unsafe {
@@ -6623,8 +5888,6 @@ mod netdata_tests {
 
     pub fn if_ioctl_reports_live_interface() {
         // `None` — страница уже отображена прошлым проходом (selftest 2) либо
-        // аллокация не удалась; в обоих случаях освобождать нечего, как в
-        // `linux_tty_tests::map_scratch`.
         let frame = map_scratch();
 
         // Чужие запросы не обслуживаются этим слоем: прежний ENOTTY.
@@ -6796,10 +6059,6 @@ mod netdata_tests {
         );
 
         // ── SIOCGIFCONF: перечисление интерфейса в массив `ifreq` ──────────
-        //
-        // Буфер лежит в той же scratch-странице по смещению 64; `ifc_len = 40`
-        // вмещает ровно одну запись. Linux кладёт в массив только интерфейсы с
-        // IPv4-адресом, поэтому без lease ожидается 0 и `ifc_len = 0`.
         put_ifconf(40, SCRATCH_VA + 64);
         assert_eq_kernel!(
             if_ioctl(SIOCGIFCONF, SCRATCH_VA),
@@ -6902,20 +6161,6 @@ mod netdata_tests {
 }
 
 // ─── Состояние планировщика SIGSTOP/SIGCONT, в госте (issue #12) ────────────
-//
-// Proves on the real machine what the host properties (`signal_stop`,
-// `signal_frame`) cannot: a parked (stopped) task stops rotating while keeping
-// its frame, SIGCONT puts it back, a stop signal for an already-stopped group is
-// consumed, killing a parked task reaps it with the right exit code, the DELIVERY
-// path itself parks a task that receives SIGSTOP, and `wait4` reports the stop /
-// continue state changes exactly once.
-//
-// NON-DESTRUCTIVE: every task it creates is killed or exits before returning; the
-// synthetic `CompatState`s live on empty VM region sets, are installed for pids
-// whose only user is this routine, and are all removed. The one "dangerous" step —
-// parking the task that is RUNNING this routine — is made safe by a helper kernel
-// thread spawned in advance that resumes the target unconditionally after a few
-// ticks, so a scheduler bug surfaces as a failed assertion instead of a hang.
 mod linux_stop_tests {
     use crate::arch::x86_64::linux::process_sys::{sys_wait4, WCONTINUED, WNOHANG, WUNTRACED};
     use crate::arch::x86_64::linux::regs::SavedRegs;
@@ -6930,8 +6175,6 @@ mod linux_stop_tests {
     use x86_64::structures::paging::PageTableFlags;
 
     /// User-accessible scratch page for the `wait4` status word: the syscall
-    /// validates its pointer with `check_user_ptr`, and a kernel-stack address is
-    /// not `USER_ACCESSIBLE`.
     const STATUS_VA: u64 = 0x0000_4000_0000_0000;
 
     /// Incremented by the CPU-bound test task; frozen while it is parked.
@@ -6942,7 +6185,6 @@ mod linux_stop_tests {
     static RESUMER_TARGET: AtomicU64 = AtomicU64::new(0);
 
     /// CPU-bound kernel thread: the "no syscalls at all" case that only a
-    /// scheduler-level park can stop.
     fn spin_entry() {
         loop {
             SPIN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -6950,7 +6192,6 @@ mod linux_stop_tests {
     }
 
     /// Bounded helper: wait a few ticks, note whether the target is parked, then
-    /// resume it unconditionally.
     fn resumer_entry() {
         scheduler::sleep_ticks(5);
         let target = RESUMER_TARGET.load(Ordering::Relaxed);
@@ -6961,8 +6202,6 @@ mod linux_stop_tests {
     }
 
     /// A synthetic compat state for `pid` so the REAL signal paths (`send_signal`,
-    /// `wait4`) can address it. Empty VM region set: the signal paths never touch
-    /// it.
     fn install_fake(pid: u64, ppid: u64, waitable: bool) {
         let mut st = CompatState::new(
             FdTable::with_standard_streams(),
@@ -6978,7 +6217,6 @@ mod linux_stop_tests {
     }
 
     /// Map (if not already there) the user-accessible status page. Returns the
-    /// frame to free on unmap, or `None` when the page was already mapped.
     fn map_status_page() -> Option<u64> {
         if vmm::virt_to_phys(STATUS_VA).is_some() {
             return None;
@@ -7004,8 +6242,6 @@ mod linux_stop_tests {
     }
 
     /// Run `wait4(pid, &status, options, 0)` against the scratch page and return
-    /// the reported status (`Some(0)` for a successful WNOHANG with nothing to
-    /// report), or `None` when the call failed.
     fn wait_status(pid: u64, options: u64) -> Option<u32> {
         let frame = map_status_page();
         let r = sys_wait4(pid, STATUS_VA, options, 0);
@@ -7021,9 +6257,6 @@ mod linux_stop_tests {
     }
 
     /// Park `pid` exactly the way the delivery path does, from an OUTSIDE context:
-    /// the request covers a task that a tick may have made current in the
-    /// meantime, `stop_ready_pids` covers the (usual) case of an already-queued
-    /// frame.
     fn park(pid: u64) {
         scheduler::mark_stop_requested(pid);
         let _ = scheduler::stop_ready_pids(&[pid]);
@@ -7034,12 +6267,7 @@ mod linux_stop_tests {
         let me = scheduler::current_pid();
 
         // ── A. Scheduler-level stop/continue on a CPU-bound task ────────────
-        // A kernel thread needs `KERNEL_STACK_PAGES` (64) frames for its stack, and
-        // this routine runs LAST in the suite — after dozens of routines that
-        // allocate PMM frames. `kernel_thread_spawn` panics (SCHED: PMM OOM) when the
         // pool is empty, and a panic takes the whole machine with it (and with it the
-        // verdict of every routine that has not run yet). Detect the starved state and
-        // report it as a FAIL with the number instead of dying.
         let free_before = crate::memory::pmm::free_frames();
         crate::kprintln!(
             "[stop-test] free PMM frames before spawning (need {}): {}",
@@ -7078,7 +6306,6 @@ mod linux_stop_tests {
         );
 
         // A stop signal generated for an already-stopped group is consumed, not
-        // queued (otherwise the resume would immediately re-stop it).
         assert_eq_kernel!(
             signal::send_signal(pid, SIGSTOP),
             Ok(()),
@@ -7128,7 +6355,6 @@ mod linux_stop_tests {
         );
 
         // Killing a PARKED task: out of STOPPED_TASKS, reaped with its own cr3,
-        // exit status 128 + SIGKILL reaching wait4.
         park(pid);
         assert_eq_kernel!(
             signal::send_signal(pid, SIGKILL),
@@ -7151,7 +6377,6 @@ mod linux_stop_tests {
 
         // ── B. The DELIVERY path itself: a delivered SIGSTOP parks THIS task ──
         // The synthetic state must not be waitable, so this stop does not leave a
-        // stop event in the registry behind.
         install_fake(me, 1, false);
         RESUMER_TARGET.store(me, Ordering::Relaxed);
         RESUMER_SAW_PARKED.store(false, Ordering::Relaxed);
@@ -7164,7 +6389,6 @@ mod linux_stop_tests {
         let mut regs = SavedRegs::default();
         regs.r11 = 0x202; // a well-formed syscall-entry frame (RFLAGS bit 1)
                           // Parks us here (inside `signal::stop_current_group`) until the
-                          // resumer's SIGCONT; returns only after the resume.
         signal::deliver_one_pending_syscall(&mut regs, 0);
         assert_kernel!(
             RESUMER_SAW_PARKED.load(Ordering::Relaxed),
@@ -7216,20 +6440,8 @@ mod linux_stop_tests {
 }
 
 // ─── execve / учёт teardown адресного пространства при exit ─────────────────
-//
-// `execve` swaps to a fresh CRT3 and may free the old PML4 tree. That free is
-// only safe when NO live task still runs on the old space. The buggy rule
-// looked at the ready queue and pending reaps only, so a sibling thread parked
-// by SIGSTOP/SIGTSTP (`STOPPED_TASKS`, out of rotation until SIGCONT) was
-// invisible and its page tables were freed under it.
-//
-// This routine drives the real scheduler registries with synthetic Tcbs and
-// real freshly-allocated user PML4 frames (so a `true` result really frees a
 // frame tree, and a wrong `true` would be an immediate double free caught by
-// the PMM's own detectors). It runs with interrupts masked for the whole
 // duration: every synthetic frame is a rsp sentinel that must never be
-// restored, and `quiesce`/`resume` keep the real tasks out of rotation while
-// the fake ones are queued.
 mod exec_as_tests {
     use crate::arch::cpu::{disable_interrupts, enable_interrupts, interrupts_enabled};
     use crate::memory::vmm;
@@ -7237,8 +6449,6 @@ mod exec_as_tests {
     use alloc::vec::Vec;
 
     /// Drain the ready queue (masking ticks) so this routine's synthetic Tcbs
-    /// are the only ones the accounting helper can see. `resume` restores the
-    /// real tasks.
     fn quiesce() -> (bool, Vec<Tcb>) {
         let entry_if = interrupts_enabled();
         disable_interrupts();
@@ -7259,8 +6469,6 @@ mod exec_as_tests {
     }
 
     /// Spawn a sentinel task that owns `cr3` (it must never be scheduled: the
-    /// accounting checks below run with interrupts masked and the frame is
-    /// removed from rotation before that changes).
     fn spawn_owner(cr3: u64) -> u64 {
         let pid = scheduler::next_pid();
         scheduler::spawn(Tcb::new(pid, 0x8000, cr3));
@@ -7268,15 +6476,12 @@ mod exec_as_tests {
     }
 
     /// `execve`/exit teardown must not free an address space a live task still
-    /// uses — including a task parked by SIGSTOP, which is NOT in the ready
     /// queue — and must still free a genuinely exclusive space.
     pub fn blocked_sibling_keeps_address_space() {
         let (entry_if, saved) = quiesce();
 
         // Three real user PML4 frames: a wrong `true` from the helper frees a
         // frame tree (and the PMM's double-free detector/allocator state would
-        // catch the collision later), while a correct `false` leaves it owned
-        // by the reaper.
         let (exclusive, ready_space, pending_space) = match (
             vmm::new_user_pml4(),
             vmm::new_user_pml4(),
@@ -7292,7 +6497,6 @@ mod exec_as_tests {
 
         // 1. Baseline: an exclusively owned, really-allocated user PML4 is
         //    freed (the helper must not become "never free": the ELF loader's
-        //    fuzz test relies on this to release its throwaway spaces).
         assert_kernel!(
             scheduler::drop_exclusive_user_space(exclusive),
             "exec-as: an exclusive address space is freed"
@@ -7306,7 +6510,6 @@ mod exec_as_tests {
         );
 
         // 3. Park it exactly like a delivered SIGSTOP does. The parked task
-        //    lives in STOPPED_TASKS only — the registry the old rule missed.
         scheduler::mark_stop_requested(ready_pid);
         let _ = scheduler::stop_ready_pids(&[ready_pid]);
         assert_kernel!(
@@ -7319,7 +6522,6 @@ mod exec_as_tests {
         );
 
         // 4. After SIGCONT-style resume it is back in the ready queue; once the
-        //    last reference is gone the space IS freed.
         assert_kernel!(
             scheduler::resume_stopped(ready_pid),
             "exec-as: the parked sibling resumes"
@@ -7336,8 +6538,6 @@ mod exec_as_tests {
 
         // 5. A pending exit reap still owns its CR3: freeing it here would be
         //    a double free when the reaper runs. `request_exit` on a parked
-        //    task moves its frame out of STOPPED_TASKS into PENDING_REAPS with
-        //    that task's own cr3.
         let pending_pid = spawn_owner(pending_space);
         scheduler::mark_stop_requested(pending_pid);
         let _ = scheduler::stop_ready_pids(&[pending_pid]);
@@ -7356,40 +6556,11 @@ mod exec_as_tests {
         );
 
         // Interrupts are still masked, so the reaper has not run yet: it will
-        // free `pending_space` on a later tick, after `resume` restores the
-        // real tasks. Nothing else touches it here.
         resume(entry_if, saved);
     }
 }
 // ─── Доставка сигналов по тику таймера, в госте (issue #12) ─────────────────
-//
-// The tick path is the LAST chance for a CPU-bound task that never enters a
-// syscall to see a signal, and it is the highest-risk code in the signal work: it
-// runs in IRQ context on the interrupted task's own frame. The host property
-// `irq_frame` proves the byte-level plan; this routine proves the INTEGRATION on
-// the real machine, with a synthetic `IrqFrame` standing in for the one
-// `irq32_stub` pushes (its layout is asserted byte-for-byte by
-// `scheduler_layout_tests`, and `trap_frame`'s const assertions pin the same
-// offsets in type form):
-//
 //   * a KERNEL-mode frame must consume NOTHING (the interrupted task is inside a
-//     syscall; the bit has to survive for its own return path — consuming it here
-//     would lose the signal, because nothing re-queues a signal);
-//   * a RING-3 frame gets a real `rt_sigframe` in user memory plus an entry plan
-//     whose `RDI`/`si_signo` are the signal that was pending — asserted against a
-//     queue that also holds a HIGHER signal, so a neighbouring bit (the
-//     off-by-one class fixed in t8) fails here;
-//   * `CS`, `SS`, the `popfq` word and `rax` survive untouched, and the
-//     interrupted context is recoverable from the frame through
-//     `decode_rt_sigframe` (an `rt_sigreturn` from the handler comes back to the
-//     interrupted instruction).
-//
-// NON-DESTRUCTIVE: the synthetic `CompatState` belongs to the running selftest
-// task and is removed at the end; the fake frames live on this routine's stack;
-// the sigframe goes to a scratch user page that is unmapped and freed before
-// returning. The fatal-action branch of `tick_action` is deliberately NOT
-// exercised here (it would terminate the selftest task itself) — it is covered by
-// the end-to-end CPU-bound-process check in the `lx_selftest` harness.
 mod linux_tick_tests {
     use crate::arch::x86_64::linux::signal::{self, TickAction};
     use crate::arch::x86_64::linux::signal_frame::{
@@ -7405,12 +6576,10 @@ mod linux_tick_tests {
     use x86_64::structures::paging::PageTableFlags;
 
     /// Scratch user page holding the fake user stack (and therefore the frame the
-    /// delivery builds on it).
     const TICK_STACK_VA: u64 = 0x0000_4000_1000_0000;
     /// The interrupted user RSP: far enough below the top for a 440-byte frame.
     const USER_RSP: u64 = TICK_STACK_VA + 0x1000 - 0x100;
     /// Stand-ins for the handler and the sigreturn trampoline: never executed, only
-    /// written into the frame/frame header by the plan under test.
     const HANDLER: u64 = 0x0040_1000;
     const RESTORER: u64 = 0x0040_1100;
     /// A plausible user CS (RPL 3) and the kernel CS the ring-0 case uses.
@@ -7442,7 +6611,6 @@ mod linux_tick_tests {
     }
 
     /// A frame as `irq32_stub` leaves it for a task interrupted in `cs`, with the
-    /// interrupted user context in the iret words.
     fn fake_frame(cs: u64, rip: u64) -> IrqFrame {
         let mut f = IrqFrame {
             popfq_rflags: 0x002, // the IF=0 invariant of the restore tail
@@ -7482,12 +6650,6 @@ mod linux_tick_tests {
         );
         compat::install_compat(me, st);
         // User handlers for BOTH queued signals. This is not cosmetic: the tick
-        // path's first branch is the FATAL one (a `SIG_DFL` default-terminate is
-        // executed immediately, any frame), and the delivery always takes the
-        // LOWEST pending bit — a signal left at `SIG_DFL` would therefore terminate
-        // the selftest task itself and hang the suite. The fatal branch is
-        // deliberately not exercised here (see the module docs); it is covered by
-        // the CPU-bound-process check in the `lx_selftest` harness.
         for signo in [SIGUSR1, SIGUSR2] {
             compat::with_current_compat(|cs| {
                 cs.sig.lock().handlers[(signo - 1) as usize] = SignalAction {
@@ -7506,7 +6668,6 @@ mod linux_tick_tests {
         install_self_state();
 
         // Guard the whole routine: everything queued below must be non-fatal, or
-        // the tick's fatal branch terminates THIS task.
         for signo in [SIGUSR1, SIGUSR2] {
             assert_eq_kernel!(
                 signal::current_has_handler(signo),
@@ -7515,7 +6676,6 @@ mod linux_tick_tests {
             );
         }
         // Two signals queued, the LOWER one must be the one delivered: a neighbour
-        // bit (the off-by-one class) fails every assertion below.
         assert_eq_kernel!(
             signal::send_signal(me, SIGUSR2),
             Ok(()),
@@ -7667,17 +6827,8 @@ mod linux_tick_tests {
         );
 
         // ── C. A delivered stop parks at the tick's requeue decision ─────────
-        // Drain what case B left (SIGUSR2) so the peek below sees SIGSTOP only:
-        // the pending set is a SET, and the delivery always takes the lowest bit.
         while crate::task::compat::pick_pending_signal().is_some() {}
         // Run the simulated delivery with interrupts masked. A REAL timer tick
-        // between queueing SIGSTOP and the fake `tick_action` below would deliver
-        // the stop for real (the SIG_DFL stop branch is checked before the
-        // user-frame check), park this task at the tick's requeue decision, and
-        // the routine would never return — the test used to depend on not being
-        // preempted in that window. `tick_action` is an IRQ-context function
-        // whose only real caller runs with IF masked, so masking is also the
-        // faithful environment for the plan it is supposed to exercise.
         let irq_was_on = crate::arch::cpu::interrupts_enabled();
         crate::arch::cpu::disable_interrupts();
         assert_eq_kernel!(
@@ -7692,7 +6843,6 @@ mod linux_tick_tests {
             "tick-test: a stop action asks the caller to park (no yield from IRQ)"
         );
         // The selftest task is NOT parked (this is not a real tick): drop the
-        // request the call marked so no state leaks into the rest of the suite.
         scheduler::cancel_stop_request(me);
         if irq_was_on {
             crate::arch::cpu::enable_interrupts();
@@ -7705,13 +6855,6 @@ mod linux_tick_tests {
     }
 }
 
-// ============================================================================
-// ============================================================================
-// Модель безопасности: credentials, матрица прав, переходы set*id, правила
-// chmod/chown и право на kill. Чистая половина — host property P56; эти процедуры —
-// in-QEMU аналог, а также доказывают write-back метаданных ext2 (mode/owner)
-// end-to-end. Неразрушающе: mock-файловая система в heap, и её единственный тестовый
-// файл снова удаляется.
 // ============================================================================
 mod security_tests {
     use super::mock_block::MockBlockDevice;
@@ -7765,8 +6908,6 @@ mod security_tests {
         );
 
         // Root bypasses r/w on a mode-0000 file, but execute still needs an x
-        // bit — the standard Linux rule, and the reason a 0644 file cannot be
-        // execed even by root.
         let root = Creds::ROOT;
         assert_kernel!(root.may(0o000, file, Access::Read), "root reads mode 0000");
         assert_kernel!(
@@ -7880,7 +7021,6 @@ mod security_tests {
             "0640 is not executable"
         );
         // Reject an owner that ext2's u16 fields cannot represent rather than
-        // truncating it.
         assert_eq_kernel!(
             node.set_owner(70000, 0).err(),
             Some(VfsError::InvalidArgument),
@@ -7901,9 +7041,6 @@ mod security_tests {
     }
 
     /// The real syscall handlers: get/set id round-trips against a synthetic
-    /// `CompatState`, including the EPERM a non-root process gets when it tries
-    /// to become root. The state is installed for this routine only and removed
-    /// afterwards, so the suite leaves the registry as it found it.
     pub fn syscall_cred_roundtrip() {
         let me = scheduler::current_pid();
         let st = CompatState::new(
@@ -7921,8 +7058,6 @@ mod security_tests {
         assert_eq_kernel!(misc::sys_getegid(), Ok(0), "getegid starts at 0");
 
         // Root may drop to an arbitrary user/group; all three ids follow. Do the
-        // GROUP change first: after `setuid(1000)` the process is no longer
-        // privileged, and `setgid(100)` would (correctly) be EPERM.
         assert_eq_kernel!(misc::sys_setgid(100), Ok(0), "root setgid(100)");
         assert_eq_kernel!(misc::sys_getgid(), Ok(100), "getgid after setgid");
         assert_eq_kernel!(misc::sys_getegid(), Ok(100), "getegid after setgid");
@@ -7950,12 +7085,7 @@ mod security_tests {
         );
 
         // ── фаза 1: дополнительные группы ──────────────────────────────────
-        //
-        // Массив `gid_t` из сисколла — пользовательский указатель, а selftest
-        // исполняется в ring 0 на кернел-страницах; поэтому здесь проверяется
         // контракт размера/указателя, а сам массив проходит через `Creds`
-        // (тот же переход, что зовёт обработчик) и через реальный gid-массив —
-        // в `tools/e2e.py groups` настоящей гостевой программой.
         assert_eq_kernel!(compat::set_current_creds(Creds::ROOT), true, "back to root");
         assert_eq_kernel!(misc::sys_getgroups(0, 0), Ok(0), "root has no groups");
         let grouped = Creds::ROOT
@@ -8011,7 +7141,6 @@ mod security_tests {
     }
 
     /// Проверить один узел `/dev`: режим и владелец ровно те, что обещает
-    /// `docs/security/groups.md`. `false` — узел недоступен (selftest без VFS).
     fn check_device_node(path: &str, want_mode: u32, want_owner: (u32, u32), label: &str) -> bool {
         match crate::vfs::lookup_path(path) {
             Ok(node) => {
@@ -8027,8 +7156,6 @@ mod security_tests {
     }
 
     /// Узлы `/dev` несут групповые права фазы 1, а `Creds::may` их учитывает:
-    /// член `video` открывает fb0, не-член — нет; `/dev/null` доступен всем;
-    /// `/dev/zero` читается нулями, `/dev/full` отвергает запись `ENOSPC`.
     pub fn device_group_permissions() {
         if !check_device_node("/dev/fb0", 0o660, (0, gid::VIDEO), "fb0 root:video 0660") {
             return;
@@ -8096,7 +7223,6 @@ mod security_tests {
     }
 
     /// `/etc/passwd` и `/etc/group` фазы 1 установлены провижинингом и
-    /// разбираются ровно теми функциями, что зовут `id`/`groups`/`su`.
     pub fn identity_database_files() {
         let read = |path: &str| -> Option<alloc::string::String> {
             let node = crate::vfs::lookup_path(path).ok()?;
@@ -8151,8 +7277,6 @@ mod security_tests {
     }
 
     /// fork/clone наследуют дополнительные группы; это чистая копия
-    /// `CompatState`, поэтому проверяется синтетическим состоянием без запуска
-    /// второго адресного пространства.
     pub fn group_inheritance() {
         const CHILD: u64 = 0x7E00_00C1;
         const THREAD: u64 = 0x7E00_00C2;
@@ -8222,10 +7346,6 @@ mod security_tests {
     }
 
     /// Гибридный IPC, этап S3: `CompatState.pml4` — единственный способ найти
-    /// адресное пространство клиента по pid. Рутина фиксирует политику на
-    /// синтетических состояниях (настоящий PML4 не нужен): неопубликованный,
-    /// невыровненный и ядерный адреса отвергаются, fork публикует собственный
-    /// PML4, `CLONE_VM`-поток делит родительский, а чужой активный PML4 — отказ.
     pub fn compat_space_publication() {
         const ME_PML4: u64 = 0x7F00_3000;
         const CHILD_PML4: u64 = 0x7F00_4000;
@@ -8311,16 +7431,6 @@ mod security_tests {
 }
 
 /// USB HID boot-protocol translation (see `drivers::usb_hid`).
-///
-/// WHY A KERNEL TEST AND NOT A HOST PROPERTY: the translation's whole job is to
-/// push scancodes into the PS/2 ring, and that ring is behind a hardware driver
-/// (`drivers::ps2_kbd`) that cannot be `#[path]`-included on the host. Feeding a
-/// report and reading the ring back is therefore only possible in-QEMU — and it
-/// is the one part of the USB path that CAN be tested without a USB device, since
-/// the translation itself is pure apart from the ring it writes to.
-///
-/// The routine drains the ring before and after itself, so a key pressed by
-/// whoever is at the keyboard during a `selftest` run cannot make it flaky.
 mod usb_hid_tests {
     use crate::drivers::usb_hid_report::ReportMode;
     use crate::drivers::{ps2_kbd, usb_hid};
@@ -8334,11 +7444,6 @@ mod usb_hid_tests {
     }
 
     /// Release every key and drain the result.
-    ///
-    /// MANDATORY at the start and end of each routine: the translator's state is
-    /// "which keys are held", so a routine that leaves a key down makes the NEXT
-    /// one see a break code it did not expect. (That is exactly how the rollover
-    /// routine first failed — a real bug report against the wrong module.)
     fn release_all() {
         usb_hid::feed(&[0, 0, 0, 0, 0, 0, 0, 0], 1);
         drain();
@@ -8394,7 +7499,6 @@ mod usb_hid_tests {
     }
 
     /// An arrow key is an extended key: it must carry the 0xE0 prefix, or the
-    /// shell's decoder reads it as an unrelated character.
     pub fn extended_keys_carry_e0() {
         release_all();
         usb_hid::feed(&[0, 0, 0x52, 0, 0, 0, 0, 0], 1); // Up arrow
@@ -8407,7 +7511,6 @@ mod usb_hid_tests {
     }
 
     /// A held key is not re-sent: the report is a snapshot, and repeating the
-    /// make code would make the shell see auto-repeat as separate keypresses.
     pub fn held_key_is_not_repeated() {
         release_all();
         usb_hid::feed(&[0, 0, 0x04, 0, 0, 0, 0, 0], 1);
@@ -8422,7 +7525,6 @@ mod usb_hid_tests {
     }
 
     /// ErrorRollOver (usage 1) is not a key, and an unmapped usage must be
-    /// dropped without emitting a wrong character.
     pub fn rollover_and_unknown_usage() {
         release_all();
         usb_hid::feed(&[0, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01], 1);
@@ -8441,7 +7543,6 @@ mod usb_hid_tests {
     }
 
     /// A mouse report moves the cursor through the PS/2 path: buttons and
-    /// deltas reach the same state `poll()` exposes.
     pub fn mouse_report_moves_cursor() {
         let before = crate::drivers::ps2_mouse::poll();
         // Buttons bit 0 (left), dx = +4, dy = +2 (screen Y grows downward).
@@ -8455,10 +7556,7 @@ mod usb_hid_tests {
     }
 
     /// Report-protocol fallback: the 7-byte E-Signal/Holtek layout (buttons,
-    /// 16-bit X, 16-bit Y, wheel, pan) that the field mouse sent when the old
     /// driver asked for report protocol. It must be decoded as 16-bit axes — not
-    /// as the boot `[buttons, dx, dy]` bytes, which would move the cursor by
-    /// 0x0100/0x0101 = nonsense — and still reach the PS/2 packet assembler.
     pub fn report_protocol_mouse_16bit() {
         let before = crate::drivers::ps2_mouse::poll();
         // buttons = left, X = -4 (0xFFFC), Y = +3 (screen-down), wheel = 0, pan=0.
@@ -8469,7 +7567,6 @@ mod usb_hid_tests {
             ReportMode::Report,
         );
         // `feed_iface` — рабочий путь (только очередь `inputd`); тест дренирует
-        // её синхронно, иначе результат зависел бы от планировщика.
         crate::drivers::inputd::drain();
         let after = crate::drivers::ps2_mouse::poll();
         assert_kernel!(
@@ -8483,7 +7580,6 @@ mod usb_hid_tests {
     }
 
     /// Report-protocol fallback with 8-bit axes and a wheel byte (the common
-    /// 4-byte HID mouse report): decoded best effort, never used to disable input.
     pub fn report_protocol_mouse_8bit() {
         let before = crate::drivers::ps2_mouse::poll();
         usb_hid::feed_iface(&[0x00, 0x02, 0xFD, 0x01], 1, 2, ReportMode::Report);
@@ -8497,7 +7593,6 @@ mod usb_hid_tests {
 
     /// A HID interface that is not a boot keyboard/mouse (subclass 0, e.g. a
     /// consumer-control collection) must be ignored by the translator, even if
-    /// its report happens to look like a boot keyboard report.
     pub fn non_boot_interface_is_ignored() {
         release_all();
         usb_hid::feed_iface(&[0, 0, 0x04, 0, 0, 0, 0, 0], 0, 1, ReportMode::Report);
@@ -8510,19 +7605,7 @@ mod usb_hid_tests {
 }
 
 // ─── `inputd`: диспетчеризация физического ввода (kernel-поток) ─────────────
-//
-// In-QEMU проверки того, что host-свойство кольца доказать не может: поток
-// `inputd` зарегистрирован в таблице имён планировщика (её рендерит `ps`),
-// элементы очереди доставляются ровно один раз и в порядке поступления,
 // переполнение отвергает НОВЫЙ элемент (сохраняя принятый префикс), а пакет
-// USB-мыши доходит до сборщика ровно один раз.
-//
-// NON-DESTRUCTIVE: каждая рутина вычитывает PS/2-кольцо и сбрасывает evdev до и
-// после себя, поэтому инжектированные байты не печатаются в shell после
-// `selftest`, а `selftest 2` проходит те же проверки повторно. Инжекция
-// выполняется производителями (`ps2_kbd::inject_scancode`/`inject_packet`), а
-// доставка — тем же `inputd::drain`, который зовёт поток; дренаж сериализован,
-// поэтому параллельный `inputd` не может переупорядочить элементы.
 mod inputd_tests {
     use crate::drivers::{evdev, inputd, ps2_kbd, ps2_mouse};
 
@@ -8536,11 +7619,9 @@ mod inputd_tests {
 
     /// `ps` рендерит kernel-потоки из [`task_names_snapshot`]; `inputd` и `netd`
     /// обязаны быть там на работающей системе (иначе `ps` покажет только
-    /// `[shell]`, и «диспетчер ввода существует» станет непроверяемым).
     pub fn registry_lists_inputd_netd_shell() {
         let names = crate::task::scheduler::task_names_snapshot();
         // Три отдельные проверки, чтобы упавшая назвала именно отсутствующее имя
-        // (`assert_kernel!` не печатает значения).
         assert_kernel!(
             names.iter().any(|(_, name)| *name == "shell"),
             "inputd: `ps` registry lists [shell]"
@@ -8556,8 +7637,6 @@ mod inputd_tests {
     }
 
     /// Порядок и отсутствие дублей: четыре set-1-байта, положенные
-    /// производителем, доставляются в shell-кольцо по одному и в том же
-    /// порядке, а evdev видит по одному событию на байт.
     pub fn order_and_no_duplicates() {
         evdev::reset();
         drain_ring();
@@ -8569,7 +7648,6 @@ mod inputd_tests {
             ps2_kbd::inject_scancode(byte);
         }
         // Идемпотентно: если поток уже доставил часть, повторный дренаж возьмёт
-        // только оставшееся и ничего не продублирует.
         inputd::drain();
         let mut got = alloc::vec::Vec::new();
         while let Some(byte) = ps2_kbd::take_scancode() {
@@ -8607,11 +7685,6 @@ mod inputd_tests {
     }
 
     /// Переполнение: полное кольцо отвергает новый элемент и считает потерю, а
-    /// принятый префикс остаётся целым и доставляется целиком.
-    ///
-    /// Заполнение идёт под `without_interrupts`: иначе тик мог бы отдать
-    /// управление потоку `inputd` посреди «наполнить 256» и счётчики перестали
-    /// бы быть детерминированными. `drain` внутри того же окна маскирует IF сам.
     pub fn overflow_rejects_newest_and_counts_it() {
         evdev::reset();
         drain_ring();
@@ -8658,14 +7731,11 @@ mod inputd_tests {
             "inputd: 256 deliveries, the rejected item never appears"
         );
         // 256 байт дали 512 evdev-событий, а кольцо evdev держит 256: проверяем
-        // именно отсутствие дублей доставки, а не ёмкость evdev. Shell-кольцо
-        // тоже ограничено 128 — вычитываем, чтобы ничего не напечаталось в shell.
         evdev::reset();
         drain_ring();
     }
 
     /// USB-пакет мыши доходит до сборщика ровно один раз (курсор/клики —
-    /// userspace-потребитель `/dev/input/event0`, ядро только раскладывает пакет).
     pub fn mouse_packet_delivered_once() {
         evdev::reset();
         inputd::drain();
@@ -8686,7 +7756,6 @@ mod inputd_tests {
             "inputd: REL_X moved by the packet's dx"
         );
         // Отпустить кнопку тем же путём, чтобы состояние не текло в следующий
-        // проход `selftest 2`.
         ps2_mouse::inject_packet([0x08, 0, 0]);
         inputd::drain();
         assert_kernel!(
@@ -8698,18 +7767,6 @@ mod inputd_tests {
 }
 
 // ─── Desktop-вариант B: kernel-примитивы (2.24.0) ───────────────────────────
-//
-// In-QEMU проверки того, что host-тесты доказать не могут: реальные syscall'ы
-// `memfd_create`/`ftruncate`/`mmap(MAP_SHARED)`, ioctl+mmap физического
-// framebuffer'а Limine и evdev-очередь `/dev/input/event0`, питаемая тем же
-// PS/2/USB-путём, что и shell.
-//
-// NON-DESTRUCTIVE: каждый syscall-тест выполняется в СВЕЖЕМ пользовательском
-// PML4 (`vmm::new_user_pml4` + `drop_user_space`): страницы, таблицы и scratch
-// возвращаются в PMM, kernel-PML4 не получает нижнеполовинных отображений, а
-// `/dev/fb0` отпускает экран через `release_takeover`. События/скан-коды,
-// которые тест инжектит в USB HID, вычитываются из PS/2-кольца, чтобы не
-// напечататься в shell после `selftest`; `evdev::reset` чистит очередь.
 mod desktop_b_tests {
     use crate::arch::x86_64::linux::errno::Errno;
     use crate::arch::x86_64::linux::mem::{
@@ -8733,8 +7790,6 @@ mod desktop_b_tests {
     use x86_64::structures::paging::PageTableFlags;
 
     /// Scratch-страница пользовательских аргументов (путь, ioctl-структуры,
-    /// pollfd, буфер события). Адрес ниже `USER_ADDR_MAX` и вдали от
-    /// `USER_MMAP_BASE`, куда `mmap` кладёт свои регионы.
     const SCRATCH_VA: u64 = 0x0000_4002_0000_0000;
     /// Отдельный VA для shared-страницы в fork-тесте.
     const FORK_VA: u64 = 0x0000_5000_0000_0000;
@@ -8747,7 +7802,6 @@ mod desktop_b_tests {
     const POLLIN: i16 = 0x001;
 
     /// Синтетический `Compat_Process` для вызывающей задачи: syscall-слой
-    /// ищет состояние по `scheduler::current_pid()`.
     fn synth(pid: u64) -> CompatState {
         CompatState::new(
             FdTable::with_standard_streams(),
@@ -8789,24 +7843,8 @@ mod desktop_b_tests {
     }
 
     /// Respawn сессии через **device-путь** (`open`/`ioctl`/`mmap`), как это
-    /// делает userspace-клиент терминального окна.
-    ///
     /// Почему отдельная рутина, если `session::note_open` уже проверен прямым
-    /// вызовом: живой клиент ходит через syscall-слой, и именно там respawn
-    /// ломался — после `exit` окно получало `ENODEV` на `open`/`ioctl`, хотя
-    /// прямой `note_open` из selftest поверхность поднимал.
-    ///
-    /// Что проверяется:
     ///   * гонка «close всех fd → быстрый open»: запрос выхода, оставленный
-    ///     последним close, ОТМЕНЯЕТСЯ переоткрытием, иначе задача сессии
-    ///     выходит уже после нового open и клиент получает `ENODEV` на живой
-    ///     только что сессии (его лог: «surface not up yet … retrying»);
-    ///   * `open` после настоящего выхода сессии поднимает её заново (respawn),
-    ///     `ENODEV` остаётся только для «пересоздать нельзя»;
-    ///   * поверхность ОДНА на сессию: тот же кадр, та же геометрия;
-    ///   * `generation` не откатывается (тот же счётчик продолжается);
-    ///   * команда, отправленная в respawn'нутую сессию, реально исполняется
-    ///     (маркер в VFS, а не текст в буфере редактора).
     pub fn vtfb1_respawn_after_exit() {
         use crate::drivers::vtfb_abi::{VTFBIOGET_INFO, VTFB_INFO_SIZE};
         use crate::drivers::{offscreen, session};
@@ -8879,10 +7917,7 @@ mod desktop_b_tests {
             };
 
             // ── 1b. Гонка «последний close → быстрый open» ─────────────────
-            // Так клиент и переоткрывает окно: close всех fd ставит запрос
-            // выхода, open идёт следом, ДО того как задача сессии проверит флаг
             // на границе цикла. Переоткрытие обязано флаг снять, иначе сессия
-            // умрёт уже после open и ioctl клиента вернёт `ENODEV`.
             session::request_reap(1);
             assert_kernel!(
                 session::note_open(1) != session::SessionOpen::Busy,
@@ -8982,12 +8017,6 @@ mod desktop_b_tests {
                 };
 
             // ── 4. Команда в respawn'нутой сессии реально исполняется ───────
-            // Маркер в VFS, а не текст в буфере: набранная строка тоже видна в
-            // сетке, поэтому проверка «строка появилась» доказывала бы только
-            // эхо ввода.
-            // Длина вместе с переводом строки: без `\n` Enter не придёт, и
-            // команда просто осталась бы набранной в буфере (именно эта
-            // опечатка когда-то выглядела как «respawn не исполняет команды»).
             let line = b"touch /tmp/qvtfb-respawn\n";
             put(CMD, line);
             assert_eq_kernel!(
@@ -9008,7 +8037,6 @@ mod desktop_b_tests {
             }
 
             // ── 4b. Регистровые команды в respawn'нутой сессии ─────────────
-            // `df`/`ps` — то, чем клиент/человек проверяет, что окно живое:
             // их вывод должен появиться в сетке ИМЕННО этой сессии.
             let session_text = |needle: &str| -> bool {
                 crate::drivers::framebuffer::writer_for(1)
@@ -9062,13 +8090,8 @@ mod desktop_b_tests {
         restore_synth(me, saved);
         // Тест писал в `/dev/vtinput1` из задачи с СИНТЕТИЧЕСКИМ compat-состоянием,
         // а этот путь защёлкивает владельца клавиатуры (`vtinput::client_active`):
-        // без сброса прямой IRQ1/USB-путь в boot-кольцо остался бы подавленным до
-        // конца загрузки, и следующие рутины (USB HID, `inputd`) во втором проходе
-        // `selftest 2` не увидели бы своих же байтов. Реальный `reap_dead_client`
-        // снимает защёлку из цикла shell, которого во время selftest нет.
         crate::drivers::vtinput::reset();
         // Поверхность освобождается только когда задача сессии действительно
-        // вышла: иначе flush писал бы в освобождённые кадры.
         if !session::live(1) {
             crate::drivers::framebuffer::reset_session(1);
             offscreen::free(1);
@@ -9076,11 +8099,7 @@ mod desktop_b_tests {
     }
 
     /// Выполнить `f` в свежем пользовательском PML4, где отображена только
-    /// scratch-страница. После возврата адресное пространство сносится целиком
-    /// (`drop_user_space`), поэтому все кадры и таблицы возвращаются в PMM.
-    ///
     /// `f` НЕ должен переключать CR3 сам и не должен ожидать, что в нижней
-    /// половине есть что-то, кроме scratch/своих отображений.
     fn with_user_space<R>(f: impl FnOnce() -> R) -> Option<R> {
         let pml4 = vmm::new_user_pml4().ok()?;
         let saved = vmm::current_pml4_phys();
@@ -9178,7 +8197,6 @@ mod desktop_b_tests {
     }
 
     /// Разложить `struct msghdr` (56 байт) в scratch. `msg_name`/`namelen` и
-    /// входной `msg_flags` нулевые: подключённому AF_UNIX stream адрес не нужен.
     fn put_msghdr(offset: u64, iov: u64, iovlen: u64, control: u64, controllen: u64) {
         put(offset, &[0u8; 56]);
         put_u64(offset, 0); // msg_name
@@ -9189,7 +8207,6 @@ mod desktop_b_tests {
     }
 
     /// Записать в scratch один `SCM_RIGHTS` cmsg с массивом `fds`.
-    /// Возвращает `CMSG_SPACE(4*len)` — длину control-буфера.
     fn put_cmsg_rights(offset: u64, fds: &[i32]) -> u64 {
         let payload = 4 * fds.len() as u64;
         let len = 16 + payload;
@@ -9230,8 +8247,6 @@ mod desktop_b_tests {
     }
 
     /// `/dev/fb0`: open → ioctl var/fix → mmap физического scanout → пиксель
-    /// через пользовательское отображение → `munmap`; takeover включён, пока
-    /// экран у desktop, и снят в конце.
     pub fn fbdev_ioctl_mmap_pixel() {
         let info = match crate::drivers::framebuffer::fb_info() {
             Some(i) => i,
@@ -9329,10 +8344,6 @@ mod desktop_b_tests {
             assert_kernel!(base != 0, "fb0: mmap returned an address");
 
             // A2: лист fb0 обязан быть write-combined (PAT entry 4), если
-            // boot запрограммировал IA32_PAT; без PAT — точная прежняя
-            // некешируемая пара. Проверяем сам листовой PTE, а не только
-            // наблюдаемый пиксель: QEMU не моделирует кэш, поэтому потеря
-            // атрибута иначе осталась бы незамеченной.
             let wc = pat::wc_supported();
             let cache_mask = pat::PTE_PAT | pat::PTE_NO_CACHE | pat::PTE_WRITE_THROUGH;
             let leaf_bits = vmm::walk_pte(base)
@@ -9380,8 +8391,6 @@ mod desktop_b_tests {
             );
 
             // mprotect меняет права, но не тип памяти: WC/MMIO обязаны
-            // пережить RW → RO → RW. Регрессия: безусловный
-            // NO_CACHE|WRITE_THROUGH в mprotect молча отменял WC.
             assert_eq_kernel!(
                 mem_sys::sys_mprotect(base, map_len, (PROT_READ | PROT_WRITE) as u64),
                 Ok(0),
@@ -9427,7 +8436,6 @@ mod desktop_b_tests {
             );
 
             // fork копирует PTE как есть: ребёнок получает ту же WC/MMIO
-            // трансляцию на тот же физический scanout, без COW и без второго
             // «владельца» кадра устройства (PMM его не знает).
             let parent = vmm::current_pml4_phys();
             let child = vmm::new_user_pml4().expect("fb0: child PML4");
@@ -9473,7 +8481,6 @@ mod desktop_b_tests {
             );
 
             // Пиксель в правом нижнем углу: он не занят текстовой сеткой, но
-            // сохраняется/восстанавливается независимо от этого.
             let off = ((info.height as u64 - 2) * info.pitch as u64 + (info.width as u64 - 2) * 4)
                 as usize;
             assert_kernel!(
@@ -9517,10 +8524,6 @@ mod desktop_b_tests {
             assert_eq_kernel!(seen2, MAGIC, "fb0: second mmap aliases the same scanout");
 
             // A3: 4 MiB класс fill/copy через WC-отображение + scanout.
-            // QEMU не моделирует кэш CPU, поэтому тики здесь — наблюдаемое
-            // значение (real-hardware evidence), а проверяется корректность:
-            // запись доходит до физического scanout, а sfence сбрасывает
-            // WC-буферы перед чтением через HHDM-алиас.
             const TIMED_BYTES: usize = 4 << 20;
             let span = info.smem_len as usize & !3;
             assert_kernel!(span >= 4096, "fb0: scanout span is at least one page");
@@ -9530,7 +8533,6 @@ mod desktop_b_tests {
             while written < TIMED_BYTES {
                 // Проход пишет не больше целого scanout, поэтому 1280×800×4
                 // (3.9 MiB) не переполняется: остаток 4 MiB дописывается
-                // вторым проходом с начала кадра.
                 let n = core::cmp::min(span, TIMED_BYTES - written);
                 // SAFETY: base..base+span — writable-отображение scanout,
                 // n <= span, запись не выходит за smem_len.
@@ -9567,7 +8569,6 @@ mod desktop_b_tests {
             let copy_ticks = scheduler::ticks().wrapping_sub(copy_t0);
 
             // Scanout correctness: три точки в разных страницах кадра,
-            // прочитанные и через отображение, и через физический алиас.
             let probes = [0usize, (span / 2) & !3, span - 4];
             for (i, &probe) in probes.iter().enumerate() {
                 let value = 0xC0DE_0000u32 | i as u32;
@@ -9638,8 +8639,6 @@ mod desktop_b_tests {
     }
 
     /// `/dev/input/event0`: open → EAGAIN без событий (O_NONBLOCK) → HID
-    /// keyboard report → poll POLLIN → read EV_KEY/KEY_A + SYN → HID mouse
-    /// report → BTN_LEFT/REL_X/REL_Y.
     pub fn evdev_read_poll_keyboard_mouse() {
         let frames_before = pmm::free_frames();
         evdev::reset();
@@ -9677,7 +8676,6 @@ mod desktop_b_tests {
             );
 
             // USB HID keyboard report: 'a' (usage 0x04). Он попадает и в
-            // evdev-очередь, и в PS/2-кольцо shell (ниже кольцо вычитывается).
             usb_hid::feed(&[0, 0, 0x04, 0, 0, 0, 0, 0], 1);
             assert_kernel!(evdev::has_events(), "event0: HID key queued an event");
             assert_eq_kernel!(
@@ -9733,7 +8731,6 @@ mod desktop_b_tests {
             assert_eq_kernel!(get_i16(0x400 + 18), REL_X as i16, "event0: REL_X");
             assert_eq_kernel!(get_u32(0x400 + 20), 4, "event0: REL_X +4");
             // REL_Y +2: HID-отчёт `dy=+2` (вниз) переворачивается в PS/2-
-            // соглашение, а evdev REL_Y снова screen-вниз — итог +2.
             assert_eq_kernel!(
                 io_sys::sys_read(fd, SCRATCH_VA + 0x400, INPUT_EVENT_SIZE as u64),
                 Ok(INPUT_EVENT_SIZE as u64),
@@ -9754,7 +8751,6 @@ mod desktop_b_tests {
         .is_some();
         restore_synth(me, saved);
         // Отпустить клавишу/кнопку и вычистить оба потока: PS/2-кольцо не
-        // должно напечатать 'a' в shell после selftest.
         usb_hid::feed(&[0, 0, 0, 0, 0, 0, 0, 0], 1);
         usb_hid::feed(&[0, 0, 0], 2);
         let mut guard = 0;
@@ -9771,8 +8767,6 @@ mod desktop_b_tests {
     }
 
     /// memfd + ftruncate + MAP_SHARED: два отображения одного fd видят одни
-    /// байты, fd/read и mapping согласованы, mprotect сохраняет SHARED-маркер,
-    /// а MAP_SHARED обычного файла честно отвергается.
     pub fn memfd_mmap_shared_coherent() {
         let frames_before = pmm::free_frames();
         let (me, saved) = install_synth();
@@ -9919,7 +8913,6 @@ mod desktop_b_tests {
     }
 
     /// fork-семантика MAP_SHARED: общая страница memfd видна родителю и
-    /// ребёнку, запись родителя после fork видна ребёнку, обе стороны держат
     /// ровно одну ссылку владения, `drop_user_space` всё возвращает.
     pub fn memfd_mmap_shared_survives_fork() {
         let frames_before = pmm::free_frames();
@@ -10019,7 +9012,6 @@ mod desktop_b_tests {
             );
 
             // Родительское отображение снимается вместе с его AS (`with_user_space`
-            // сделает drop_user_space); закрытие fd отпускает кэш-страницу.
             assert_eq_kernel!(io_sys::sys_close(fd), Ok(0), "fork-shm: close");
         })
         .is_some();
@@ -10033,13 +9025,9 @@ mod desktop_b_tests {
     }
 
     /// `/dev/vtconsole0` + `/dev/vtinput`: shared surface видит текст shell,
-    /// mmap read-only/seqlock валиден, ioctl отдаёт геометрию, а записанная в
-    /// vtinput команда доходит до shell (после возврата из selftest он выполнит
-    /// `echo vtinput-ok`; e2e проверяет строку вывода).
     pub fn vtconsole_shared_surface_and_input() {
         let frames_before = pmm::free_frames();
         // Маркер печатается в framebuffer (не в serial) — его должен увидеть
-        // shared surface через снимок, который делает activate().
         crate::fb_println!("vt-surface-marker");
         crate::kprintln!("[VT] selftest: opening /dev/vtconsole0");
 
@@ -10121,7 +9109,6 @@ mod desktop_b_tests {
             );
 
             // Найти маркер в видимой матрице: shell-текст опубликован снимком
-            // activate() ещё до первого нового символа.
             let mut marker_found = false;
             let mut marker_row = 0u16;
             for row in 0..info.rows as u32 {
@@ -10202,9 +9189,6 @@ mod desktop_b_tests {
             };
             let cmd = b"echo vtinput-ok\r";
             // ── Дедупликация ввода: пока клавиатурой владеет VT-клиент,
-            // физический байт не попадает в shell-кольцо (в shell он придёт
-            // через vtinput), но event0 его по-прежнему видит — композитор не
-            // ломается. Запись в vtinput от compat-процесса (selftest ставит
             // синтетический `CompatState`) защёлкивает владельца.
             evdev::reset();
             put(0x300, b"x");
@@ -10220,9 +9204,6 @@ mod desktop_b_tests {
             while ps2_kbd::take_scancode().is_some() {}
             evdev::reset();
             // Производитель только кладёт байт в очередь `inputd`; доставку
-            // делает диспетчер. Здесь он вызывается синхронно — то же, что
-            // делает поток раз в тик, — поэтому проверка не зависит от
-            // планировщика (дренаж сериализован и не может переупорядочить).
             ps2_kbd::inject_scancode(0x1E); // физический `a` make (USB-путь)
             crate::drivers::inputd::drain();
             assert_kernel!(
@@ -10274,9 +9255,6 @@ mod desktop_b_tests {
     }
 
     /// Регрессия `read(2)` в ещё не подпертый буфер — ровно то, что делает
-    /// `pagh-terminal --vt`: клиент читает остаток снимка в свежий анонимный
-    /// mmap. Сплошная проверка присутствия отвергала такой законный буфер
-    /// `EFAULT`'ом, и второе окно терминала падало на kernel VT-мост.
     fn check_vtconsole_lazy_read(fd: u64, total_bytes: u32) {
         let rest = total_bytes as u64 - 128;
         let lazy = match mem_sys::sys_mmap(
@@ -10326,15 +9304,6 @@ mod desktop_b_tests {
     }
 
     /// Регрессия ОБЩЕГО пути `read(2)`/`write(2)`: буфер, ни одна страница
-    /// которого ещё не подперта demand paging'ом.
-    ///
-    /// До фикса `check_user_ptr` требовал PRESENT на всех страницах всего
-    /// `count`, поэтому `read` в свежий `mmap` и `write` из свежего `Vec`/`Box`
-    /// возвращали `EFAULT` уже на второй странице, хотя это законная память
-    /// процесса. Ровно на этом падали клиент kernel VT-моста (read снимка) и
-    /// приложения, пишущие крупные буферы (Files и др.). Здесь проверяется
-    /// общий файловый/pipe путь, а не `/dev/vtconsole0` (у него собственный
-    /// ранний путь и своя регрессия выше).
     pub fn lazy_anon_user_buffers() {
         let frames_before = pmm::free_frames();
         // 3 страницы данных через pipe: ёмкость 64 КиБ, запись не блокируется.
@@ -10357,7 +9326,6 @@ mod desktop_b_tests {
             let wr = get_u32(0x204) as u64;
 
             // ── read(2) в ленивый anon-буфер: 8 страниц приёмника, 3 страницы
-            // данных. Требование PRESENT на всём `count` отвергало такой буфер.
             let rdbuf = match mem_sys::sys_mmap(
                 0,
                 8 * 4096,
@@ -10416,9 +9384,7 @@ mod desktop_b_tests {
             }
             assert_kernel!(payload_ok, "userbuf: read() payload matches the pattern");
             // min(count, available): приёмник объявлен на 8 страниц, данных 3,
-            // поэтому последняя скопированная страница резидентна, а всё, что
             // дальше, обязано остаться ленивым — иначе `read` подпёр бы весь
-            // заявленный `count` (до 2 ГиБ) и раздул память вызова.
             assert_kernel!(
                 vmm::virt_to_phys(rdbuf + DATA - 1).is_some(),
                 "userbuf: the last copied page is resident"
@@ -10429,8 +9395,6 @@ mod desktop_b_tests {
             );
 
             // ── write(2) из ленивого anon-буфера: страницы источника подпирает
-            // ядро (пользователь их не трогал), поэтому данные — нули. До
-            // фикса `check_user_ptr` возвращал здесь EFAULT.
             let src = match mem_sys::sys_mmap(
                 0,
                 3 * 4096,
@@ -10460,7 +9424,6 @@ mod desktop_b_tests {
             );
 
             // ── Настоящие отказы остаются EFAULT ──
-            // PROT_NONE: подпирать нельзя (иначе mprotect стал бы совещательным).
             let pn = match mem_sys::sys_mmap(
                 0,
                 4096,
@@ -10506,18 +9469,12 @@ mod desktop_b_tests {
             );
             // Огромный `count` не должен превращаться в panic кучи ядра
             // (`panic = abort` = машина мертва): буфер под копию выделяется
-            // fallible, поэтому `read(2)` отдаёт `ENOMEM` — так же, как нехватка
-            // памяти в Linux. До этого фикса такой `count` был недостижим только
-            // потому, что проверка PRESENT по всему диапазону отсекала его
-            // раньше, чем дело доходило до аллокации.
             assert_eq_kernel!(
                 io_sys::sys_read(rd, SCRATCH_VA, 0x7FFF_FFFF),
                 Err(Errno::ENOMEM),
                 "userbuf: a 2 GiB count is ENOMEM, not a heap panic"
             );
             // `write(2)` с тем же `count`: диапазон не покрыт ленивым регионом,
-            // поэтому отказ — `EFAULT` (подпираются только свои ленивые
-            // страницы), и машина остаётся жива.
             assert_eq_kernel!(
                 io_sys::sys_write(wr, SCRATCH_VA, 0x7FFF_FFFF),
                 Err(Errno::EFAULT),
@@ -10564,10 +9521,6 @@ mod desktop_b_tests {
     }
 
     /// SCM_RIGHTS по AF_UNIX socketpair: данные и memfd в одном `sendmsg`,
-    /// получатель принимает dup fd и через `mmap(MAP_SHARED)` видит те же
-    /// страницы; отправитель свой fd не теряет. Плюс несколько fd в одном cmsg
-    /// и `MSG_CMSG_CLOEXEC`, переживающий exec-вычистку (`close_cloexec` —
-    /// ровно тот путь, которым `execve` вычищает fd в `task/process.rs`).
     pub fn scm_rights_memfd_passing() {
         let frames_before = pmm::free_frames();
         let (me, saved) = install_synth();
@@ -10681,7 +9634,6 @@ mod desktop_b_tests {
             );
 
             // Закрытие отправного fd не вырывает страницы из-под отображения и
-            // не ломает принятый fd.
             assert_eq_kernel!(io_sys::sys_close(memfd), Ok(0), "scm: close sender fd");
             // SAFETY: отображение живо (держит кадр).
             assert_eq_kernel!(
@@ -10800,20 +9752,6 @@ mod desktop_b_tests {
     }
 
     /// `SCM_RIGHTS` после **обычной** записи в тот же поток — форма `SHM_OFFER`.
-    ///
-    /// Регрессия, найденная на живом desktop: `PipeEndpoint::write` не двигал
-    /// `written_total`, поэтому первое `sendmsg` с fd после любого `write(2)`
-    /// регистрировало cmsg в координате 0 — ПОЗАДИ `read_total` — и `read_scm`
-    /// выбрасывал её как «пройденную». Получатель видел данные без fd.
-    ///
-    /// Ровно это и убивало каждого реального клиента: `hello`/`create` уходят
-    /// через `write(2)`, memfd — следующим `sendmsg`; композитор отвечал
-    /// `shm_offer без SCM_RIGHTS fd` и закрывал соединение (клиент — `EPIPE`,
-    /// окно навсегда с плейсхолдером «waiting for first frame»). Прежние
-    /// routine'ы этой формы не покрывали: у них весь трафик шёл через
-    /// `sendmsg`/`recvmsg`, где обе координаты ведёт один и тот же код, поэтому
-    /// расхождение счётчиков не проявлялось, и same-process selftest оставался
-    /// зелёным.
     pub fn scm_rights_after_plain_write() {
         let frames_before = pmm::free_frames();
         let (me, saved) = install_synth();
@@ -10827,7 +9765,6 @@ mod desktop_b_tests {
             let b = get_u32(0x44) as u64;
 
             // ── история потока: два кадра обычной записью, чтение — recvmsg ──
-            // (клиент пишет `write(2)`, серверный read_loop читает `recvmsg`.)
             put(0x100, b"HELLO");
             assert_eq_kernel!(
                 io_sys::sys_write(a, SCRATCH_VA + 0x100, 5),
@@ -10979,8 +9916,6 @@ mod desktop_b_tests {
     }
 
     /// SCM_RIGHTS: грницы/ошибки, `MSG_CTRUNC`, закрытие недоставленных fd,
-    /// отбрасывание cmsg обычным `read(2)` и то, что обычный AF_UNIX-поток
-    /// (nvim/libuv) не изменился.
     pub fn scm_rights_truncation_and_errors() {
         let frames_before = pmm::free_frames();
         let (me, saved) = install_synth();
@@ -11347,13 +10282,6 @@ mod desktop_b_tests {
     }
 
     /// `shutdown(2)` (nr 48) на AF_UNIX: полузакрытие, EOF/EPIPE у обеих
-    /// сторон, идемпотентность, `dup` и отказы в порядке Linux.
-    ///
-    /// Пробуждение уже ЗАБЛОКИРОВАННОГО читателя здесь не проверяется: в этом
-    /// ядре блокирующий вызов крутит `yield_current()`, а boot-selftest идёт в
-    /// одном потоке, которому некому сделать `shutdown` во время ожидания.
-    /// Сама политика пробуждения (что значит флаг для read/write/poll) закреплена
-    /// host-свойством `p59`.
     pub fn shutdown_half_close() {
         let frames_before = pmm::free_frames();
         let (me, saved) = install_synth();
@@ -11499,7 +10427,6 @@ mod desktop_b_tests {
             assert_eq_kernel!(io_sys::sys_close(wfd), Ok(0), "shutdown: close pipe w");
 
             // AF_UNIX без соединения: Linux успешно игнорирует, но `how` всё
-            // равно проверяет.
             let ufd = match unix_sock::sys_socket(1, 1, 0) {
                 Ok(f) => f,
                 Err(_) => u64::MAX,
@@ -11548,18 +10475,7 @@ mod desktop_b_tests {
 }
 
 // ============================================================================
-// Терминальная kernel-сессия (desktop-вариант B, второй shell): in-QEMU половина.
-// ============================================================================
-//
-// Чистые половины (маршрут «задача → консоль» и арифметика offscreen-поверхности)
-// проверяются host-свойством P66. Здесь — то, что требует настоящего ядра:
-// писатель сессии действительно рисует в **свои** кадры PMM, `fb_print!`
-// маршрутизируется по задаче, а boot-консоль при этом не меняется.
-//
 // NON-DESTRUCTIVE: рутина временно делает текущую задачу владельцем сессии 1,
-// поднимает её offscreen-писателя, проверяет пиксели/поколение/маршрут и
-// возвращает всё назад: писатель погашен, поверхность освобождена (кадры
-// возвращаются в PMM — иначе `selftest 2` увидел бы расходящийся ledger),
 // владелец сброшен. Boot-писатель не трогается вообще.
 mod terminal_session_tests {
     use crate::drivers::{framebuffer, offscreen, session, session_route};
@@ -11576,10 +10492,6 @@ mod terminal_session_tests {
     const S: usize = 1;
 
     /// Подождать до `ms` миллисекунд, пока `cond` не станет истиной.
-    ///
-    /// Тик таймера — 1 кГц, поэтому `sleep_ticks(1)` — это ~1 мс реального
-    /// ожидания с уступкой CPU: сессия успевает выполниться, а набор не жжёт
-    /// процессор в spin-цикле.
     fn wait_until(ms: u64, cond: impl Fn() -> bool) -> bool {
         let mut waited = 0u64;
         while waited < ms {
@@ -11593,7 +10505,6 @@ mod terminal_session_tests {
     }
 
     /// Текстовая модель консоли сессии (не пиксели): по ней видно, что shell
-    /// окна действительно выполнил команду.
     fn grid_text() -> alloc::string::String {
         grid_text_for(S)
     }
@@ -11618,10 +10529,6 @@ mod terminal_session_tests {
     }
 
     /// Дешёвая контрольная сумма пикселей поверхности (выборка каждые 16 KiB).
-    ///
-    /// Нужна, чтобы отличить «nano нарисовал кадр» от «ничего не произошло»:
-    /// редактор рисует ПИКСЕЛИ и текстовую модель консоли не трогает, поэтому
-    /// сетка тут ничего не докажет.
     fn surface_checksum() -> u64 {
         let Some(info) = offscreen::info(S) else {
             return 0;
@@ -11644,7 +10551,6 @@ mod terminal_session_tests {
     }
 
     /// Прибрать сессию после рутины: погасить поверхность только когда задача
-    /// действительно вышла (иначе flush писал бы в освобождённые кадры).
     fn cleanup() {
         let gone = wait_until(2000, || !session::live(S));
         if gone {
@@ -11663,7 +10569,6 @@ mod terminal_session_tests {
         );
 
         // Boot-экземпляр — тот же писатель, что и до появления сессий: он готов и
-        // его текстовая модель не должна измениться от работы сессии.
         let (boot_w, boot_h) = framebuffer::writer_for(0).dimensions();
         let boot_cells = snapshot(framebuffer::writer_for(0));
 
@@ -11673,9 +10578,6 @@ mod terminal_session_tests {
         assert_kernel!(session::live(1), "session 1 is live once it has an owner");
 
         // Никаких `assert!`: panic=abort убил бы машину, а набор обязан печатать
-        // FAIL и продолжать (`assert_kernel!`). Если поверхность не поднялась
-        // (например, PMM пуст), дальнейшие проверки бессмысленны, но cleanup ниже
-        // всё равно выполняется.
         let up = framebuffer::init_session(1);
         assert_kernel!(up, "offscreen console initializes (PMM has frames)");
         assert_kernel!(
@@ -11684,7 +10586,6 @@ mod terminal_session_tests {
         );
 
         // Окно имеет размер экрана по контракту vtfb1; маршрутизированный
-        // `dimensions()` теперь отвечает геометрией сессии.
         assert_eq_kernel!(
             framebuffer::dimensions(),
             (boot_w, boot_h),
@@ -11692,7 +10593,6 @@ mod terminal_session_tests {
         );
 
         // Пиксель: заливка прямоугольника уходит в кадры поверхности, а не в
-        // shadow-буфер boot-консоли. Цвет BGR в памяти (XRGB little-endian).
         let generation_before = offscreen::generation(1);
         framebuffer::with(|fb| fb.fill_rect(0, 0, 8, 8, 0x0012_3456));
         framebuffer::flush();
@@ -11714,7 +10614,6 @@ mod terminal_session_tests {
         );
 
         // Текст через `fb_print!` маршрутизируется в сессию: её сетка получает
-        // символ, boot-сетка остаётся байт-в-байт прежней.
         crate::fb_print!("S");
         let session_cells = snapshot(framebuffer::writer_for(1)).expect("session snapshot");
         assert_eq_kernel!(
@@ -11755,8 +10654,6 @@ mod terminal_session_tests {
     }
 
     /// Этап 2: жизненный цикл сессии — спавн по первому open, ввод через
-    /// `/dev/vtinput1`, выполнение команды, выход по последнему close и
-    /// повторный open.
     pub fn session_spawn_input_output_exit_reopen() {
         assert_kernel!(!session::live(S), "session 1 is not live before the test");
 
@@ -11766,8 +10663,6 @@ mod terminal_session_tests {
         );
         assert_kernel!(session::live(S), "session is live after open");
         // Баннер печатается через `fb_println!` в поверхность сессии (без
-        // serial-эха): значит, задача действительно запустилась и говорит в своё
-        // окно.
         assert_kernel!(
             wait_until(2000, || grid_text().contains("Welcome to pagh OS Shell!")),
             "session banner reached the session console"
@@ -11776,14 +10671,11 @@ mod terminal_session_tests {
         let generation_before = offscreen::generation(S);
 
         // Ввод — через VFS-узел устройства, как это сделал бы композитор:
-        // VT-байты -> KeyParser сессии -> кольцо ввода сессии -> REPL.
         let input = crate::vfs::desktop_dev::vtinput1();
         let wrote = input.write(0, b"echo qterm-kernel-ok\n").unwrap_or(0);
         assert_eq_kernel!(wrote, 21, "vtinput1 accepts the whole VT write");
 
         // Строка команды появляется в сетке как набранный текст, а её РЕЗУЛЬТАТ —
-        // второй раз: ищем два вхождения, иначе тест доказывал бы только эхо
-        // ввода, а не выполнение команды.
         assert_kernel!(
             wait_until(3000, || grid_occurrences("qterm-kernel-ok") >= 2),
             "the in-session shell executed the command (command line + output)"
@@ -11817,7 +10709,6 @@ mod terminal_session_tests {
         );
         cleanup();
         // Контракт vtfb1: после выхода сессии устройство отвечает ENODEV
-        // (ioctl/open), пока повторный open не поднимет её заново.
         assert_kernel!(
             crate::vfs::desktop_dev::vtfb1().vtfb_info().is_none(),
             "vtfb1 reports ENODEV (no info) after the session exited"
@@ -11825,14 +10716,6 @@ mod terminal_session_tests {
     }
 
     /// Этап 2 (приёмка «полный shell в окне»): КАЖДАЯ команда реестра
-    /// исполняется в сессии окна, её вывод попадает в поверхность окна, а
-    /// boot-консоль не меняется.
-    ///
-    /// Это проверка маршрутизации, а не вывода: `shell_main_session` — тот же
-    /// REPL и тот же реестр, что у boot-shell, поэтому команда «не дошла» может
-    /// означать только одно из двух — ввод не попал в кольцо сессии либо её
-    /// `fb_print!`/`render` ушли в boot-писатель. Обе половины здесь и
-    /// проверяются: вывод ищется в сетке сессии и НЕ ищется в сетке boot.
     pub fn window_commands_reach_session_shell() {
         assert_kernel!(
             !session::live(S),
@@ -11852,8 +10735,6 @@ mod terminal_session_tests {
         let input = crate::vfs::desktop_dev::vtinput1();
 
         // Пары «команда — маркер её вывода». Маркеры выбраны по заголовкам
-        // команд (а не по значениям вроде объёма диска), чтобы рутина не
-        // зависела от геометрии/разметки конкретной машины.
         let cases: &[(&str, &str)] = &[
             ("df", "Filesystem"),
             ("ps", "STAT COMMAND"),
@@ -11879,7 +10760,6 @@ mod terminal_session_tests {
         }
 
         // `clear` — маршрутизируется так же, как любой вывод: сетка окна
-        // очищается (маркер предыдущей команды исчезает из живой сетки).
         input.write(0, b"clear\n");
         assert_kernel!(
             wait_until(4000, || !grid_text().contains("Available commands")),
@@ -11895,7 +10775,6 @@ mod terminal_session_tests {
         );
 
         // Ни одна из команд не тронула boot-сетку: ввод окна не дублируется в
-        // boot-shell, вывод — не в boot-писатель.
         assert_eq_kernel!(
             snapshot(framebuffer::writer_for(0)),
             boot_before,
@@ -11911,11 +10790,6 @@ mod terminal_session_tests {
     }
 
     /// Этап 4: указатель окна — состояние **своей** сессии.
-    ///
-    /// Клиент пишет `/dev/vtmouse1`; shell читает `ps2_mouse::poll()` и получает
-    /// именно эту позицию/кнопки/колесо. Boot-указатель (физическая PS/2-мышь)
-    /// при этом не сдвигается: иначе выделение в окне уводило бы курсор
-    /// boot-консоли. Запись, разорванная между `write(2)`, достраивается.
     pub fn session_pointer_is_isolated_per_slot() {
         use crate::drivers::vt_mouse;
         use crate::drivers::vt_mouse_abi::{encode_event, VtMouseEvent, BTN_LEFT, BTN_RIGHT};
@@ -11995,8 +10869,6 @@ mod terminal_session_tests {
     }
 
     /// Этап 4: второе окно — **своя** сессия: отдельный экран, отдельное кольцо
-    /// ввода, отдельный `cwd`, и занятый слот отвечает `EBUSY`, а не отдаётся
-    /// второму клиенту (иначе два окна делили бы один shell).
     pub fn second_session_is_isolated_and_slots_are_exclusive() {
         use crate::drivers::session::SessionOpen;
 
@@ -12082,7 +10954,6 @@ mod terminal_session_tests {
         );
 
         // Слот 1 открывался дважды (как три устройства одного окна + повтор) —
-        // последний close наступает после второго decrement.
         session::note_close(S);
         session::note_close(S);
         session::note_close(SECOND);
@@ -12096,7 +10967,6 @@ mod terminal_session_tests {
     }
 
     /// Этап 3: `nano` в окне рисует в offscreen-поверхность и корректно
-    /// возвращает управление shell'у по Esc.
     pub fn nano_draws_in_session() {
         assert_kernel!(
             session::note_open(S) != session::SessionOpen::Busy,
@@ -12111,19 +10981,14 @@ mod terminal_session_tests {
         let input = crate::vfs::desktop_dev::vtinput1();
         input.write(0, b"nano /tmp/qterm-nano.txt\n");
         // nano — полноэкранный редактор: он рисует пиксели (заголовок, тело,
-        // футер) через `framebuffer::with`, поэтому доказательство запуска —
-        // изменившееся содержимое поверхности, а не текстовая модель.
         assert_kernel!(
             wait_until(3000, || surface_checksum() != before),
             "nano painted into the session surface"
         );
 
         // Файл пуст, поэтому `dirty == false` и одиночный Esc закрывает
-        // редактор (тот же quit-путь, что у пользователя).
         input.write(0, &[0x1b]);
         // Доказательство возврата: команда, отправленная ПОСЛЕ Esc, исполняется
-        // shell'ом (появилась в сетке). Если бы nano остался жив, те же байты
-        // ушли бы в его буфер и в сетку не попали.
         scheduler::sleep_ticks(200);
         input.write(0, b"echo nano-back-ok\n");
         assert_kernel!(
@@ -12141,17 +11006,6 @@ mod terminal_session_tests {
 }
 
 // ─── гибридный IPC, этап S4: capture_user ────────────────────────────────────
-//
-// Рутина проверяет настоящий путь захвата на живых таблицах страниц:
-//   * чтение выровненного диапазона даёт серверу байты клиента;
-//   * невыровненный head/tail идут через bounce и копируются назад при записи;
-//   * ленивая brk-страница клиента подпирается перед захватом;
-//   * munmap клиента во время пинна не освобождает кадр, а release освобождает;
-//   * COW-лист отвергается для записи и принимается для чтения.
-//
-// Клиентское адресное пространство строится настоящим `new_user_pml4` +
-// временным переключением CR3 (как `stack_map`/`process`), поэтому тест
-// исполняет ту же дисциплину, что и ядро, а не синтетические указатели.
 mod ipc_capture_tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -12171,7 +11025,6 @@ mod ipc_capture_tests {
     const CLIENT: u64 = 0x7E00_1001;
     const CVA: u64 = 0x4000_0000;
     /// Сколько страниц заранее отображено (последняя, [MAPPED], остаётся
-    /// ленивой кучей brk).
     const MAPPED: u64 = 5;
     /// Всего страниц в диапазоне brk.
     const PAGES: u64 = 6;
@@ -12243,8 +11096,6 @@ mod ipc_capture_tests {
 
         let mut ready = true;
         // Отдельное адресное пространство сервера: IPC-окно живёт в нём, и его
-        // промежуточные таблицы освобождаются вместе с ним. Мапить окно в
-        // ядерный PML4 значило бы навсегда оставить эти таблицы в ядре.
         let mut server_pml4 = 0u64;
         match vmm::new_user_pml4() {
             Ok(p) => server_pml4 = p,
@@ -12299,7 +11150,6 @@ mod ipc_capture_tests {
 
         if ready {
             // Клиент: ленивая куча brk на весь диапазон, чтобы неотображённая
-            // последняя страница подпиралась настоящим populate-путём.
             let vm = Arc::new(Spinlock::new(VmRegionSet::new(CVA, CVA)));
             vm.lock().current_brk = CVA + PAGES * PAGE_SIZE;
             let mut client = CompatState::new(FdTable::with_standard_streams(), vm, CLIENT);
@@ -12472,7 +11322,6 @@ mod ipc_capture_tests {
         }
         if server_pml4 != 0 {
             // IPC-окно и его промежуточные таблицы уходят вместе с серверным
-            // адресным пространством.
             vmm::drop_user_space(server_pml4);
         }
         compat::remove_compat(me);
@@ -12493,38 +11342,22 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             linux_tick_tests::tick_delivery_plan
         ),
         // Runs FIRST, not last: it spawns two kernel threads (2 x 64 stack frames)
-        // via `kernel_thread_spawn`, which panics on PMM exhaustion, and the rest
-        // of the suite consumes >100k frames by the time the last routine runs
-        // (measured: 113 381 free at the start, 0 at the end). Running it here
-        // exercises the feature on every run; the starvation guard inside still
-        // reports a starved PMM as a diagnostic instead of dying.
         // Issue #12 (t8): SIGSTOP/SIGCONT as scheduler state — a parked task keeps
-        // its frame and leaves rotation, SIGCONT resumes it at generation time, a stop
-        // signal for a stopped group is consumed, killing a parked task reaps it with
-        // 128+SIGKILL, the delivery path parks the receiver, and wait4 reports
-        // stop/continue exactly once. Non-destructive (see the module docs).
         (
             "linux::SIGSTOP/SIGCONT park+resume+kill (issue #12)",
             linux_stop_tests::stop_continue_and_kill
         ),
         // Round-3 F-r3-lead-1: `execve`/exit must not free an address space a
-        // live task still runs on — including a SIGSTOP-parked sibling, which
-        // is outside the ready queue. Runs early because it allocates three
-        // user PML4 frames and spawns synthetic Tcbs.
         (
             "scheduler::execve/exit address-space teardown accounting (F-r3-lead-1)",
             exec_as_tests::blocked_sibling_keeps_address_space
         ),
         // Terminal job control (2.16.0): the foreground pgid, TIOCGPGRP/
-        // TIOCSPGRP, SIGTTIN/SIGTTOU on background tty I/O, the non-job
-        // exemption and the all-thread-groups group signal. Restores the
-        // terminal state and the registry; see the module docs.
         (
             "linux::tty foreground group + SIGTTIN/SIGTTOU",
             linux_tty_tests::foreground_group_and_access_control
         ),
         // procfs (issue #11): the synthetic tree's shape, the rendered texts and
-        // the ENOENT matrix. Read-only; see the module docs.
         (
             "procfs::tree, rendered files and ENOENT matrix",
             procfs_tests::tree_and_contents
@@ -12534,21 +11367,16 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             procfs_tests::fdinfo_and_limits
         ),
         // Slice 6 (2.19.0): the per-thread view `/proc/<pid>/task` and
-        // `/proc/self/task` over a synthetic thread group (registry entries are
-        // the kernel's thread model); registry state is restored.
         (
             "procfs::per-thread task directories (slice 6)",
             procfs_tests::task_tree
         ),
         // Slice 7: `/proc/<pid>/maps` prints the real `stat(2)` identity of
-        // file-backed regions instead of `00:00 0`.
         (
             "procfs::maps file identity (slice 7)",
             procfs_tests::maps_file_identity
         ),
         // Сетевые данные для userspace (этап K): `SIOCGIF*` на mapped `ifreq`
-        // (адрес = net::ip_config, UP/RUNNING, MAC, MTU, INDEX, NAME, ENODEV) и
-        // монотонные счётчики `/proc/net/dev`. Без канала — NETDATA SKIP.
         (
             "netdata::SIOCGIF* and /proc/net/dev live data",
             netdata_tests::if_ioctl_reports_live_interface
@@ -12932,24 +11760,11 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             ring3_fault_tests::ring3_page_fault_kills_task_not_kernel
         ),
         // Общий путь read(2)/write(2) через ещё не подпёртый ленивый
-        // анонимный буфер. Живёт рядом с desktop-b scaffolding'ом, потому что
-        // тест исполняет настоящие syscall'ы в свежем пользовательском PML4 с
-        // синтетическим `CompatState` (там же `with_user_space`).
         (
             "userbuf::lazy anon read/write through demand paging",
             desktop_b_tests::lazy_anon_user_buffers
         ),
         // Терминальная kernel-сессия (desktop-вариант B) — В КОНЦЕ набора, и это
-        // несущий порядок. Рутины поднимают offscreen-писателя (≈1000 кадров
-        // PMM + shadow-буфер в куче) и спавнят kernel-потоки, то есть занимают
-        // новые pid'ы и — при первом попадании стека в новый 2 MiB-слот —
-        // страничные кадры, которые `vmm::unmap` не возвращает по построению.
-        // Ранние PMM-чувствительные рутины (например
-        // `arch::ring-3 #PF kills the task`) сверяют точное число свободных
-        // кадров до/после своего спавна, и сдвинутый ими pid выводил бы их из
-        // равновесия: проверка падала бы на чужом (и вечном) кадре таблицы
-        // страниц, а не на утечке задачи. Последними рутины никого не сдвигают,
-        // а места в PMM здесь с запасом (~111k свободных кадров на 1 GiB).
         (
             "terminal-session::offscreen console + per-task routing",
             terminal_session_tests::offscreen_console_and_routing
@@ -12967,8 +11782,6 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             terminal_session_tests::window_commands_reach_session_shell
         ),
         // Respawn через device-путь (open/ioctl/mmap), как у клиента окна:
-        // именно syscall-путь ломался после `exit`, хотя прямой `note_open` из
-        // selftest поверхность поднимал.
         (
             "desktop-b::/dev/vtfb1 respawn after session exit (device path)",
             desktop_b_tests::vtfb1_respawn_after_exit,
@@ -12982,21 +11795,16 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             terminal_session_tests::second_session_is_isolated_and_slots_are_exclusive
         ),
         // qbug2: текстовая сетка консоли выводится из реального разрешения
-        // framebuffer'а. Прежняя фиксированная сетка 100×37 оставляла на 16:9
-        // экране (2560×1440) вне выделения нижние 54% высоты — mouse-выделение
-        // «до середины». Рoutine только читает геометрию, ничего не рисует.
         (
             "console::text grid matches the framebuffer resolution",
             console_grid_tests::grid_matches_framebuffer
         ),
         // Per-session tty: foreground-группа, TOSTOP, winsize, SIGWINCH,
-        // fg-pid, защёлки и очередь stdin окна независимы от boot-консоли.
         (
             "linux-tty::per-session foreground groups + winsize + SIGWINCH",
             linux_tty_tests::per_session_terminals_and_winsize
         ),
         // USB mass storage S1: BOT/SCSI/uevent layouts and the guest-path rule.
-        // Pure encoding/parsing only — no hardware, no global state.
         (
             "usb::BOT/SCSI/uevent layouts and /usb root rule",
             usb_storage_prop_tests::pure_layouts
@@ -13005,40 +11813,6 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
 }
 
 /// In-QEMU self-test harness entry point.
-///
-/// Iterates every routine registered by [`all_tests`] and runs it, printing a
-/// per-routine log over the raw serial port via `kprintln!` (always visible,
-/// independent of the framebuffer/log-level state):
-///
-/// ```text
-/// === kernel self-test (N routines) ===
-/// RUN  <name>
-/// ok   <name>
-/// ...
-/// === self-test complete ===
-/// ```
-///
-/// The `assert_kernel!` / `assert_eq_kernel!` macros print a `FAIL: file:line:
-/// msg` line on a failed check and otherwise stay silent, but the routine still
-/// returns normally. So for each routine we always emit an `ok   <name>` line
-/// after it returns; any `FAIL:` lines printed in between identify the routine
-/// that failed (it is the one whose `ok` line follows the failure). This keeps
-/// the mechanism simple — no macro changes, no global failure counter — while
-/// still giving a visible PASS/FAIL log over serial.
-///
-/// Every registered routine is designed to be NON-DESTRUCTIVE (each restores
-/// PMM free counts, heap state, interrupt flags, VFS, etc. before returning),
-/// so `run_all` is safe to invoke on demand from the running shell. It is NOT
-/// run automatically during boot.
-/// Run every in-kernel routine once.
-///
-/// Returns `(routines, failed checks, skipped checks, net PMM frames consumed)`.
-/// The last two exist so `selftest 2` can compare two passes in one boot: a
-/// routine that retains PMM frames (or any other kernel state) makes the passes
-/// diverge, which is how the ELF fuzz routine was caught draining the whole pool.
-/// The skip count is PER PASS (the accumulator is cleared here): a run-wide one
-/// would make the second pass report more skips than the first and turn every
-/// `selftest 2` verdict into a false `diverged=true`.
 pub fn run_all() -> (usize, u32, u32, i64) {
     reset_skip_totals();
     let tests = all_tests();
@@ -13048,7 +11822,6 @@ pub fn run_all() -> (usize, u32, u32, i64) {
     for (name, f) in tests.iter() {
         crate::kprintln!("RUN  {}", name);
         // A failed check inside `f` prints its own `FAIL: file:line: msg` line
-        // (the macros do not unwind), then control returns here normally.
         reset_failures();
         f();
         let failed = failed_checks();
@@ -13076,8 +11849,6 @@ pub fn run_all() -> (usize, u32, u32, i64) {
     let delta = frames_before as i64 - frames_after as i64;
     crate::kprintln!("=== self-test complete ===");
     // Machine-readable verdict: grepping for `ok` is not one, and grepping for
-    // `FAIL:` misses a routine that failed without printing (or vice versa). The
-    // skip count is part of the verdict because a skipped check is NOT a pass.
     crate::kprintln!(
         "SELFTEST SUMMARY: {} routines, {} failed checks, {} skipped",
         tests.len(),
@@ -13088,20 +11859,6 @@ pub fn run_all() -> (usize, u32, u32, i64) {
 }
 
 // ============================================================================
-// ============================================================================
-// user-friendly-shell: in-kernel property + unit-тесты (P21–P27, unit-проверки)
-// ============================================================================
-//
-// normalization, the line-editor model, the history ring buffer, completion /
-// longest-common-prefix, the scancode decoder, and edit distance. They contain
-// no console/keyboard/VFS I/O, so they are deterministic and non-destructive,
-// matching the existing P1–P20 pattern.
-//
-// IMPORTANT (non-destructive): none of these routines mutate the shell-global
-// CWD (they call `path::normalize`/`path::resolve` with explicit base args, not
-// `path::set_cwd`), spawn tasks, or touch hardware. Each builds its own local
-// data structures and drops them, so running them via `selftest` leaves the
-// running kernel undisturbed.
 mod shell_prop_tests {
     use crate::shell::{cat, complete, editor, history, keys, path, registry, render, suggest};
     use alloc::string::{String, ToString};
@@ -13112,7 +11869,6 @@ mod shell_prop_tests {
     const HISTORY_CAP: usize = 64; // history ring-buffer cap (R2.4)
 
     /// Tiny xorshift64 PRNG, kept local so the property routines are
-    /// deterministic and self-contained (mirrors `pmm_prop_tests`).
     struct XorShift64 {
         state: u64,
     }
@@ -13142,12 +11898,9 @@ mod shell_prop_tests {
     // --- small string generators -------------------------------------------
 
     /// Path component alphabet: empty, `.`, `..`, and a few letter names so the
-    /// generated paths exercise leading/trailing/duplicate `/`, `.`/`..`
-    /// folding, and excess `..` clamping at root (prework edge cases).
     const PATH_COMPONENTS: [&str; 7] = ["", ".", "..", "a", "b", "foo", "x"];
 
     /// Build a random path-like string from [`PATH_COMPONENTS`], optionally
-    /// absolute (leading `/`). May contain runs of `/`, `.`/`..` and empties.
     fn gen_path(rng: &mut XorShift64) -> String {
         let mut s = String::new();
         if rng.next() & 1 == 1 {
@@ -13186,8 +11939,6 @@ mod shell_prop_tests {
     }
 
     /// Candidate/name alphabet: a tiny set so random sets share common prefixes
-    /// (interesting for LCP) and small edit distances (interesting for typo
-    /// suggestion).
     const TOKEN_CHARS: [char; 5] = ['a', 'b', 'c', 'd', 'e'];
 
     fn gen_token(rng: &mut XorShift64, max_len: usize) -> String {
@@ -13211,9 +11962,6 @@ mod shell_prop_tests {
     // --- editor invariant helper -------------------------------------------
 
     /// Assert the [`editor::LineEditor`] invariants hold (Property 22 / 27):
-    /// cursor within `0..=char_count`, byte length `<= MAX_CMD_LEN`, and the
-    /// buffer is valid UTF-8 (no split multi-byte char — a `String` is always
-    /// valid, asserted defensively at the byte length boundary).
     fn assert_editor_invariants(ed: &editor::LineEditor) {
         let buf = ed.buffer();
         let char_count = buf.chars().count();
@@ -13223,7 +11971,6 @@ mod shell_prop_tests {
             "editor: byte length <= MAX_CMD_LEN"
         );
         // The byte length must land on a UTF-8 char boundary (it always does for
-        // a String; asserts the buffer was never truncated mid-character).
         assert_kernel!(
             buf.is_char_boundary(buf.len()),
             "editor: buffer ends on a char boundary (valid UTF-8)"
@@ -13231,20 +11978,11 @@ mod shell_prop_tests {
     }
 
     // Feature: user-friendly-shell, Property 21: Path normalization is
-    // canonical, idempotent, and never escapes root.
-    //
-    // For random base + input strings, `resolve(base, input)` yields a
-    // canonical absolute path: begins with '/', has no '.'/'..'/empty
-    // components, no trailing '/' except root, never sits above '/', and is a
-    // fixed point of `normalize`.
-    //
-    // **Validates: Requirements 4.6, 4.7**
     pub fn p21_path_normalization_canonical() {
         let mut rng = XorShift64::new(0x5EED_1234_ABCD_0001);
 
         for _ in 0..200 {
             // A normalized base keeps the resolve() precondition (base is an
-            // absolute normalized path), while input is arbitrary.
             let base = path::normalize(&gen_path(&mut rng));
             let input = gen_path(&mut rng);
 
@@ -13255,12 +11993,10 @@ mod shell_prop_tests {
 
             if r == "/" {
                 // Root is the one allowed trailing-slash form; nothing else to
-                // check structurally.
             } else {
                 // No trailing slash except root.
                 assert_kernel!(!r.ends_with('/'), "P21: no trailing '/' except root");
                 // Every component (after the leading '/') is non-empty and not
-                // '.' or '..' — i.e. canonical, with no '//' runs.
                 for comp in r.split('/').skip(1) {
                     assert_kernel!(!comp.is_empty(), "P21: no empty ('//') component");
                     assert_kernel!(comp != ".", "P21: no '.' component");
@@ -13278,13 +12014,6 @@ mod shell_prop_tests {
 
     // Feature: user-friendly-shell, Property 22: Line-editor buffer and cursor
     // invariants hold under arbitrary edits.
-    //
-    // For a random initial line and a random sequence of edit ops (insert,
-    // backspace, delete, move left/right/home/end), after every op the cursor
-    // stays in `0..=char_count`, the byte length stays `<= MAX_CMD_LEN`, the
-    // buffer stays valid UTF-8, and home/end land the cursor at 0/char-count.
-    //
-    // **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.5, 11.1, 11.6**
     pub fn p22_line_editor_invariants() {
         let mut rng = XorShift64::new(0x22_2222_AAAA_BBBB);
 
@@ -13339,15 +12068,6 @@ mod shell_prop_tests {
     }
 
     // Feature: user-friendly-shell, Property 23: History recall round-trips and
-    // stays bounded and deduplicated.
-    //
-    // For a random sequence of pushed lines, history holds `<= CAP` entries
-    // (oldest dropped first), consecutive duplicates are skipped, repeated
-    // `recall_prev` returns retained entries newest-first, and after stashing an
-    // in-progress line, navigating prev then next past the newest restores the
-    // exact stashed line.
-    //
-    // **Validates: Requirements 2.1, 2.2, 2.3, 2.4, 2.5, 11.1**
     pub fn p23_history_recall_roundtrip() {
         let mut rng = XorShift64::new(0x23_3333_CCCC_DDDD);
 
@@ -13381,7 +12101,6 @@ mod shell_prop_tests {
             assert_kernel!(mirror.len() <= HISTORY_CAP, "P23: history bounded by CAP");
 
             // Enumerate retained entries via recall_prev (newest-first). Start
-            // from a known live line so saved-line restore can be checked.
             let live = "in-progress-XYZ";
             let mut got: Vec<String> = Vec::new();
             // First recall stashes `live`; subsequent ones step older.
@@ -13401,7 +12120,6 @@ mod shell_prop_tests {
             if !mirror.is_empty() {
                 // Round-trip: from the oldest position, step newer until past
                 // the newest (recall_next -> None), then the saved line must be
-                // exactly the originally stashed live line.
                 loop {
                     if hist.recall_next().is_none() {
                         break;
@@ -13416,14 +12134,6 @@ mod shell_prop_tests {
     }
 
     // Feature: user-friendly-shell, Property 24: Tab completion uses the true
-    // longest common prefix and only matching candidates.
-    //
-    // For random candidate sets and prefixes: every returned candidate starts
-    // with the typed segment; `longest_common_prefix` is a prefix of all and is
-    // maximal; a single-candidate set yields `Single(candidate)`; an empty set
-    // yields `None`.
-    //
-    // **Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.5**
     pub fn p24_completion_lcp() {
         let mut rng = XorShift64::new(0x24_4444_EEEE_FFFF);
 
@@ -13441,7 +12151,6 @@ mod shell_prop_tests {
                     );
                 }
                 // Maximal: not all candidates share the same char just past the
-                // LCP (else it could be extended).
                 let p = lcp.chars().count();
                 let next: Vec<Option<char>> = cand_refs.iter().map(|c| c.chars().nth(p)).collect();
                 let all_same_next = next.iter().all(|n| n.is_some() && *n == next[0]);
@@ -13500,7 +12209,6 @@ mod shell_prop_tests {
         }
 
         // --- complete_command honors the registry prefix contract (R3.1) ----
-        // Every candidate returned for a real prefix starts with that prefix.
         for prefix in ["c", "s", "e", "", "zzz"].iter() {
             match complete::complete_command(prefix) {
                 complete::Completion::None => {}
@@ -13527,14 +12235,6 @@ mod shell_prop_tests {
     }
 
     // Feature: user-friendly-shell, Property 25: Extended scancodes decode to
-    // navigation keys, never to printable characters.
-    //
-    // For each supported extended make-code, feeding 0xE0 yields None and the
-    // make-code yields the matching navigation event; extended break codes
-    // (prefix then >= 0x80) yield None; and no 0xE0-prefixed sequence ever
-    // yields a Char.
-    //
-    // **Validates: Requirements 1.7**
     pub fn p25_decoder_extended_scancodes() {
         let mut rng = XorShift64::new(0x25_5555_1111_2222);
 
@@ -13599,13 +12299,6 @@ mod shell_prop_tests {
     }
 
     // Feature: user-friendly-shell, Property 26: Typo suggestion picks a true
-    // nearest command.
-    //
-    // For random name sets and queries: when `nearest_command` returns Some, its
-    // bounded edit distance equals the minimum over all names and is `<= max`;
-    // when None, no name is within `max`.
-    //
-    // **Validates: Requirements 7.2**
     pub fn p26_nearest_command() {
         let mut rng = XorShift64::new(0x26_6666_3333_4444);
 
@@ -13641,12 +12334,7 @@ mod shell_prop_tests {
 
     // Feature: user-friendly-shell, Property 27: The decoder and editor never
     // panic on arbitrary input.
-    //
-    // For long random byte sequences fed to the decoder and routed into a line
     // editor, processing completes without panic and the editor invariants
-    // (Property 22) continue to hold after every routed event.
-    //
-    // **Validates: Requirements 11.2, 11.5**
     pub fn p27_decoder_editor_never_panic() {
         let mut rng = XorShift64::new(0x27_7777_5555_6666);
 
@@ -13694,20 +12382,6 @@ mod shell_prop_tests {
     // --- Unit / example tests (non-property) --------------------------------
 
     /// Property 28: the caret's cell is derived from the console's cursor cell and
-    /// the characters that follow the logical cursor.
-    ///
-    /// The caret is an overlay drawn at a cell, so an off-by-one or an
-    /// out-of-grid cell is not a cosmetic bug: it either draws a bar over the
-    /// wrong character or leaves a stray bar that nothing will ever erase (the
-    /// erase uses the cell the draw used). Three things are checked, and the
-    /// third is the one that would have been wrong under the old end-of-line
-    /// behaviour:
-    ///
-    ///   * the cell stays inside the grid for arbitrary buffer/cursor/column
-    ///     combinations, including a line that wraps;
-    ///   * it moves left and right with the cursor (it is not pinned to the end);
-    ///   * it equals the exact arithmetic `end - trailing`, and cursor 0 lands on
-    ///     the first buffer cell while cursor == len lands one past the last.
     pub fn p28_caret_cell_tracks_the_logical_cursor() {
         use crate::shell::caret::{Caret, Cell};
 
@@ -13726,7 +12400,6 @@ mod shell_prop_tests {
             let cursor = ed.cursor();
 
             // The console sits just past the last printed character. A random
-            // absolute cell also models a console that has scrolled.
             let end = (rng.next() % (rows as u64 * cols as u64)) as usize;
             let console_cell = (end % cols, end / cols);
             let cell = match Caret::cell_for(console_cell, &ed, cols) {
@@ -13768,10 +12441,6 @@ mod shell_prop_tests {
         }
 
         // Hand-computed edge cases against the model the code implements: the
-        // console's cell is the position of the NEXT character, so 11 characters
-        // have been printed after a 3-character buffer. `from_line` puts the
-        // cursor at the END (see its doc), so `move_home` is what makes the
-        // start-of-buffer case an actual start-of-buffer case.
         let mut ed = editor::LineEditor::from_line("abc");
         ed.move_home();
         assert_kernel!(
@@ -13785,8 +12454,6 @@ mod shell_prop_tests {
             "caret: cursor at the end must sit one past the last character"
         );
         // A line that wrapped: 98 columns, console cursor at (10, 1) is cell 108,
-        // so cursor 0 of the 3-character buffer is 3 cells back — cell 105, which
-        // is row 1, column 7. This is the case the old end-of-line caret got wrong.
         assert_kernel!(
             Caret::cell_for((10, 1), &ed, 98) == Some(Cell { col: 7, row: 1 }),
             "caret: a wrapped line must place the caret on the correct row"
@@ -13804,18 +12471,6 @@ mod shell_prop_tests {
     }
 
     /// Property 29: a selection's cell range maps onto the line's indices the way
-    /// the shell assumes.
-    ///
-    /// Two coordinate systems meet in `selection.rs` — console cells and line
-    /// indices — and the prompt is what relates them. Getting this wrong is not
-    /// cosmetic: `Ctrl+X` deletes exactly the mapped range, so an off-by-one
-    /// against the prompt would delete a character the user did not select (or
-    /// leave one they did).
-    ///
-    /// Checked: the range is ordered regardless of drag direction; indices are
-    /// always inside the line; a selection left of the prompt maps to nothing
-    /// rather than to a negative index; and the mapped span never includes the
-    /// prompt's cells.
     pub fn p29_selection_range_maps_to_line_indices() {
         use crate::shell::caret::Cell;
         use crate::shell::selection::CellRange;
@@ -13854,10 +12509,6 @@ mod shell_prop_tests {
                 assert_kernel!(to <= line_len, "selection: index range runs past the line");
                 // The line's own first character must map to index 0, and a range
                 // that starts there must not be reported as starting later. (An
-                // earlier version of this property also asserted that the mapped
-                // span starts at or after the prompt; that is wrong when the prompt
-                // is not on the grid's first row, which happens as soon as the
-                // console scrolls — the assumption, not the mapping, was the bug.)
                 let first_cell = range.a.row * cols + range.a.col;
                 assert_kernel!(
                     first_cell != prompt || from == 0,
@@ -13867,13 +12518,6 @@ mod shell_prop_tests {
         }
 
         // A selection entirely inside the prompt has no line text to act on.
-        //
-        // These use absolute grid coordinates, and that is the whole point: the
-        // console holds boot output above the prompt, so the input line lives on a
-        // row like 11, not row 0. A selection built on row 0 copies whatever boot
-        // text is there — which is exactly the bug this property now pins. In these
-        // cases row 11 holds `pagh:/> abcdefgh`, so the console cursor is at cell
-        // (16, 11) and the 8-character buffer starts at cell (8, 11).
         let cols = 100usize;
         let row = 11usize;
         let start_of_line = row * cols + 8; // first character after the prompt
@@ -13911,20 +12555,16 @@ mod shell_prop_tests {
     }
 
     /// Unit (task 8.3): the registry is the single source of truth — every
-    /// `COMMANDS` row is enumerated by `command_names` (so `help` lists all of
-    /// them), `lookup` finds each by exact name, and an unknown name misses.
     pub fn unit_registry_lookup_and_help() {
         let names: Vec<&str> = registry::command_names().collect();
 
         // `command_names` enumerates exactly the COMMANDS table (what `help`
-        // iterates), in order.
         assert_kernel!(
             names.len() == registry::COMMANDS.len(),
             "registry: command_names enumerates every COMMANDS entry"
         );
 
         // Every listed name is looked up to a spec whose name matches (so
-        // `help <cmd>` resolves to its usage/description).
         for (i, name) in names.iter().enumerate() {
             assert_kernel!(
                 *name == registry::COMMANDS[i].name,
@@ -13961,8 +12601,6 @@ mod shell_prop_tests {
         }
 
         // The user-facing package manager is `ppkg`. The old `apt` spelling is
-        // NOT a command and has no alias (renamed for Pagh's own naming scheme);
-        // every `help`-visible string names `ppkg`.
         match registry::lookup("ppkg") {
             Some(spec) => {
                 assert_kernel!(
@@ -13984,12 +12622,7 @@ mod shell_prop_tests {
 
     /// Regression: Shift+letter must uppercase while CapsLock is off, and
     /// CapsLock must invert that (caps+shift -> lowercase).
-    ///
     /// The decoder used to flip the case when `caps != shift`, double-counting
-    /// the Shift that `scancode_to_ascii` had already applied — so Shift+letter
-    /// typed *lowercase* whenever CapsLock was off, the inverse of a keyboard.
-    /// CapsLock is a process-wide latch, so the routine toggles it into a known
-    /// state and toggles it back on the way out.
     pub fn unit_keyboard_shift_and_caps() {
         const LETTER: u8 = 0x1E; // 'a' make code
         const SHIFT_MAKE: u8 = 0x2A;
@@ -13998,8 +12631,6 @@ mod shell_prop_tests {
 
         let mut dec = keys::Decoder::new();
         // The latch is process-wide and earlier routines (the scancode fuzz,
-        // notably) may have toggled it any number of times. Read it, and only
-        // toggle when it is on, so "off" below is a fact and not an assumption.
         let caps_was_on = dec.feed(LETTER) == Some(keys::KeyEvent::Char('A'));
         if caps_was_on {
             dec.feed(CAPS_TOGGLE); // now definitely off
@@ -14044,10 +12675,6 @@ mod shell_prop_tests {
     }
 
     /// Unit (task 9.3): color helpers map each style to its palette entry and the
-    /// default foreground color starts at 0xFFFFFF (R8.6). The palette is runtime
-    /// state since themes exist, so this checks the *seeded* values and that a
-    /// `set_colors` swap is visible through every accessor — the property a theme
-    /// switch depends on. Framebuffer pixels are never asserted (no hardware).
     pub fn unit_render_color_palette() {
         let (def, prompt, err, ok) = (
             render::color_default(),
@@ -14077,7 +12704,6 @@ mod shell_prop_tests {
             "render: styled colors differ from default"
         );
         // A theme swap must be observable through the accessors, and must be
-        // restored: this runs in-QEMU, where later checks read the same palette.
         render::set_colors(0x010203, 0x040506, 0x070809, 0x0A0B0C);
         assert_kernel!(
             render::Style::Prompt.color() == 0x040506 && render::color_default() == 0x010203,
@@ -14091,15 +12717,6 @@ mod shell_prop_tests {
     }
 
     /// Unit (task 11.3): CWD/cd/pwd + listing behaviors that are testable as
-    /// pure logic. We exercise `path::normalize`/`path::resolve` (the engine
-    /// behind `cd`/`pwd` and relative-path handling) with explicit base args so
-    /// we never mutate the shell-global CWD, and confirm the directory-entry
-    /// listing format (a trailing `/` for directories, R9.1).
-    ///
-    /// NOTE: the `cd`-to-missing-path-leaves-CWD-unchanged case (R4.5) and the
-    /// `pwd` echo (R4.2) require VFS lookups and global-CWD mutation, so they
-    /// are covered by boot/integration verification rather than here, to keep
-    /// this routine non-destructive and hardware-free.
     pub fn unit_path_and_listing_format() {
         // Absolute folding of '.' and '..'.
         assert_kernel!(path::normalize("/a/./b") == "/a/b", "path: '.' folds away");
@@ -14141,8 +12758,6 @@ mod shell_prop_tests {
         );
 
         // Directory listing format: directory entries render with a trailing
-        // '/' (R9.1). The listing is produced inline in `cmd_ls` as
-        // `format!("{}/", name)`; assert that formatting contract directly.
         let dir_name = "subdir";
         assert_kernel!(
             alloc::format!("{}/", dir_name) == "subdir/",
@@ -14151,14 +12766,8 @@ mod shell_prop_tests {
     }
 
     /// Regression (QA finding F-04): `cat` of a file without a trailing newline
-    /// left the console on the file's last line, so the NEXT prompt was glued
-    /// onto it (`hello-pagh:/>`) — one corrupted line in every transcript a
-    /// human or an E2E grep reads. The rule lives in [`cat::stream`]; this
-    /// drives that same function with an in-memory file (deterministic, no VFS,
-    /// no console) and asserts the exact byte sequence the console receives.
     pub fn unit_cat_stream_ends_transcript_on_fresh_line() {
         /// Run the streaming core over `content`; `fail_at` makes the read
-        /// return an error once that many bytes have been echoed.
         fn run(content: &[u8], fail_at: Option<u64>) -> (Vec<u8>, cat::Streamed) {
             let mut out = Vec::with_capacity(content.len() + 1);
             let res = cat::stream(
@@ -14235,7 +12844,6 @@ mod shell_prop_tests {
         );
 
         // A read error after some bytes: the caller's error message must start
-        // on its own line, so the terminator precedes the failure report.
         let (out, res) = run(b"abcdef", Some(3));
         assert_eq_kernel!(
             out.as_slice(),
@@ -14246,8 +12854,6 @@ mod shell_prop_tests {
         assert_kernel!(res.read_failed, "cat: a read error is reported");
 
         // Property over arbitrary content, including embedded/terminal newlines:
-        // the transcript is exactly the file plus at most one newline, and it
-        // never ends mid-line when it is non-empty.
         let mut rng = XorShift64::new(0x0F04_0001);
         for _ in 0..200 {
             let len = rng.below(601);
@@ -14310,33 +12916,14 @@ mod shell_prop_tests {
 }
 
 // ============================================================================
-// ============================================================================
 // entropy::AT_RANDOM (issue #16) — in-kernel проверка живости/регрессии
-// ============================================================================
-//
-// observable inputs (tick clock, pid, RTC) lives in the host property tests
-// (`host-tests/src/properties/at_random.rs`), which drive `security::seed` directly.
-// This routine is the in-QEMU counterpart: it exercises the REAL effectful path
-// (`misc::random_bytes_16` → RDSEED/RDRAND or `entropy::mixed_fill`) on whatever
-// CPU the run happens to have, and fails if that path ever hands out a constant,
-// a repeat, or an all-zero block.
-//
-// It is the reason a `-cpu qemu64` run (no RDSEED/RDRAND — exactly where the old
-// xorshift fallback lived) is meaningful evidence: the digest printed here is
-// taken over 64 consecutive blocks, so two such boots can be compared from the
-// host. A degraded boot also prints the `stage=degraded` entropy warning.
-//
-// NON-DESTRUCTIVE: the only state touched is the entropy sequence counter, which
-// is monotonic by design (consuming samples cannot break anything).
 mod at_random_tests {
     use crate::security::seed::SeedPool;
 
     /// Blocks sampled per run. 64 keeps the check cheap while collisions of a
-    /// 128-bit block would still be ~1e-34.
     const BLOCKS: usize = 64;
 
     /// `random_bytes_16` must never hand out a constant, a repeat, or an all-zero
-    /// / all-ones block — on a CPU with RDSEED/RDRAND *and* on one without.
     pub fn blocks_are_distinct_and_mixed() {
         let mut seen: alloc::vec::Vec<[u8; 16]> = alloc::vec::Vec::with_capacity(BLOCKS);
         let mut pool = SeedPool::new();
@@ -14360,26 +12947,12 @@ mod at_random_tests {
         );
 
         // One digest line per run: comparable across boots from the host side
-        // (and safe to print — it is one-way over 64 blocks).
         let digest = pool.finish();
         let mut hex = alloc::string::String::with_capacity(16);
         for byte in digest.iter().take(8) {
             hex.push_str(&alloc::format!("{:02x}", byte));
         }
         // The fingerprint depends ONLY on the boot seed (no counter, no
-        // observables): two degraded boots with different fingerprints provably
-        // collected different seeds, which is what the per-run `digest` above
-        // cannot show on its own (it also mixes in the tick clock).
-        //
-        // TRADEOFF (verifier finding, low, selftest-only): printing it makes the
-        // log an ORACLE for testing hypotheses about the secret seed — the seed
-        // is not recoverable from 8 bytes of a hash, but a guess like "it was
-        // collected at these timings" can be checked by recomputing it. That is
-        // acceptable because the timings are not reproducible after the fact and
-        // this line only exists while an operator runs `selftest`; it is
-        // diagnostics, not part of the security model (`SECURITY.md` does not
-        // rely on it). With hardware entropy the fingerprint is not computed at
-        // all (`seed_fp=n/a`).
         let seed_fp = if crate::security::entropy::is_available() {
             alloc::string::String::from("n/a (hardware entropy in use)")
         } else {
@@ -14401,14 +12974,6 @@ mod at_random_tests {
 }
 
 /// `sysinfo(2)` vs `/proc/loadavg`: one kernel, one answer.
-///
-/// This is the regression guard for a real inconsistency: `sys_sysinfo` filled
-/// `loads` with zeros while `/proc/loadavg` printed the scheduler's decayed
-/// averages, so a tool reading `sysinfo` showed `0.00` on a loaded machine. The
-/// two now share one source; this routine pins the *unit conversion* (Linux's
-/// `struct sysinfo` uses 16.16 fixed point, the scheduler returns hundredths),
-/// which is the part a future edit can silently break while both readers stay
-/// self-consistent.
 mod sysinfo_tests {
     use crate::arch::x86_64::linux::misc::{sysinfo_loads, SYSTEM_LOAD_FIXED_ONE};
     use crate::task::scheduler;
@@ -14435,7 +13000,6 @@ mod sysinfo_tests {
             "sysinfo 15-minute load is the scheduler average in 16.16"
         );
         // A whole-number load is exactly one fixed-point unit; hundredths are
-        // scaled, not passed through raw.
         assert_eq_kernel!(
             convert(100),
             SYSTEM_LOAD_FIXED_ONE,
@@ -14446,30 +13010,14 @@ mod sysinfo_tests {
 }
 
 // ============================================================================
-// ============================================================================
-// text inspection tools: модель строк `head`/`tail`/`wc`/`grep`
-// ============================================================================
 
 /// The four text tools share one streaming walk (`shell::texttools::walk`), so
-/// Все четыре текстовых инструмента делят один потоковый обход
-/// (`shell::texttools::walk`), так что должны сходиться в том, что такое строка,
-/// где кончается файл и куда идёт частичная последняя строка. Эти проверки
-/// фиксируют модель без VFS и консоли: синтетические reader'ы подают точные
-/// байтовые последовательности через те же функции, которые зовут команды, так что
-/// регрессия в обходе видна как неверный транскрипт здесь, а не как запутанный
-/// вывод shell.
-///
-/// Неразрушающе: без VFS, консоли и задач; аллоцируются только небольшие векторы
-/// этих проверок, и они дропаются.
-/// vectors these checks build and drops them.
 mod texttools_tests {
     use alloc::vec::Vec;
 
     use crate::shell::texttools::{self, Counts, GrepOpts};
 
     /// A synthetic file: `read` serves `data` in whatever chunk the walker asks
-    /// for, which is how the 256-byte chunk boundary gets exercised without a
-    /// physical file.
     struct Reader<'a> {
         data: &'a [u8],
     }
@@ -14518,11 +13066,8 @@ mod texttools_tests {
     }
 
     /// One check per rule of the line model, plus the cases where a naive
-    /// implementation gets it wrong: the unterminated last line, an empty file,
-    /// a limit larger than the file, and a line that spans read chunks.
     pub fn text_tools_line_model() {
         // Three terminated lines: head takes the front, tail the back, and both
-        // terminate every emitted line.
         assert_eq_kernel!(
             head_of(b"a\nb\nc\n", 2).as_slice(),
             b"a\nb\n".as_slice(),
@@ -14545,7 +13090,6 @@ mod texttools_tests {
             "head: limit larger than the file prints the whole file"
         );
         // The last text run is a line even without a terminator, and the tools
-        // terminate it so the next prompt starts on a fresh row.
         assert_eq_kernel!(
             head_of(b"x\ny", 2).as_slice(),
             b"x\ny\n".as_slice(),
@@ -14575,7 +13119,6 @@ mod texttools_tests {
         );
 
         // wc: lines are newline characters, words are non-whitespace runs, bytes
-        // are the bytes read. `a b\nc` is one line, three words, five bytes.
         let c = wc_of(b"one two\nthree\n");
         assert_eq_kernel!(c.lines, 2, "wc: two newline-terminated lines");
         assert_eq_kernel!(c.words, 3, "wc: three whitespace-separated words");
@@ -14592,7 +13135,6 @@ mod texttools_tests {
         );
 
         // grep: plain match, line numbers, case folding, inverted match and
-        // count-only are the five switches the handler advertises.
         let (out, n) = grep_of(b"a\nb\nc\n", b"b", GrepOpts::default());
         assert_eq_kernel!(out.as_slice(), b"b\n".as_slice(), "grep: prints matches");
         assert_eq_kernel!(n, 1, "grep: one match counted");
@@ -14638,8 +13180,6 @@ mod texttools_tests {
         assert_eq_kernel!(n, 2, "grep -c: count is of matching lines");
 
         // A line longer than the read chunk must come out whole: this is the
-        // case a chunk-boundary bug (dropping or repeating the split line)
-        // would turn into a corrupted file view.
         let mut long = Vec::new();
         long.extend(core::iter::repeat(b'x').take(600));
         long.push(b'\n');
@@ -14650,27 +13190,6 @@ mod texttools_tests {
 }
 
 // ============================================================================
-// ring-3 отказ убивает задачу, а не машину (MVP S4b, ветка fix/ring3-pf-kill-task)
-// ============================================================================
-//
-// Регрессия критического фикса: `idt.rs` больше НЕ требует `CompatState`, чтобы
-// убить задачу, сфолтившую в ring 3. До фикса нативная ring-3 задача pagh (та,
-// что создаёт `create_user_process` до `install_compat`) на #PF попадала в ветку
-// `halt()` и уносила всю машину вместо себя.
-//
-// Сценарий — тот же эксперимент, которым фикс проверялся вручную: задача пишет
-// в неотображённую пользовательскую страницу `0x1337_0000`. Проверки:
-//   1) задача создана без compat-состояния (`create_user_process` его не ставит);
-//   2) после отказа её стек ядра снова не отображён — reaper снял задачу;
-//   3) она ушла из ready-очереди, а self-test продолжается (тики идут);
-//   4) PMM вернулся к исходному числу кадров задачи, поэтому `selftest 2` не
-//      видит расхождения проходов; единственное допустимое расхождение —
-//      кадры таблиц страниц ядерного слота стека (<= 4), которые по дизайну
-//      общие с пользовательскими PML4 и не освобождаются.
-//
-// Не будь фикса, первый же тик с этой задачей увёл бы CPU в `halt()` и до
-// `SELFTEST SUMMARY` дело бы не дошло — `tools/e2e.py selftest` (и этот
-// `assert_kernel!`) упали бы.
 mod ring3_fault_tests {
     use crate::arch::x86_64::apic::TICK_HZ;
     use crate::memory::layout::kernel_stack_for_pid;
@@ -14678,21 +13197,10 @@ mod ring3_fault_tests {
     use crate::task::{process, scheduler};
 
     /// Потолок ожидания reap'а. Отказ обрабатывается мгновенно, а тик снимает не
-    /// больше одной задачи за проход; секунды (1000 тиков) хватает с запасом.
     const REAP_TIMEOUT_TICKS: u64 = TICK_HZ;
 
     pub fn ring3_page_fault_kills_task_not_kernel() {
         // `create_user_process` ставит пользовательский CR3 на время отображения
-        // ELF/стека, поэтому запускать его обязательно с выключенными
-        // прерываниями (так делают kernel_main и shell-команда `exec`).
-        //
-        // ВСЕ наблюдения «до/после spawn» снимаются ПОД тем же запретом:
-        // `without_interrupts` возвращается через `sti`, и отложенный тик может
-        // вытеснить нас ровно на этой границе — в том числе сразу
-        // перепланировать уже стоящую в ready-очереди fault-задачу. Тогда её
-        // отказ случается ДО первого чтения после возврата, и счётчики
-        // «до/после» разъезжаются: рутина приняла бы собственный успех за FAIL
-        // (так и произошло в первом прогоне).
         let spawned = crate::arch::cpu::without_interrupts(|| {
             let frames_before = pmm::free_frames();
             let ready_before = scheduler::ready_count();
@@ -14702,8 +13210,6 @@ mod ring3_fault_tests {
             let stack_mapped = vmm::virt_to_phys(stack_base).is_some();
             let ready_after = scheduler::ready_count();
             // Регрессия проверяет именно НАТИВНУЮ задачу: появись у неё
-            // `CompatState`, отказ пошёл бы старым (compat) путём и фикс S4b
-            // остался бы непокрытым.
             let native = !crate::task::compat::compat_exists(pid);
             Ok::<_, &'static str>((
                 pid,
@@ -14748,9 +13254,6 @@ mod ring3_fault_tests {
         );
 
         // Дать задаче поработать: тик перепланирует её, `mov [0x13370000], 0x41`
-        // даёт #PF, обработчик убивает задачу, следующий тик её reaps'ит. Если
-        // отказ уже случился на границе `sti`, цикл не выполнится ни разу —
-        // это нормально, ниже проверяется итоговое состояние.
         let mut waited = 0u64;
         while vmm::virt_to_phys(stack_base).is_some() && waited < REAP_TIMEOUT_TICKS {
             scheduler::sleep_ticks(1);
@@ -14772,21 +13275,8 @@ mod ring3_fault_tests {
         );
         // Кадры самой задачи (64 страницы стека ядра + её пользовательское
         // пространство) обязаны вернуться. Но первый слот стека, попавший в новую
-        // полосу таблиц страниц, оставляет в ЯДЕРНОМ адресном пространстве
-        // кадры PT/PD/PDPT: `vmm::new_user_pml4` копирует верхнюю половину
         // PML4 по ссылке в каждое пользовательское пространство, поэтому такие
-        // таблицы нельзя освободить, пока жив хотя бы один процесс. Слот стека
-        // длиной `KERNEL_STACK_STRIDE` (260 КиБ) пересекает не больше двух
-        // 2 МиБ-полос, а PD (1 ГиБ) и PDPT (512 ГиБ) добавляются не более
-        // одного раза — итого не больше четырёх кадров метадаты. Всё, что
-        // больше, — настоящая утечка кадров задачи (их ~100), и проверка её
-        // по-прежнему ловит.
-        //
         // Почему граница вообще возникает: PID монотонны, поэтому новый слот
-        // стека иногда пересекает 2 МиБ-границу. До появления потока `inputd`
-        // этот тест всегда получал pid 14, чей стек (3.87 МиБ) лежал внутри уже
-        // отображённой полосы; сдвиг нумерации на один сделал утверждение
-        // зависимым от арифметики слотов, а не от поведения задачи.
         const KERNEL_STACK_TABLE_FRAMES_MAX: usize = 4;
         let frames_after = pmm::free_frames();
         let metadata = frames_before.saturating_sub(frames_after);
@@ -14806,12 +13296,6 @@ mod ring3_fault_tests {
 }
 
 // ============================================================================
-// USB mass storage S1: чистые раскладки BOT/SCSI/uevent
-// ============================================================================
-//
-// Routine намеренно не трогает ring `/dev/uevent` и `DeviceManager`: проверяются
-// только кодирование/разбор и чистая политика. Никакого железа и никакой
-// глобальной мутации, поэтому `selftest 2` видит одинаковые проходы.
 mod usb_storage_prop_tests {
     use crate::arch::x86_64::linux::io::guest_path_keeps_root;
     use crate::drivers::{usb_msc_proto, usb_scsi, usb_uevent_abi};
@@ -14946,14 +13430,8 @@ mod usb_storage_prop_tests {
 }
 
 /// In-QEMU regression for the console grid geometry (qbug2).
-///
-/// The host properties (`host-tests/src/properties/console_layout.rs`) pin the
-/// pure arithmetic; this routine pins the wiring inside the running kernel: the
 /// writer the shell actually uses must advertise exactly the grid the screen can
 /// hold, and the bottom-right screen pixel must map to the last cell. On the old
-/// fixed 100×37 grid the second check failed at any resolution taller than
-/// 37·18 = 666 px, which is what made a corner-to-corner mouse selection stop in
-/// the middle of a 16:9 screen. Read-only and non-destructive.
 mod console_grid_tests {
     use crate::drivers::console_layout::{cell_at, console_grid, CHAR_HEIGHT, STATUS_BAR_HEIGHT};
     use crate::drivers::framebuffer;
@@ -14969,7 +13447,6 @@ mod console_grid_tests {
             "console grid is derived from the framebuffer size"
         );
         // A corner-to-corner drag must be representable: the bottom-right screen
-        // pixel belongs to the last grid cell, not to a clipped phantom row.
         assert_eq_kernel!(
             cell_at(width - 1, height - 1, cols, rows),
             (cols - 1, rows - 1),
@@ -14986,7 +13463,6 @@ mod console_grid_tests {
             "at most one cell of height may stay unused"
         );
         // The regression shape: a 37-row fixed grid could not reach the bottom
-        // of any 1080p/1440p/4K panel.
         if height >= 1080 {
             assert_kernel!(
                 rows > 37,

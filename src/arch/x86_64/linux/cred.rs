@@ -1,58 +1,10 @@
 //! Креденшелы процесса и решения о правах POSIX.
-//!
-//! Только `core`, без аллокаций, общая с крейтом `host-tests` (включение через
-//! `#[path]`, свойство `p56`). Отвечает ровно на три вопроса:
-//!
-//!   * [`Creds::may`] — может ли процесс с такими креденшелами обратиться к
 //!     файлу с этим `mode` и владельцем `(uid, gid)` для
-//!     [`Access::Read`]/[`Access::Write`]/[`Access::Execute`]? Биты
-//!     owner/group/other используют **effective** id; root обходит read/write,
-//!     но, точно как в Linux, всё равно нуждается хотя бы в одном
-//!     execute-бите для `X`.
-//!   * [`Creds::exec_setid`] — `execve` на образе с `S_ISUID`/`S_ISGID`
-//!     (Linux `bprm_fill_uid()`): euid/egid и соответствующие saved id берутся
 //!     у владельца файла, real id и дополнительные группы сохраняются.
-//!   * [`Creds::setuid`]/[`Creds::setgid`] — переход `setuid(2)`/`setgid(2)`,
-//!     включая правила saved-set-id.
-//!   * [`Creds::setreuid`]/[`Creds::setresuid`] и групповые аналоги — более
-//!     гранулярные переходы `set[res][ug]id`.
-//!
 //! ## Почему отдельно от обработчиков syscall
-//!
-//! Это решения, которые рецензент должен уметь проверить, не читая VFS,
-//! планировщик и ветки syscall'ов. Хранение здесь также означает, что
-//! host-property-тест исполняет *тот же* исходник, что компилирует ядро, а не
-//! копию, которая может разойтись.
-//!
-//! ## Что намеренно не моделируется
-//!
-//! Capabilities и user namespace не моделируются. `fsuid`/`fsgid` (отдельная
-//! идентичность файловой системы в Linux) тоже не моделируются: проверки прав
-//! используют `euid`/`egid`, что и документирует `setuid(2)` для процесса,
-//! никогда не звавшего `setfsuid(2)`.
-//!
-//! ## Дополнительные группы (фаза 1 «группы отдельно от root»)
-//!
-//! [`Creds::groups`] — фиксированный набор до [`GROUPS_CAP`] supplementary gid'ов
-//! (`setgroups(2)`). Linux проверяет групповой класс прав, если gid владельца
-//! равен **либо** `egid`, **либо** любому supplementary gid'у; именно это делает
-//! [`Creds::may`]. Набор наследуется `fork`/`clone` и переживает `execve`: Linux
-//! не сбрасывает supplementary-набор на setuid-файле, это делает `su`/`login`
-//! явным `setgroups(2)` перед `setuid(2)` ([`Creds::for_login`]).
-//!
-//! Почему cap, а не `Vec`: `Creds` — `Copy`-снимок в `CompatState`, который
-//! копируется на каждом `fork`/проверке прав в `no_std`-ядре с фиксированной
-//! кучей. Linux `NGROUPS_MAX` = 65536; здесь осознанно 32 — это больше, чем
-//! нужно фазе 1 (root, wheel, disk, tty, video, input, net), и не раздувает
-//! состояние процесса. `setgroups(2)` с большим `size` отвергается `EINVAL`,
-//! а не обрезается молча.
 #![allow(dead_code)]
 
 /// Максимум дополнительных групп у процесса (`setgroups(2)`).
-///
-/// Linux `NGROUPS_MAX` = 65536; pagh сознательно ограничивает набор 32
-/// группами и документирует это в `docs/security/groups.md` как ограничение
-/// фазы 1.
 pub const GROUPS_CAP: usize = 32;
 
 /// Бит set-user-ID в `st_mode` (`S_ISUID`): `execve` ставит `euid = suid =`
@@ -60,17 +12,9 @@ pub const GROUPS_CAP: usize = 32;
 pub const S_ISUID: u32 = 0o4000;
 
 /// Бит set-group-ID в `st_mode` (`S_ISGID`): `execve` ставит `egid = sgid =`
-/// группе файла.
 pub const S_ISGID: u32 = 0o2000;
 
 /// Номера групп pagh (фаза 1).
-///
-/// Числа взяты из общепринятых Linux-конвенций, чтобы `/etc/group` и образы
-/// Debian-подобных систем не расходились: `tty = 5`, `disk = 6`, `wheel = 10`,
-/// `video = 44`, `input = 105`. `net = 90` — номер исторической группы `net`,
-/// который pagh резервирует для сетевого администрирования (сам по себе он пока
-/// не даёт прав: `security-model.md` §capabilities, фаза 2). Занятость номеров в
-/// образе userland не проверяется — это наши собственные узлы/файлы.
 pub mod gid {
     /// Группа дисковых устройств (raw block devices, фаза 2).
     pub const DISK: u32 = 6;
@@ -89,9 +33,6 @@ pub mod gid {
 }
 
 /// Шесть POSIX-идентичностей процесса плюс дополнительные группы.
-///
-/// Каждое поле — простой `u32` (Linux `uid_t`/`gid_t`); ядро никогда не выдаёт
-/// `(uid_t)-1` как реальную идентичность.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Creds {
     /// Real user id (идентификатор владельца).
@@ -103,7 +44,6 @@ pub struct Creds {
     /// Effective group id — то, что используют проверки прав.
     pub egid: u32,
     /// Saved set-user-ID: переписывается `execve` на образе с `S_ISUID`
-    /// ([`Creds::exec_setid`]) и `set*id`-переходами.
     pub suid: u32,
     /// Saved set-group-ID (сохранённый group id).
     pub sgid: u32,
@@ -116,8 +56,6 @@ pub struct Creds {
 
 impl Creds {
     /// Идентичность, с которой стартуют все запущенные ядром процессы и шелл
-    /// загрузки. Сохранение root поддерживает существующий userland (CPython,
-    /// apt). Дополнительных групп нет: root обходит DAC и без них.
     pub const ROOT: Creds = Creds {
         uid: 0,
         gid: 0,
@@ -130,8 +68,6 @@ impl Creds {
     };
 
     /// Удобный конструктор для тестов и для политики запуска не от root.
-    ///
-    /// Дополнительные группы пусты; [`Creds::with_groups`] добавляет их.
     pub const fn new(uid: u32, gid: u32, euid: u32, egid: u32, suid: u32, sgid: u32) -> Self {
         Creds {
             uid,
@@ -146,10 +82,7 @@ impl Creds {
     }
 
     /// Копия с заданным дополнительным набором групп (внутренняя политика,
-    /// тесты, запуск `su` из shell).
-    ///
     /// `None`, когда `groups.len() > `[`GROUPS_CAP`] — вызывающий обязан
-    /// сообщить ошибку, а не молча обрезать набор.
     pub fn with_groups(mut self, groups: &[u32]) -> Option<Creds> {
         if groups.len() > GROUPS_CAP {
             return None;
@@ -167,22 +100,12 @@ impl Creds {
     }
 
     /// Входит ли `gid` в групповую идентичность процесса?
-    ///
-    /// `egid` и любой дополнительный gid дают групповой класс прав; real `gid`
-    /// сам по себе — нет (Linux решает по effective id, а supplementary-набор
-    /// общий для всех трёх).
     #[inline]
     pub fn in_group(&self, gid: u32) -> bool {
         self.egid == gid || self.groups().contains(&gid)
     }
 
     /// `setgroups(2)`: заменить дополнительные группы.
-    ///
-    /// Только привилегированный вызывающий (`euid == 0`, модель `CAP_SETGID`);
-    /// `size > `[`GROUPS_CAP`] или непривилегированный — `None` (`EINVAL`/
-    /// `EPERM` на границе syscall). Gid 0 разрешён: Linux с `CAP_SETGID` не
-    /// запрещает ни одного *числа* gid'а, запрет — только на идентичность
-    /// вызывающего.
     pub fn setgroups(&self, groups: &[u32]) -> Option<Creds> {
         if self.euid != 0 || groups.len() > GROUPS_CAP {
             return None;
@@ -191,12 +114,6 @@ impl Creds {
     }
 
     /// Взгляд на те же креденшелы через **real** id'ы — семантика `access(2)`.
-    ///
-    /// `access(2)` проверяет real uid/gid, чтобы setuid-подобное повышение не
-    /// позволяло прощупать недоступное. Дополнительные группы при этом
-    /// сохраняются: `setgroups(2)` меняет общий набор, а не effective-проекцию,
-    /// поэтому отбрасывать их здесь было бы ошибкой (именно так group-класс
-    /// `access()` перестал бы находить свои группы).
     pub fn with_real_ids(&self) -> Creds {
         let mut next = *self;
         next.euid = self.uid;
@@ -217,26 +134,14 @@ impl Creds {
     }
 
     /// Привилегирован ли процесс для целей файловой системы?
-    ///
-    /// pagh моделирует `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` root как
-    /// `euid == 0`; наборов capabilities нет.
     #[inline]
     pub const fn is_root(&self) -> bool {
         self.euid == 0
     }
 
     /// Проверка прав POSIX для `access` по `mode` и владельцу `(uid, gid)`.
-    ///
     /// * Effective id выбирает класс: `euid == uid владельца` → биты owner; иначе
     ///   `egid == gid владельца` **или** gid владельца входит в дополнительные
-    ///   группы → биты group; иначе биты other.
-    /// * `euid == 0` полностью обходит read и write (семантика capabilities
-    ///   Linux), но **не** execute: root всё равно нуждается хотя бы в одном из
-    ///   трёх execute-битов. Это правило не даёт исполнить неисполняемый файл
-    ///   только потому, что вызывающий — root.
-    ///
-    /// `mode` может нести биты типа (`S_IFREG` и т. п.); участвуют только
-    /// младшие девять битов прав.
     pub fn may(&self, mode: u32, owner: (u32, u32), access: Access) -> bool {
         let perms = mode & 0o777;
         if self.euid == 0 {
@@ -256,27 +161,12 @@ impl Creds {
     }
 
     /// Бит sticky (`S_ISVTX`) в младших битах `mode` каталога.
-    ///
-    /// POSIX: каталог с этим битом (`/tmp` 1777, `/var/tmp`) разрешает удаление
     /// или переименование записи только root'у, владельцу каталога и владельцу
-    /// самой записи. Значение то же, что у Linux `S_ISVTX`; VFS хранит его в
-    /// `VfsNode::mode` рядом с девятью битами прав, а решение принимает
-    /// [`Creds::may_delete_child`].
     pub const S_ISVTX: u32 = 0o1000;
 
     /// Может ли процесс удалить/переименовать запись `child_owner` внутри
     /// каталога с режимом `dir_mode` и владельцем `dir_owner` — **sticky-правило**?
-    ///
-    /// Вызывающий уже проверил обычное условие записи (`w`+`x` на каталоге,
-    /// см. [`Creds::may`]); здесь остаётся только дополнительный запрет sticky:
-    ///
-    /// * каталог без `S_ISVTX` — `true` (правило решается битами каталога);
-    /// * sticky — `true` только для root (`CAP_FOWNER` сведён к `euid == 0`),
     ///   владельца каталога и владельца записи. Чужой файл в `/tmp` удалить
-    ///   нельзя, свой — можно.
-    ///
-    /// Это чистая функция метаданных, как и [`Creds::may`]: VFS не знает
-    /// вызывающего, syscall-слой передаёт ему `mode`/`owner` узлов.
     pub fn may_delete_child(
         &self,
         dir_mode: u32,
@@ -290,24 +180,12 @@ impl Creds {
     }
 
     /// Может ли процесс занять привилегированный порт `< 1024`?
-    ///
-    /// Linux требует `CAP_NET_BIND_SERVICE`; pagh сводит набор capabilities к
-    /// `euid == 0`, как и остальные проверки. Порты `>= 1024` свободны для всех,
-    /// порт `0` (эфемерный) — тоже: ядро само выберет непривилегированный.
-    ///
-    /// Это чистая policy-функция: `bind(2)`/`listen(2)` в `inet_sock.rs` зовут её
-    /// до любой работы со стеком, а host-свойство проверяет границу.
     #[inline]
     pub fn may_bind_port(&self, port: u16) -> bool {
         port == 0 || port >= 1024 || self.is_root()
     }
 
     /// Может ли процесс создать `SOCK_RAW`-сокет?
-    ///
-    /// Linux требует `CAP_NET_RAW`; pagh сводит набор capabilities к
-    /// `euid == 0`, как и в [`Creds::may_bind_port`]. Это только гейт допуска:
-    /// сам пакетный уровень в ядре не реализован, поэтому root получает
-    /// `EOPNOTSUPP`, а не сокет (см. `inet_sock.rs`).
     #[inline]
     pub fn may_use_raw_socket(&self) -> bool {
         self.is_root()
@@ -315,31 +193,18 @@ impl Creds {
 
     /// Может ли процесс с такими креденшелами сменить режим узла, принадлежащего
     /// `owner`? Linux: root или владелец файла (`CAP_FOWNER` сведён к
-    /// `euid == 0`).
     #[inline]
     pub fn may_chmod(&self, owner: (u32, u32)) -> bool {
         self.euid == 0 || self.euid == owner.0
     }
 
     /// Может ли процесс с такими креденшелами сменить владельца узла? Linux:
-    /// только root (`CAP_CHOWN` сведён к `euid == 0`).
     #[inline]
     pub fn may_chown(&self) -> bool {
         self.euid == 0
     }
 
     /// Креденшелы после успешного `execve` образа с `mode`/`owner`.
-    ///
-    /// Повторяет `bprm_fill_uid()` из `fs/exec.c` Linux: бит `S_ISUID` ставит
-    /// `euid = suid = owner.uid`, бит `S_ISGID` — `egid = sgid = owner.gid`.
-    /// Оба бита независимы. Real id, второй saved id и дополнительные группы
-    /// **не** меняются: Linux тоже не трогает supplementary-набор на
-    /// setuid-файле (его сбрасывает `su`/login явным `setgroups(2)`).
-    ///
-    /// Ограничение модели названо, а не подразумевается: у pagh нет
-    /// `MS_NOSUID`-флагов монтирования, `ptrace(2)` и `dumpable`, поэтому
-    /// «под отладчиком» и «nosuid-монтирование» эту функцию не отключают —
-    /// применяется только inode-бит, а ставить его может лишь root (`chown`/
     /// `chmod` — root или владелец файла).
     pub fn exec_setid(&self, mode: u32, owner: (u32, u32)) -> Creds {
         let mut next = *self;
@@ -355,38 +220,18 @@ impl Creds {
     }
 
     /// Работает ли процесс с effective id, отличным от real (Linux
-    /// «privileged process»)?
-    ///
-    /// Это **состояние**, а не переход: после setuid/setgid-on-exec
-    /// непривилегированный вызывающий как раз оказывается в нём, и именно это
-    /// Linux называет `secureexec`/`AT_SECURE`. В pagh нет ни `AT_SECURE`, ни
-    /// `dumpable`, поэтому флаг существует, чтобы сисколл-слой мог назвать
-    /// состояние в логе, а не выводить его повторно.
     pub fn runs_privileged(&self) -> bool {
         self.euid != self.uid || self.egid != self.gid
     }
 
     /// Креденшелы входа пользователя: `login`/`su` дают процессу
-    /// `uid = euid = suid` и `gid = egid = sgid` цели плюс её дополнительные
-    /// группы из `/etc/group`.
-    ///
     /// `None` — набор групп не влезает в [`GROUPS_CAP`]; вызывающий обязан
-    /// сообщить ошибку, а не обрезать набор (та же политика, что у
-    /// [`Creds::with_groups`]).
     pub fn for_login(uid: u32, gid: u32, supplementary: &[u32]) -> Option<Creds> {
         Creds::new(uid, gid, uid, gid, uid, gid).with_groups(supplementary)
     }
 
     /// `setuid(2)`: задать real/effective/saved user id.
-    ///
-    /// * привилегированный (`euid == 0`): любая цель; все три становятся `uid`
-    ///   (Linux очищает повышенный saved id на этом пути);
     /// * иначе `uid` должен быть текущим real или saved id; effective id
-    ///   меняется и, по малой модели этого ядра, saved id следует за ним (чтобы
-    ///   процесс, отказавшийся от разрешённой идентичности или вернувший её, не
-    ///   мог удержать недостижимое третье состояние).
-    ///
-    /// `None` — `EPERM` на границе syscall.
     pub fn setuid(&self, uid: u32) -> Option<Creds> {
         let mut next = *self;
         if self.euid == 0 {
@@ -421,16 +266,6 @@ impl Creds {
     }
 
     /// `setreuid(2)`: задать real и/или effective user id.
-    ///
-    /// * привилегированный: можно менять любой id (`None` — «не менять»);
-    /// * непривилегированный: real id может стать только текущим real или saved
-    ///   id, а effective — только текущим real, effective или saved id;
-    /// * как в Linux, saved id меняется, только когда переход реально запрошен:
-    ///   запрошенная смена real id или смена effective, после которой
-    ///   `euid != ruid`, сбрасывает saved id в новый effective id.
-    ///   `setreuid(-1, -1)` — no-op.
-    ///
-    /// `None` — `EPERM` на границе syscall.
     pub fn setreuid(&self, uid: Option<u32>, euid: Option<u32>) -> Option<Creds> {
         let mut next = *self;
         if self.euid != 0 {
@@ -485,12 +320,7 @@ impl Creds {
     }
 
     /// `setresuid(2)`: задать произвольное подмножество real/effective/saved
-    /// user id.
-    ///
-    /// Непривилегированный вызывающий может двигать каждый заданный id только
     /// внутри набора `{uid, euid, suid}` (значений, которыми уже владеет);
-    /// привилегированный может задать любое. `None` в аргументе — «не менять»
-    /// (`(uid_t)-1`).
     pub fn setresuid(
         &self,
         uid: Option<u32>,
@@ -629,7 +459,6 @@ mod tests {
         assert_eq!(back.euid, 0);
 
         // НЕ-root процесс с saved id, к которому может вернуться: может
-        // переключиться на этот saved id, но не изобрести третий.
         let saved_zero = Creds::new(1000, 1000, 1000, 1000, 0, 1000);
         assert!(saved_zero.setuid(0).is_some(), "saved id is permitted");
         assert_eq!(saved_zero.setuid(1001), None);
@@ -659,11 +488,8 @@ mod tests {
 
         let saved_zero = Creds::new(1000, 1000, 1000, 1000, 0, 1000);
         // Real id может стать только текущим real или saved id; 1001 — ни тем,
-        // ни другим.
         assert_eq!(saved_zero.setreuid(Some(1001), Some(1001)), None);
         // Оба запрошенных id принадлежат процессу (real = saved = 0
-        // достижимы), поэтому переход удаётся, а saved id следует за новым
-        // effective id.
         assert_eq!(
             saved_zero.setreuid(Some(0), Some(0)),
             Some(Creds::new(0, 1000, 0, 1000, 0, 1000))
@@ -714,7 +540,6 @@ mod tests {
     #[test]
     fn supplementary_gid_grants_the_group_class() {
         // egid 1000, но файл принадлежит группе video(44): только
-        // дополнительная группа 44 даёт доступ; other-биты запрещены.
         let c = Creds::new(1000, 1000, 1000, 1000, 1000, 1000)
             .with_groups(&[44, 105])
             .expect("two supplementary groups fit");
@@ -732,7 +557,6 @@ mod tests {
         );
 
         // Без дополнительной группы тот же файл закрыт (доказательство, что
-        // доступ дал именно supplementary set, а не something else).
         let none = Creds::new(1000, 1000, 1000, 1000, 1000, 1000);
         assert!(!none.in_group(44));
         assert!(!none.may(0o640, (0, 44), Access::Read));
@@ -758,7 +582,6 @@ mod tests {
         );
 
         // Непривилегированный не может менять дополнительные группы даже на
-        // пустой набор; euid, а не uid, решает (Linux CAP_SETGID).
         let plain = Creds::new(1000, 1000, 1000, 1000, 1000, 1000);
         assert_eq!(plain.setgroups(&[]), None);
         assert_eq!(plain.setgroups(&[44]), None);
@@ -821,7 +644,6 @@ mod tests {
     #[test]
     fn setuid_exec_of_a_root_binary_raises_euid_and_suid_only() {
         // uid 1000 запускает root-owned 04755: Linux ставит euid/suid = 0,
-        // real id (1000) и группы не трогает.
         let user = Creds::new(1000, 1000, 1000, 1000, 1000, 1000);
         let next = user.exec_setid(0o4755, (0, 0));
         assert_eq!((next.uid, next.euid, next.suid), (1000, 0, 0));

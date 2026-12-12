@@ -17,8 +17,6 @@ struct Cell {
 }
 impl Cell {
     /// A blank cell in the given palette. The VT draws its own cells, so
-    /// "blank" has to mean the *console's* current colours: a hard-coded black
-    /// blank repainted the themed screen black the moment the VT took over.
     const fn blank(fg: u32, bg: u32) -> Self {
         Self { ch: b' ', fg, bg }
     }
@@ -40,7 +38,6 @@ struct Vt {
     cols: usize,
     rows: usize,
     /// Palette of a blank/erased cell (the console's colours when the VT was
-    /// created). Every `Cell::BLANK` use goes through [`Vt::blank`].
     default_fg: u32,
     default_bg: u32,
     cells: Vec<Cell>,
@@ -150,7 +147,6 @@ impl Vt {
     }
 
     /// Полная публикация после scroll/erase: меняется не одна клетка, а вся
-    /// видимая матрица (или её существенная часть).
     fn publish_full(&self) {
         let mut cells = alloc::vec::Vec::with_capacity(self.cols * self.rows);
         for row in 0..self.rows {
@@ -441,9 +437,6 @@ impl Vt {
         }
     }
     // Dispatch a completed CSI, answering interrogation
-    // sequences. Unknown intermediate/private combos are swallowed silently
-    // instead of leaking the final byte as text (the old parser printed
-    // "p3m$qm"-style junk out of nvim's DECRQM/DECSCUSR/XTVERSION probes).
     fn csi_final(&mut self, f: u8) {
         match (self.inter, self.inter2, f) {
             (b'?', b'$', b'p') => {
@@ -547,7 +540,6 @@ impl Vt {
                     self.osc_buf.clear();
                 }
                 // DCS/SOS/PM/APC strings (XTGETTCAP etc.) are
-                // consumed up to ST instead of leaking into the grid.
                 b'P' | b'X' | b'^' | b'_' => {
                     self.state = Es::Dcs;
                 }
@@ -570,9 +562,6 @@ impl Vt {
                     self.state = Es::Normal;
                 }
                 // ESC ( X / ESC ) X etc. designate the G0/G1
-                // character set. nvim emits ESC(B after every attribute reset;
-                // without this state the designator byte leaked onto the screen
-                // as a literal 'B' after each highlighted span.
                 b'(' | b')' | b'*' | b'+' => {
                     self.state = Es::Chs;
                 }
@@ -649,8 +638,6 @@ impl Vt {
 }
 
 // Replies to terminal interrogation sequences (DA1, DSR, DECRQM,
-// OSC color queries). nvim sends these at startup and reads the answers from
-// stdin; the raw-tty read path drains this queue into STDIN_PENDING.
 static RESPONSES: Spinlock<Vec<u8>> = Spinlock::new(Vec::new());
 
 fn respond(bytes: &[u8]) {
@@ -670,27 +657,7 @@ pub fn take_input_responses() -> Vec<u8> {
 static VT: Spinlock<Option<Vt>> = Spinlock::new(None);
 
 /// Make sure the VT emulator exists, without disturbing what is on screen.
-///
-/// COORDINATES. The VT and the console writer draw into the same framebuffer and
 /// MUST agree on the origin: text cell `(col, row)` is pixel (`col*CHAR_WIDTH`,
-/// `row*CHAR_HEIGHT`), and the reserved status-bar strip lives *below* the text
-/// rows — `FramebufferWriter::draw_char` starts at y=0 and `text_rows()` already
-/// excludes the strip. The VT used to add `STATUS_BAR_HEIGHT` to every row, so
-/// each line a compat process wrote landed one row below the cell the console
-/// considered current: the program's output overwrote the line after it, and
-/// the shell prompt that followed overwrote the program's output. That is what
-/// made the desktop look like it was drifting downwards.
-///
-/// WHY IDEMPOTENT AND NON-DESTRUCTIVE. This used to run on *every* `lxrun`,
-/// wipe the text area to pure black and repaint a fresh grid. That is not what
-/// a terminal does: on Linux, running a program neither clears the screen nor
-/// forgets the scrollback, and the visible effect here was a full black screen
-/// on start-up followed by the shell prompt drifting further down the display
-/// with each run (the console's own cursor was never told the screen had been
-/// reset). The VT grid starts blank in the console's *current* colours and is
-/// written where the console cursor already is, so a command's output continues
-/// the session exactly like a real terminal. A program that wants a clean
-/// screen still gets one: it emits `ESC[2J`, which [`Vt::erase_disp`] honours.
 pub fn ensure() {
     let (fbw, fbh) = crate::drivers::framebuffer::dimensions();
     if fbw == 0 || fbh == 0 {
@@ -708,8 +675,6 @@ pub fn ensure() {
         return;
     }
     // Already live: follow a theme change (the old grid keeps the colours it
-    // was created with, which would make erased cells look like a foreign
-    // palette on a themed console).
     if let Some(vt) = g.as_mut() {
         vt.default_fg = fg;
         vt.default_bg = bg;
@@ -717,10 +682,6 @@ pub fn ensure() {
 }
 
 /// Align the VT's cursor with the console's, so the next byte a compat process
-/// writes lands where the shell's prompt left off instead of on top of it.
-///
-/// Called after the shell has finished printing a job's start-up line and before
-/// the job runs.
 pub fn cursor_from_console() {
     let Some((col, row)) = crate::drivers::framebuffer::cursor_cell() else {
         return;
@@ -735,7 +696,6 @@ pub fn cursor_from_console() {
 }
 
 /// Hand the console cursor back at the VT's current cell, so the shell's next
-/// line starts *below* whatever the job printed rather than over it.
 pub fn cursor_to_console() {
     let (col, row) = {
         let g = VT.lock();
@@ -756,15 +716,7 @@ pub fn dimensions() -> (u16, u16) {
 }
 
 /// Feed a byte slice from a compat process stdout/stderr into the VT.
-///
-/// Завершается явным `framebuffer::flush()`: `feed` рисует в shadow-буфер
-/// писателя, и без публикации кадра вывод программы не появляется ни на
-/// boot-экране (его досылал следующий проход shell'а), ни — что критично —
-/// в окне: задача session-shell'а в это время блокирована в
-/// `foreground_wait`/`read`, поэтому «следующий flush» не наступит, и
-/// ncurses/TUI-программа (nano, nvim) оставалась невидимой, хотя работала.
 /// Flush — после отпускания лока VT: он берёт лок framebuffer'а, и вложенность
-/// здесь не нужна.
 pub fn write(bytes: &[u8]) {
     {
         let mut g = VT.lock();

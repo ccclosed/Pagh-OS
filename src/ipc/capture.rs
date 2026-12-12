@@ -1,16 +1,7 @@
 //! Захват пользовательского диапазона клиента в адресное пространство сервера
-//! (S4).
-//!
-//! `capture_user` находит PML4 клиента, подпирает отсутствующие ленивые
-//! страницы, проверяет права листа, пиннит RAM-кадры и временно мапит диапазон
-//! в окно сервера. Невыровненные голова/хвост идут через bounce-страницу;
-//! [`CapturedRange::release`] снимает отображения, копирует хвосты обратно для
-//! записи, отпускает пинны и возвращает VA.
-//!
 //! Контракт: диапазон освобождается ровно один раз до конца обработки вызова,
 //! клиент к этому моменту жив (его PML4 читается по pid). Владение вызовом
 //! возьмёт на себя `CallState` следующего этапа. Почему пиннинг не на
-//! `cow_ref` — см. `memory/pin_table.rs`.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -54,8 +45,6 @@ struct CapturedPage {
 }
 
 /// Захваченный диапазон; держит отображения и пинны до [`release`].
-///
-/// [`release`]: CapturedRange::release
 pub struct CapturedRange {
     user_ptr: u64,
     len: u64,
@@ -85,7 +74,6 @@ impl CapturedRange {
     }
 
     /// Освободить захват. Явный вызов, а не `Drop`: путь детерминирован на
-    /// каждой ветке и не выполняется на unwinding.
     pub fn release(self) {
         release_pages(&self.pages, self.write);
         if self.window_len != 0 {
@@ -152,10 +140,6 @@ fn classify(vm: &VmRegionSet, page: u64) -> (MappingKind, bool, bool) {
 }
 
 /// Подпереть ленивую страницу в ЧУЖОМ PML4.
-///
-/// Классификация — из `VmRegionSet` клиента, отображение ставится временным
-/// переключением CR3 на его PML4 (ядерная верхняя половина склонирована).
-/// Вызывается до пиннинга и без `COMPAT_STATES`.
 fn populate_client_page(
     pml4: u64,
     vm: &Arc<Spinlock<VmRegionSet>>,
@@ -221,10 +205,6 @@ fn leaf_facts(pml4: u64, page: u64) -> Result<LeafFacts, Errno> {
 }
 
 /// Захватить `[start, start + len)` процесса `client_pid` в текущее
-/// пространство сервера.
-///
-/// `len == 0` даёт пустой диапазон. Отказ не оставляет отображений, пиннов или
-/// занятого VA.
 pub fn capture_user(
     client_pid: u64,
     start: u64,
@@ -335,7 +315,6 @@ pub fn capture_user(
                 flags |= vmm::MMIO_BIT;
             } else {
                 // Временное отображение сервера: снос пространства отпустит
-                // пинн, но не освободит кадр клиента сам.
                 flags |= vmm::IPC_BIT;
             }
             if let Some(raw) = vmm::leaf_flags_in(client_pml4, client_va) {

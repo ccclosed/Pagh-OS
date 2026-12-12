@@ -1,23 +1,6 @@
 //! USB mass storage: SCSI-слой над BOT и `BlockDevice` `usbN`.
-//!
 //! Три обязанности, намеренно разделённые:
-//!   * [`probe`] — один раз при подключении: TUR, INQUIRY, READ CAPACITY(10),
-//!     проверка размера блока и ёмкости;
-//!   * [`scsi_read`] / [`scsi_write`] — одна команда с обработкой
-//!     `CHECK CONDITION`: REQUEST SENSE, UNIT ATTENTION/TUR, один повтор для
-//!     временных ошибок;
-//!   * [`MscDevice`] — `BlockDevice` поверх READ(10)/WRITE(10)/
-//!     SYNCHRONIZE CACHE(10), режущий запрос по data-буферу канала (64 KiB или
-//!     честный 4 KiB fallback).
-//!
 //! Почему не «просто читать блоки»: BOT синхронный и выполняется на потоке
-//! вызывающего (см. комментарий в `xhci::msc_bot_in`), поэтому любая ошибка
-//! здесь должна либо вылечиться повтором/recovery, либо вернуть `Err(())` —
-//! молча вернуть нули значило бы отдать ext2 мусор вместо данных.
-//!
-//! Границы Phase 1 названы явно: только LUN 0, только 512-байтовый логический
-//! блок, только LBA ≤ 32 бит. Всё остальное — отказ с причиной в логе, без
-//! усечения.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -51,7 +34,6 @@ pub enum ScsiError {
 }
 
 /// Данные команды в sense-пути: как и в BOT, IN и OUT различаются только
-/// направлением, поэтому повтор не дублируется.
 enum ScsiData<'a> {
     In(&'a mut [u8]),
     Out(&'a [u8]),
@@ -74,10 +56,6 @@ fn read_sense(slot_id: u8) -> Result<usb_scsi::Sense, ScsiError> {
 }
 
 /// TEST UNIT READY и ожидание готовности носителя.
-///
-/// Ожидание идёт под `CONTROLLER`, а спинлок выключает прерывания, поэтому
-/// «поспать» нельзя: 100 мс × 10 — верхняя граница, после которой устройство
-/// объявляется неготовым, а не опрашивается бесконечно.
 fn wait_ready(slot_id: u8) -> Result<(), ScsiError> {
     for attempt in 0..10 {
         match xhci::msc_bot_in(slot_id, &usb_scsi::test_unit_ready(), &mut []) {
@@ -115,11 +93,6 @@ fn bot_for(slot_id: u8, cdb: &[u8], data: &mut ScsiData<'_>) -> Result<usize, xh
 }
 
 /// Выполнить SCSI-команду, разобрав `CHECK CONDITION`.
-///
-/// Повторы ограничены: UNIT ATTENTION и «becoming ready» лечатся TUR + один
-/// повтор, временная ошибка чтения/записи — один повтор, aborted — один повтор
-/// после Reset Recovery (его уже сделал транспорт). Неизвестная комбинация
-/// sense — отказ, а не бесконечный цикл.
 fn scsi_common(slot_id: u8, cdb: &[u8], data: &mut ScsiData<'_>) -> Result<usize, ScsiError> {
     let mut attempt = 0u8;
     loop {
@@ -138,8 +111,6 @@ fn scsi_common(slot_id: u8, cdb: &[u8], data: &mut ScsiData<'_>) -> Result<usize
                 match action {
                     SenseAction::Ok => {
                         // Команда сообщила Failed, но sense говорит NO SENSE: для
-                        // команды без данных это успех, для READ/WRITE — нет
-                        // (данные не пришли, и выдавать буфер за прочитанный нельзя).
                         if data.is_empty() {
                             return Ok(0);
                         }
@@ -182,9 +153,6 @@ pub fn scsi_write(slot_id: u8, cdb: &[u8], data: &[u8]) -> Result<usize, ScsiErr
 }
 
 /// Прочитать INQUIRY + READ CAPACITY(10) и проверить, что Phase 1 это умеет.
-///
-/// TUR здесь не формальность: флешка после вставки может ответить UNIT
-/// ATTENTION на первую команду, и `wait_ready` съедает его до INQUIRY.
 pub fn probe(slot_id: u8) -> Result<MscInfo, ScsiError> {
     wait_ready(slot_id)?;
     let mut inq = [0u8; 36];
@@ -346,7 +314,6 @@ impl MscDevice {
     }
 
     /// Отметить, что устройство ответило WRITE PROTECTED; используется и
-    /// sense-путём, и будущим uevent `read_only`.
     pub fn note_write_protected(&self) {
         self.read_only.store(true, Ordering::SeqCst);
     }
@@ -366,7 +333,6 @@ impl BlockDevice for MscDevice {
         }
         if buf.len() % 512 != 0 {
             // Усечение до сектора молча вернуло бы меньше байт, чем ext2 просил,
-            // и следующий слой интерпретировал бы это как конец файла.
             return Err(());
         }
         let end = block

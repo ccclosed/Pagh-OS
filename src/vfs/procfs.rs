@@ -1,39 +1,7 @@
 //! Синтетический `/proc` (контракт: `docs/procfs.md`).
-//!
-//! `/proc` — поддерево VFS, у файлов которого нет хранилища: их текст
-//! рендерится из состояния ядра при чтении. Существенные решения:
-//!
-//!   * **Ленивое содержимое на экземпляр.** При монтировании ничего не
-//!     рендерится. Узел создаётся `lookup()`/`open()` и рендерит текст на первом
-//!     `size()`/`read()`. Чтение со смещения 0 перерисовывает, поэтому
-//!     программа, опрашивающая `/proc/uptime` или `/proc/meminfo`, видит
-//!     актуальные значения, а многоблочный читатель одного файла держит один
-//!     рендер и не склеивает два разных (`docs/procfs.md` §3.2).
-//!   * **`size()` — длина рендера**, а не ноль, как в Linux: путь чтения этого
-//!     ядра выводит EOF из `size()` (`plan_read`), поэтому procfs-файл нулевого
-//!     размера читался бы как мгновенно пустой (DEVIATION-1).
 //!   * **Порядок локов — сначала состояние, потом узел.** Рендеринг
-//!     (`COMPAT_STATES`, PMM, планировщик) идёт до взятия спинлока узла; спинлок
-//!     узла никогда не держится через вызов `with_pid_compat`.
-//!   * **`/proc/self` невидим задаче без `CompatState`** (ядро-поток, boot
-//!     selftest): `lookup` возвращает `NotFound` → `ENOENT`, а не выдумывает
-//!     процесс (`docs/procfs.md` §5.5).
-//!   * **Неизвестные пути — `NotFound`**, wildcard'а нет. Числовой компонент
-//!     резолвится *только* когда pid зарегистрирован в `COMPAT_STATES`, поэтому
-//!     `/proc/<dead-pid>` — `ENOENT`; `/proc/self/fd`, `/proc/loadavg`,
-//!     `/proc/version` и т. п. ведут себя так же.
-//!
-//! Реализовано: `/proc/{cpuinfo,meminfo,uptime,stat,version,filesystems,loadavg,
-//! mounts,cgroup,mountinfo,limits}`; `/proc/sys/kernel/{ostype,osrelease,
-//! hostname}`; per-pid `/proc/<pid>/{status,stat,statm,cmdline,maps,limits,
-//! cgroup,mountinfo,fd/*,fdinfo/*,task/*}`; `/proc/self/*`; per-thread view
-//! `/proc/<pid>/task/` — по каталогу на каждый живой тред группы.
-//!
-//! Per-pid-файлы снимают состояние ЦЕЛИ (не читателя) под `COMPAT_STATES`,
 //! отпускают лок реестра и только потом форматируют текст. В этом смысл структур
-//! `*Snap` ниже: `COMPAT_STATES` — нереентерабельный спинлок, его нельзя держать
 //! через рендер (AGENTS.md, инвариант 4), а cpu-bound цель может параллельно
-//! менять свой `VmRegionSet`.
 
 use alloc::borrow::Cow;
 use alloc::format;
@@ -61,12 +29,10 @@ use super::{VfsError, VfsNode, VfsResult};
 const _: () = assert!(TICK_HZ == stat::USER_HZ);
 
 /// Настоящая версия крейта (единственный источник — `Cargo.toml`), то же
-/// значение `provision.rs` пишет в `/mnt/etc/pagh-release`.
 const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // `/proc/.../limits` рендерит строку на каждый Linux resource id; таблица
 // rlimit и syscall-слой обязаны совпадать по ширине, иначе `limits` тихо
-// потеряет или выдумает строку.
 const _: () = assert!(fmt::RLIMIT_COUNT == misc::RLIMIT_NLIMITS as usize);
 
 /// Корень поддерева `/proc`, готовый для `vfs::mount_at("/proc", …)`.
@@ -99,21 +65,17 @@ enum DirKind {
     /// `/proc/self/fdinfo` или `/proc/<pid>/fdinfo` с pid цели.
     FdInfoDir(u64),
     /// `/proc/self/task` или `/proc/<pid>/task` с id **группы тредов** (процесса,
-    /// чьи треды листаются), а не компонента пути, через который пришли: у
-    /// не-лидера `/proc/<tid>/task` — та же группа, что у лидера.
     TaskDir(u64),
 }
 
 struct ProcDir {
     /// `"proc"`, `"self"` или десятичный pid. Owned, потому что имя pid-каталога
-    /// динамическое (`VfsNode::name` возвращает `&str`).
     name: String,
     ino: u64,
     kind: DirKind,
 }
 
 /// Свежий узел `/proc/self` (дети пересоздаются на каждый lookup, чтобы каждый
-/// рендерился для спрашивающего процесса).
 fn self_dir() -> Arc<dyn VfsNode> {
     Arc::new(ProcDir {
         name: String::from("self"),
@@ -150,8 +112,6 @@ fn net_dir() -> Arc<dyn VfsNode> {
 }
 
 /// Свежий узел `/proc/<pid>`. Создаётся, только когда pid наблюдён живым;
-/// `lookup` перепроверяет это при каждом доступе к ребёнку, поэтому кэшированный
-/// каталог не переживёт свой процесс.
 fn pid_dir(pid: u64) -> Arc<dyn VfsNode> {
     Arc::new(ProcDir {
         name: format!("{}", pid),
@@ -161,12 +121,6 @@ fn pid_dir(pid: u64) -> Arc<dyn VfsNode> {
 }
 
 /// Свежий узел `/proc/<pid>/task`.
-///
-/// `tgid` — группа тредов, чьи задачи листает каталог. Она резолвится один раз из
-/// компонента пути, который использовал вызывающий (`pid_dir(pid)` хранит свой
-/// pid, а узел спрашивает у реестра `tgid` этого pid), поэтому
-/// `/proc/<tid>/task` у не-лидера листает его группу, а не пустой каталог с
-/// именем его tid.
 fn task_dir(tgid: u64) -> Arc<dyn VfsNode> {
     Arc::new(ProcDir {
         name: String::from("task"),
@@ -245,7 +199,6 @@ fn fd_dir(pid: u64) -> Arc<dyn VfsNode> {
 }
 
 /// `/proc/self/fdinfo` или `/proc/<pid>/fdinfo`: обычный файл на каждый
-/// открытый fd.
 fn fdinfo_dir(pid: u64) -> Arc<dyn VfsNode> {
     Arc::new(ProcDir {
         name: String::from("fdinfo"),
@@ -286,10 +239,7 @@ impl VfsNode for ProcDir {
         let mut out: Vec<Arc<dyn VfsNode>> = Vec::new();
         match self.kind {
             // `readdir` листает пространство имён, а не видимое в этот момент
-            // подмножество: `self` показывается даже вызывающему, который не
-            // может его резолвить (Linux так же поступает с исчезнувшим
             // pid-каталогом). Числовые pid — живой снимок: один короткий лок
-            // реестра.
             DirKind::Root => {
                 out.push(self_dir());
                 out.push(sys_dir());
@@ -333,16 +283,12 @@ impl VfsNode for ProcDir {
                 out.push(fd_dir(pid));
                 out.push(fdinfo_dir(pid));
                 // У каждой живой задачи есть каталог `task` (Linux): у
-                // не-лидера он листает всю группу тредов, а не только его самого.
                 if let Some(tgid) = compat::with_pid_compat(pid, |cs| cs.tgid) {
                     out.push(task_dir(tgid));
                 }
             }
             DirKind::TaskDir(tgid) => {
                 // По числовому каталогу на каждую живую задачу группы по
-                // возрастанию (реестр — `BTreeMap`). Каждая запись ЕСТЬ
-                // pid-каталог задачи, поэтому `/proc/<tgid>/task/<tid>` и
-                // `/proc/<tid>` — один VFS-объект.
                 for tid in compat::thread_group_pids(tgid) {
                     out.push(pid_dir(tid));
                 }
@@ -382,8 +328,6 @@ impl VfsNode for ProcDir {
                     return Ok(net_dir());
                 }
                 // Числовые компоненты — per-pid дерево. Именно проверка живости
-                // делает это пространством имён, а не wildcard'ом: мёртвый (или
-                // никогда не использованный) pid — ENOENT, не пустой файл.
                 if let Some(pid) = fmt::parse_pid_component(name) {
                     return if compat::compat_exists(pid) {
                         Ok(pid_dir(pid))
@@ -393,7 +337,6 @@ impl VfsNode for ProcDir {
                 }
                 if name == "partitions" {
                     // Живая таблица из DeviceManager, а не ProcKind из
-                    // статического списка: устройство может появиться позже.
                     return Ok(partitions_file());
                 }
                 fmt::proc_file(name).map(file_for).ok_or(VfsError::NotFound)
@@ -415,7 +358,6 @@ impl VfsNode for ProcDir {
                 }
                 if name == "task" {
                     // Собственная группа тредов читателя; у вызывающего без
-                    // `CompatState` нет тредов для описания (§5.5).
                     return if compat::current_has_compat() {
                         Ok(task_dir(compat::current_tgid()))
                     } else {
@@ -425,7 +367,6 @@ impl VfsNode for ProcDir {
                 let e = fmt::proc_self_file(name).ok_or(VfsError::NotFound)?;
                 if e.kind == ProcKind::SelfExe && current_exe().is_none() {
                     // Указывать не на что: образа нет (`readlink` в этом случае
-                    // отвечает ENOENT).
                     return Err(VfsError::NotFound);
                 }
                 Ok(file_for(e))
@@ -455,9 +396,6 @@ impl VfsNode for ProcDir {
                 }
                 if name == "task" {
                     // Резолвится через `tgid` цели, поэтому не-лидер получает
-                    // здесь всю свою группу тредов (Linux делает так же), а имя
-                    // каталога остаётся свойством группы, а не компонента пути,
-                    // через который пришли.
                     return match compat::with_pid_compat(pid, |cs| cs.tgid) {
                         Some(tgid) => Ok(task_dir(tgid)),
                         None => Err(VfsError::NotFound),
@@ -469,17 +407,12 @@ impl VfsNode for ProcDir {
             }
             DirKind::TaskDir(tgid) => {
                 // Числовой компонент резолвится, только когда pid — ЖИВАЯ задача
-                // ЭТОЙ группы тредов; зарегистрированная задача другого процесса,
-                // мёртвый pid и нечисловое имя — ENOENT. Проверка живости и
-                // членства держит каталог пространством имён, а не wildcard'ом
-                // (`docs/procfs.md` §5.6).
                 let tid = fmt::parse_pid_component(name).ok_or(VfsError::NotFound)?;
                 let actual = compat::with_pid_compat(tid, |cs| cs.tgid);
                 if actual != Some(tgid) {
                     return Err(VfsError::NotFound);
                 }
                 // Тот же VFS-объект, что `/proc/<tid>`: одна задача, один inode,
-                // один набор файлов (`docs/procfs.md` §13).
                 Ok(pid_dir(tid))
             }
             DirKind::FdDir(pid) => {
@@ -534,7 +467,6 @@ fn pid_file(pid: u64, e: fmt::ProcPidEntry) -> Arc<dyn VfsNode> {
 }
 
 /// `/proc/<pid>/fdinfo/<fd>`: текстовый узел создаётся только для живого pid и
-/// открытого дескриптора (вызывающий уже проверил оба).
 fn fdinfo_file(pid: u64, fd: u32) -> Arc<dyn VfsNode> {
     Arc::new(ProcFile {
         name: Cow::Owned(alloc::format!("{fd}")),
@@ -552,7 +484,6 @@ fn current_exe() -> Option<String> {
 }
 
 /// `/proc/partitions`: отдельный узел, потому что таблица рендерится из
-/// `DeviceManager`, а не из статического списка `PROC_FILES`.
 fn partitions_file() -> Arc<dyn VfsNode> {
     Arc::new(ProcFile {
         name: Cow::Borrowed("partitions"),
@@ -565,8 +496,6 @@ fn partitions_file() -> Arc<dyn VfsNode> {
 }
 
 /// Синтетический minor для `/proc/partitions`: `16*N + M` (`M=0` — целое
-/// устройство, `M` — номер раздела). Возвращает `(N, minor)`; имя без цифр
-/// после `usb` (например `usbx`) не должно паниковать.
 fn usb_minor(name: &str) -> (u32, u32) {
     let rest = name.strip_prefix("usb").unwrap_or(name);
     let digits: alloc::string::String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -586,18 +515,15 @@ struct ProcFile {
     ino: u64,
     kind: ProcKind,
     /// Цель узла `ProcKind::Pid*`/`FdInfo`; у `Self*`/статических видов не
-    /// используется.
     pid: u64,
     /// Дескриптор узла `ProcKind::FdInfo` (0 для остальных видов).
     fd: u32,
     /// Рендер текущего прохода чтения. Заполняется по требованию; чтение со
-    /// смещения 0 его обновляет (см. документацию модуля).
     buf: Spinlock<Option<Vec<u8>>>,
 }
 
 impl ProcFile {
     /// Рендерит текущий текст файла. Вызывается **без** спинлока узла и сам его
-    /// не берёт, поэтому может свободно обращаться к состоянию ядра.
     fn render(&self) -> Vec<u8> {
         match self.kind {
             ProcKind::CpuInfo => fmt::format_cpuinfo(&[cpuid::read()]),
@@ -607,9 +533,6 @@ impl ProcFile {
             }),
             ProcKind::Uptime => fmt::format_uptime(scheduler::ticks(), TICK_HZ),
             // Только счётчики: ни чтения wall-clock, ни арифметики в рендерере
-            // (`docs/procfs.md` §4.8). `procs_blocked` — честный ноль: у этого
-            // планировщика нет состояния blocked (блокирующие ожидания уступают
-            // и остаются runnable), считать нечего.
             ProcKind::Stat => {
                 let cpu = stat::cpu_ticks();
                 fmt::format_stat(&fmt::StatInputs {
@@ -679,8 +602,6 @@ impl ProcFile {
                 fmt::format_mounts(&refs)
             }
             // Сетевые счётчики — живой снимок канала; канала нет — только две
-            // шапки (Linux так же печатает таблицу без интерфейсов). Формат и
-            // ширины колонок живут в чистом форматтере.
             ProcKind::Partitions => {
                 let names: Vec<(alloc::string::String, u64)> = crate::drivers::list_blocks()
                     .into_iter()
@@ -733,7 +654,6 @@ impl ProcFile {
 
     /// `/proc/<pid>/cmdline` — снимок argv, который `CompatState` уже держит в
     /// Linux-форме с разделителями NUL (`format_cmdline`). Копируем под локом
-    /// реестра, ничего не форматируя.
     fn render_cmdline(&self, pid: u64) -> Vec<u8> {
         compat::with_pid_compat(pid, |cs| cs.cmdline.clone()).unwrap_or_default()
     }
@@ -741,7 +661,6 @@ impl ProcFile {
     fn render_status(&self, pid: u64) -> Vec<u8> {
         let Some(s) = compat::with_pid_compat(pid, |cs| StatusSnap::from(cs)) else {
             // Цель завершилась между lookup и рендером: пустой файл — единственный
-            // честный ответ VFS-узла (сам путь уже исчез).
             return Vec::new();
         };
         // Threads = целевой тред плюс все другие треды его группы. Запрашивается
@@ -808,11 +727,6 @@ impl ProcFile {
     }
 
     /// `/proc/<pid>/limits`: эффективная пара `(soft, hard)` цели для каждого
-    /// Linux resource id. Побеждает per-process override из `prlimit64`/
-    /// `setrlimit`; иначе отдаётся дефолт ядра (`misc::default_rlimit`) — ровно
-    /// то, что `getrlimit(2)` вернёт для этой цели. Ресурсы, которые ядро не
-    /// моделирует, дают `RLIM_INFINITY` и рендерятся как `unlimited`, а не
-    /// выдуманным числом.
     fn render_limits(&self, pid: u64) -> Vec<u8> {
         let Some(values) = compat::with_pid_compat(pid, |cs| {
             let mut values = [(fmt::RLIM_INFINITY, fmt::RLIM_INFINITY); fmt::RLIMIT_COUNT];
@@ -832,8 +746,6 @@ impl ProcFile {
 
     /// `/proc/<pid>/fdinfo/<fd>`: снимает реальные position, flags, mount и
     /// inode дескриптора под локом реестра, затем форматирует после его
-    /// освобождения. `mnt_id`/`ino` остаются 0 у объектов без VFS-монтирования/
-    /// inode.
     fn render_fdinfo(&self, pid: u64, fd: u32) -> Vec<u8> {
         let Some(s) = compat::with_pid_compat(pid, |cs| FdInfoSnap::from(cs, fd)).flatten() else {
             return Vec::new();
@@ -842,7 +754,6 @@ impl ProcFile {
         let ino = match &s.node {
             Some(node) => crate::arch::x86_64::linux::io_sys::node_ino(node),
             // Дескриптор каталога хранит только путь; резолвим его вне лока
-            // реестра, чтобы показать настоящий inode каталога.
             None => s
                 .path
                 .as_deref()
@@ -864,7 +775,6 @@ struct FdInfoSnap {
     pos: u64,
     flags: u64,
     /// Абсолютный VFS-путь для дескриптора `File`/`Dir`; `None` для stdio,
-    /// пайпов, сокетов и прочих анонимных объектов.
     path: Option<String>,
     /// VFS-узел за дескриптором `File` (клонируется, чтобы `fs_ino()`
     /// выполнился после освобождения лока реестра).
@@ -882,9 +792,6 @@ impl FdInfoSnap {
                 node: Some(Arc::clone(node)),
             }),
             // Единственная позиция дескриптора каталога в этом ядре — курсор
-            // детей `getdents64` (`lseek(SEEK_SET)` ставит ровно этот индекс),
-            // поэтому отдаём его как `pos`, не выдумывая байтовое смещение, как
-            // в Linux.
             OpenObject::Dir { path, index, .. } => Some(FdInfoSnap {
                 pos: *index as u64,
                 flags,
@@ -902,10 +809,6 @@ impl FdInfoSnap {
 }
 
 /// Отображает путь VFS ядра в id, который назначает `/proc/*/mountinfo`:
-/// 1-based индекс самой длинной подходящей точки монтирования в отсортированном
-/// [`super::mount_snapshot`]. Таблица и порядок те же, поэтому `mnt_id` файла и
-/// соответствующая строка mountinfo согласованы. Пути `memfd` нигде не
-/// смонтированы и дают 0.
 fn mount_id_for_path(path: &str) -> u64 {
     if path.starts_with("/memfd:") {
         return 0;
@@ -926,8 +829,6 @@ fn mount_id_for_path(path: &str) -> u64 {
 }
 
 /// Запаркована ли целевая задача stop-сигналом? Для `/proc` это ядро различает
-/// ровно два наблюдаемых состояния: `R` (running/ready) и `T` (stopped;
-/// `scheduler::STOPPED_TASKS`). Спящие задачи не моделируются.
 fn pid_state(pid: u64) -> u8 {
     if scheduler::is_stopped(pid) {
         b'T'
@@ -966,7 +867,6 @@ impl StatusSnap {
         let name = fmt::task_name(&cs.exe_path, argv0);
 
         // Маски диспозиций: `SIG_IGN` для игнорируемых сигналов, «установлен
-        // обработчик» для всего, что не default и не ignore.
         let mut sig_ign = 0u64;
         let mut sig_cgt = 0u64;
         for (i, action) in cs.sig.lock().handlers.iter().enumerate() {
@@ -990,8 +890,6 @@ impl StatusSnap {
             sig_ign,
             sig_cgt,
             // Четыре колонки Uid/Gid в Linux — real, effective, saved и
-            // filesystem. В pagh нет отдельных fsuid/fsgid, поэтому последняя
-            // колонка повторяет effective id.
             uids: [cs.creds.uid, cs.creds.euid, cs.creds.suid, cs.creds.euid],
             gids: [cs.creds.gid, cs.creds.egid, cs.creds.sgid, cs.creds.egid],
             vm,
@@ -1036,9 +934,6 @@ impl MapsSnap {
 /// Рендерит снимок `/proc/<pid>/maps` (общий для `self` и pid-узлов).
 fn maps_text(s: &MapsSnap) -> Vec<u8> {
     // Строки file-backed несут настоящие `st_dev`/`st_ino`, которые `stat(2)`
-    // отдаёт для того же VFS-узла, а file-backed `mmap` ещё и pathname и file
-    // offset (`docs/procfs.md` §14). Узел без VFS-идентичности сохраняет честный
-    // `00:00 0`.
     let mut regions: Vec<fmt::MapsRegion> = Vec::new();
     let (image_dev, image_ino) = file_identity(s.image_ino);
     for seg in &s.image_segments {
@@ -1117,7 +1012,6 @@ fn vfs_dev() -> u64 {
 }
 
 /// `(dev, ino)` для file-backed-региона: настоящая идентичность `stat(2)`, если
-/// у узла она есть, иначе честный сентинел `00:00 0`.
 fn file_identity(ino: u64) -> (u64, u64) {
     if ino == 0 {
         (0, 0)
@@ -1171,10 +1065,6 @@ fn image_kb(image: &[LoadSegment], interp: &[LoadSegment]) -> (u64, u64) {
 }
 
 /// Снимает учёт Vm* цели и текущий break под одним локом `vm`.
-///
-/// `size` = образ + heap + stack + анонимные маппинги; `rss` считает только
-/// заранее выделенные части (образ + stack) — ровно как сообщает
-/// `/proc/self/status` (`docs/procfs.md` §4.5.1, DEVIATION-5).
 fn vm_kb(cs: &CompatState) -> (fmt::VmKb, u64) {
     let guard = cs.vm.lock();
     let heap_lo = page_down(guard.initial_brk);
@@ -1235,8 +1125,6 @@ impl VfsNode for ProcFile {
 
     fn size(&self) -> u64 {
         // Рендерится при первом обращении; дальше буфер сессии
-        // переиспользуется, чтобы `size()` и `read()` в одном syscall были
-        // согласованы.
         if self.buf.lock().is_none() {
             self.refresh();
         }
@@ -1250,7 +1138,6 @@ impl VfsNode for ProcFile {
     fn read(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         if self.kind == ProcKind::SelfExe {
             // У симлинка нет читаемого содержимого; `open` вместо этого
-            // следует по нему.
             return Err(VfsError::NotSupported);
         }
         if offset == 0 {
@@ -1275,7 +1162,6 @@ impl VfsNode for ProcFile {
     }
 
     // write/truncate/create/remove остаются дефолтами трейта (`NotSupported`):
-    // syscall-слой отображает это в `EACCES` для read-only синтетического файла.
     fn readdir(&self) -> VfsResult<Vec<Arc<dyn VfsNode>>> {
         Err(VfsError::NotSupported)
     }

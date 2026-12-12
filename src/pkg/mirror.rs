@@ -1,44 +1,17 @@
 //! Чистый разбор host-аргумента `ppkg setmirror`.
-//!
-//! `setmirror` принимает необязательный префикс URL-схемы у хоста, чтобы
-//! пользователь выбирал транспорт на месте, например:
-//!
-//! ```text
-//! apt setmirror https://deb.debian.org /debian   # TLS (HTTPS, порт 443)
-//! apt setmirror http://deb.debian.org  /debian   # cleartext (HTTP, порт 80)
-//! apt setmirror deb.debian.org         /debian   # оставить транспорт как есть
-//! ```
-//!
-//! Модуль только `core` и самодостаточен (без зависимостей ядра и глобалов), так
-//! что тот же исходник проверяется host property-тестами (`#[path]`-include) и
-//! компилируется в ядро — как `http`/`dns`/`deb`.
 
 /// The parsed result of a mirror host argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirrorSpec<'a> {
     /// The bare host (DNS name or IPv4 literal), with any scheme prefix, any
-    /// `:port`, and any trailing `/path` removed. The path, if any, belongs in the
-    /// separate `base` argument.
     pub host: &'a str,
     /// `Some(true)` if an `https://` scheme was given, `Some(false)` for
-    /// `http://`, `None` if no scheme prefix was present (caller keeps the current
-    /// transport setting).
     pub tls: Option<bool>,
     /// `Some(port)` if an explicit `:port` followed the host (e.g.
-    /// `http://10.0.2.2:8000`), `None` otherwise (caller keeps the scheme-default
-    /// or current port).
     pub port: Option<u16>,
 }
 
 /// Parse a mirror host argument that may carry an `http://` / `https://` prefix
-/// and an optional `:port`.
-///
-/// Scheme matching is ASCII case-insensitive. After any scheme is stripped, the
-/// host is everything up to (but not including) the first `/`; any trailing path
-/// is dropped (it should be supplied via the `base` argument instead). Within
-/// that host token, a trailing `:<digits>` that parses as a `u16` is taken as the
-/// port and removed from the host; a `:` not followed by a valid port number is
-/// left as part of the host and yields `port = None`.
 pub fn parse_mirror_arg(arg: &str) -> MirrorSpec<'_> {
     let (tls, rest) = if let Some(r) = strip_prefix_ci(arg, "https://") {
         (Some(true), r)
@@ -67,9 +40,7 @@ pub fn parse_mirror_arg(arg: &str) -> MirrorSpec<'_> {
 }
 
 /// ASCII case-insensitive prefix strip. Returns the remainder after `prefix` when
-/// `s` starts with it (ignoring ASCII case), else `None`. Operates on bytes to
 /// avoid any UTF-8 boundary panic; `prefix` is always an ASCII scheme here, so the
-/// split index is a valid `str` boundary on a match.
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let pb = prefix.as_bytes();
     let sb = s.as_bytes();

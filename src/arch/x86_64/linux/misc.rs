@@ -1,15 +1,4 @@
 //! Эффектные misc-обработчики syscall'ов Linux:
-//! `getpid`/`uname`/`arch_prctl`/`set_tid_address`/`clock_gettime`/`getrandom`/
-//! `exit`/`exit_group`.
-//!
-//! Модуль **только для ядра** (не включается в `host-tests` через `#[path]`),
-//! поэтому свободно использует планировщик, per-process [`CompatState`], MSR
-//! FS-base и фасад логирования ядра. Переиспользует чистые планировщики
-//! [`super::rand_clock`] (`getrandom_plan`/`ticks_to_timespec`) и
-//! диагностические хелперы [`super::diag`] (`exit_code_byte`).
-//!
-//! Каждый пользовательский указатель проверяется через единую точку
-//! [`super::check_user_ptr`] до разыменования.
 #![allow(dead_code)]
 
 use x86_64::registers::model_specific::FsBase;
@@ -27,14 +16,11 @@ use super::timeconv::{encode_timeval, Timeval};
 use super::{check_user_ptr, check_user_ptr_writable};
 
 /// Частота тика периодического таймера LAPIC (см. `arch::x86_64::apic`).
-/// Передаётся чистому [`ticks_to_timespec`], чтобы `clock_gettime` сообщал
-/// близкое к стенному время из счётчика тиков планировщика.
 use crate::arch::x86_64::apic::TICK_HZ;
 
 /// Подфункция `arch_prctl`: записать регистр `FS.base`.
 const ARCH_SET_FS: u64 = 0x1002;
 /// Подфункция `arch_prctl`: прочитать регистр `FS.base` в пользовательский
-/// `u64`.
 const ARCH_GET_FS: u64 = 0x1003;
 
 /// `getpid` (39): вернуть pid вызывающего процесса.
@@ -63,15 +49,6 @@ fn field(s: &str) -> [u8; 65] {
 }
 
 /// `uname` (63): заполнить пользовательский `struct utsname` фиксированными
-/// строками идентификации и вернуть 0 (R2.11).
-///
-/// `sysname` — `Linux`, и это осознанный выбор совместимости, а не имя ОС:
-/// Linux-бинарники, configure-скрипты и `config.guess` опрашивают UTS-sysname,
-/// чтобы включить Linux-ветку ABI; Pagh — самостоятельная ОС с Linux-
-/// совместимым syscall ABI, поэтому identity ОС живёт в `/etc/os-release`
-/// (`NAME="Pagh-OS"`, `ID=pagh`), а `/proc/sys/kernel/ostype` отвечает `Pagh`.
-/// Модель и обоснование — `docs/os-identity.md`; константы — в
-/// [`crate::os_identity`], чтобы документация и код не расходились.
 pub fn sys_uname(buf: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(buf, core::mem::size_of::<Utsname>() as u64)?;
     let uts = Utsname {
@@ -97,15 +74,12 @@ pub fn sys_uname(buf: u64) -> Result<u64, Errno> {
 }
 
 /// `arch_prctl` (158): `ARCH_SET_FS` задаёт `FS.base` вызывающего процесса (и
-/// запоминает его в [`CompatState`]) и возвращает 0 (R2.9); `ARCH_GET_FS` пишет
-/// запомненную базу в пользовательский указатель. Прочие подфункции — `EINVAL`.
 pub fn sys_arch_prctl(code: u64, addr: u64) -> Result<u64, Errno> {
     match code {
         ARCH_SET_FS => {
             // Задать архитектурный FS.base выполняющегося потока...
             FsBase::write(VirtAddr::new(addr));
             // ...и запомнить его в compat-состоянии процесса, чтобы он жил в
-            // per-process модели (R2.9).
             compat::with_current_compat(|cs| cs.fs_base = addr);
             Ok(0)
         }
@@ -123,10 +97,8 @@ pub fn sys_arch_prctl(code: u64, addr: u64) -> Result<u64, Errno> {
 }
 
 /// `set_tid_address` (218): вернуть tid вызывающего потока (R2.10). Переданный
-/// `clear_child_tid` принимается, но не используется (сноса потоков здесь нет).
 pub fn sys_set_tid_address(tidptr: u64) -> Result<u64, Errno> {
     // clear_child_tid ядро очищает при выходе потока, поэтому это out-указатель:
-    // read-only страница дала бы store из kill/exit-пути.
     if tidptr != 0 {
         check_user_ptr_writable(tidptr, 4)?;
     }
@@ -139,16 +111,10 @@ pub fn sys_set_tid_address(tidptr: u64) -> Result<u64, Errno> {
 }
 
 /// `clock_gettime` (228): заполнить пользовательский `struct timespec` из
-/// счётчика тиков ядра для `CLOCK_MONOTONIC`/`CLOCK_REALTIME` и вернуть 0
-/// (R2.13); `EINVAL` для неподдерживаемого id часов, оставляя буфер неизменным
-/// (R2.16).
 pub fn sys_clock_gettime(clock_id: u64, tsptr: u64) -> Result<u64, Errno> {
     // Проверить id часов ДО касания буфера пользователя, чтобы
-    // неподдерживаемый id оставил его неизменным (R2.16).
     let mut ts = ticks_to_timespec(scheduler::ticks(), clock_id as u32, TICK_HZ)?;
     // CLOCK_REALTIME — стенные часы: целые секунды берём с CMOS RTC, а
-    // производные от тиков наносекунды оставляем. CLOCK_MONOTONIC остаётся на
-    // тиках.
     if clock_id as u32 == CLOCK_REALTIME || clock_id as u32 == 5 {
         // 5 = CLOCK_REALTIME_COARSE — те же стенные часы, ниже точность.
         ts.tv_sec = rtc::now_unix() as i64;
@@ -168,8 +134,6 @@ pub fn sys_clock_gettime(clock_id: u64, tsptr: u64) -> Result<u64, Errno> {
 }
 
 /// `getrandom` (318): заполнить пользовательский буфер из аппаратного API
-/// энтропии. Падает с `EAGAIN`, а не молча возвращает предсказуемые байты на
-/// основе времени, когда RDSEED/RDRAND недоступны.
 pub fn sys_getrandom(buf: u64, count: u64, _flags: u64) -> Result<u64, Errno> {
     let n = getrandom_plan(count, count)?;
     if n == 0 {
@@ -182,25 +146,8 @@ pub fn sys_getrandom(buf: u64, count: u64, _flags: u64) -> Result<u64, Errno> {
 }
 
 /// Построить ELF-блок `AT_RANDOM`. Предпочтительна аппаратная энтропия
-/// (RDSEED/RDRAND). Когда платформа не даёт ни одной, блок выводится из
-/// **смешанного boot-seed** ([`crate::security::entropy::mixed_fill`]):
-/// несколько независимых источников времени загрузки, свёрнутых через SHA-256,
-/// плюс счётчик на вызов и наблюдаемые входы.
-///
 /// ПОЧЕМУ НЕ FALLBACK-PRNG: прежняя реализация смешивала тиковые часы, RTC, pid и
-/// фиксированную константу (аппаратный терм — `secure_u64().unwrap_or(0)` — на
-/// этом пути необходимо нулевой, а свободно бегущего счётчика не было) через
-/// 64-битный xorshift. Это *линейный* поток по наблюдаемым или угадываемым
-/// значениям, поэтому ключ stack-canary/pointer-mangling каждой программы был
-/// предсказуем при отсутствии RDSEED/RDRAND, и даже ненулевой блок не
 /// гарантировался (ноль достижим для отдельных значений тика). Boot-seed из этих
-/// наблюдаемых не выводится, а деградация сообщается один раз при загрузке
-/// (`stage=degraded` в предупреждении энтропии), а не молча. `sys_getrandom`
-/// по-прежнему отказывает с `EAGAIN`; эти байты он не отдаёт никогда.
-///
-/// Никогда не паникует и не отказывает: glibc читает `AT_RANDOM` безусловно при
-/// старте процесса, поэтому отказ произвести его означал бы отказ запускать
-/// процесс.
 pub fn random_bytes_16() -> [u8; 16] {
     let mut out = [0u8; 16];
     if crate::security::entropy::fill(&mut out).is_ok() {
@@ -211,9 +158,6 @@ pub fn random_bytes_16() -> [u8; 16] {
 }
 
 /// `exit` (60) / `exit_group` (231): записать нормализованный код выхода
-/// (младший байт, R12.3), залогировать pid + код (R12.3/R12.5), затем завершить
-/// только вызывающий процесс и навсегда уступить планировщику (R7.2). Не
-/// возвращается.
 pub fn sys_exit(code: u64) -> ! {
     super::process_sys::cleanup_current_thread_exit();
     let byte = exit_code_byte(code);
@@ -245,25 +189,10 @@ pub fn sys_exit_group(code: u64) -> ! {
 }
 
 /// `tgkill` (234): послать сигнал потоку ГРУППЫ ПОТОКОВ вызывающего.
-/// Семантика:
-///   * при установленном пользовательском обработчике для `sig` (через
-///     `rt_sigaction`): сигнал ставится ожидающим и доставляется в точке возврата
-///     этого syscall'а ([`super::signal::deliver_one_pending_syscall`]) — так
-///     self-сигналы в стиле `raise()`/`abort()` запускают обработчик раньше всего
-///     остального;
-///   * без обработчика и с фатальным по умолчанию `sig`: завершить группу
-///     потоков с `128 + sig` (поведение сохранено: `ENOSYS` здесь заставлял
-///     `abort()` из glibc проваливаться в ring-3 `hlt`, что проявлялось ложным
-///     #GP после каждого «Fatal Python error»);
-///   * без обработчика и с нефатальным `sig`: принять и игнорировать
-///     (`SIGCHLD`, `SIGCONT`, `SIGWINCH`, ... не должны самоуничтожаться).
 pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
     // ВСЕ ТРИ аргумента — C `int`: усечь каждый до 32 бит и расширить знаково до
-    // любых действий. `sig` ещё и индексирует таблицу диспозиций по `sig - 1`,
     // поэтому «отрицательный» сигнал (0xFFFF_FFFF как `int`) переполнил бы индекс
     // вниз и паниковал ядро (`panic = "abort"` → машина умирает от недоверенного
-    // аргумента syscall) — проверка общая `kill::kill_sig_valid`, одна
-    // реализация на всё семейство.
     let sig = super::kill::decode_sig(sig);
     let tgid = super::kill::decode_pid(tgid);
     let tid = super::kill::decode_pid(tid);
@@ -271,12 +200,6 @@ pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // ESRCH: `tgkill` адресует ПАРУ (tgid, tid), и `do_tkill` в Linux отвергает
-    // её, если поток не существует ИЛИ не принадлежит этой группе
-    // (`task_tgid_vnr(p) != tgid` → ESRCH). Без этого `tgkill(self, 999999, 0)`
-    // «успешно» действовал на несуществующий thread id. Несуществующий `tgid`
-    // тоже не совпадёт и попадёт сюда; id группы остаётся валидным, пока жив
-    // ХОТЬ ОДИН её поток, даже после выхода лидера (реестр держит `tgid` на
-    // поток).
     if tid <= 0 {
         return Err(Errno::ESRCH);
     }
@@ -288,8 +211,6 @@ pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
         return Err(Errno::ESRCH);
     }
     // То же правило прав, что у kill(2), применённое к адресованному потоку
-    // (`do_tkill` в Linux вызывает `check_kill_permission` до доставки, включая
-    // пробу существования `sig == 0`).
     if let Some(target) = compat::creds_of(tid) {
         if !super::kill::kill_permits(compat::current_creds().euid, target.uid, target.euid) {
             return Err(Errno::EPERM);
@@ -301,14 +222,10 @@ pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
     }
     let sig = sig as u64;
     // Таблица диспозиций общая для всей группы потоков (CLONE_THREAD делит её),
-    // поэтому спросить действие ВЫЗЫВАЮЩЕГО — то же, что спросить адресованный
-    // поток, когда они в одной группе; для чужого потока поиск ниже просто не
-    // найдёт обработчика, и применяется действие по умолчанию.
     let has_handler = if tid == scheduler::current_pid() {
         super::signal::current_has_handler(sig)
     } else {
         // Чужая цель: решает её собственная таблица. `None` (нет compat-состояния)
-        // здесь невозможен — проверка пары выше доказала существование.
         Some(super::signal::has_handler_for(tid, sig))
     };
     match has_handler {
@@ -320,12 +237,10 @@ pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
             if crate::arch::x86_64::linux::signal_frame::default_is_fatal(sig) {
                 if tid == scheduler::current_pid() {
                     // Поведение сохранено: фатальный self-сигнал (`abort()` из
-                    // glibc) завершает группу потоков вызывающего отсюда.
                     crate::info!("[linux] tgkill: fatal signal {} to self - exiting", sig);
                     sys_exit_group(128 + sig)
                 } else {
                     // Фатальный сигнал, нацеленный на другой поток, обязан убить
-                    // ТУ группу, а не группу вызывающего.
                     crate::info!(
                         "[linux] tgkill: fatal signal {} to tid={} - terminating its group",
                         sig,
@@ -344,10 +259,6 @@ pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
 }
 
 // ─────────────── идентичность / информация / время / сон / планирование / сигналы ───────────────
-// Креденшелы живут в `CompatState` и по умолчанию root для каждого запущенного
-// ядром процесса, поэтому шелл и существующий userland сохраняют прежнее
-// поведение, а семейство `setuid` может создать настоящий не-root процесс для
-// тестов.
 
 /// Микросекунд в секунде.
 const USEC_PER_SEC: u64 = 1_000_000;
@@ -355,7 +266,6 @@ const USEC_PER_SEC: u64 = 1_000_000;
 const NS_PER_TICK: u64 = 1_000_000_000 / TICK_HZ;
 
 /// Усечь регистр syscall до `uid_t`/`gid_t` (`u32`). Старшая половина 64-битного
-/// регистра несёт то, что оставил кодогенератор вызывающего; Linux усекает
 /// C-аргумент, и мы обязаны так же.
 #[inline]
 fn id_arg(raw: u64) -> u32 {
@@ -363,7 +273,6 @@ fn id_arg(raw: u64) -> u32 {
 }
 
 /// Декодировать аргумент `uid_t`/`gid_t`, где `(u32)-1` означает «не менять»
-/// (соглашение `setreuid`/`setresuid`).
 #[inline]
 fn optional_id_arg(raw: u64) -> Option<u32> {
     let v = raw as u32;
@@ -386,8 +295,6 @@ fn put_u32(ptr: u64, value: u32) -> Result<(), Errno> {
 }
 
 /// Заменить креденшелы текущего процесса, отображая «нет compat-состояния» в
-/// `EPERM` — у нативной задачи нет видимой пользователю идентичности для
-/// смены.
 fn commit_creds(next: Creds) -> Result<u64, Errno> {
     if compat::set_current_creds(next) {
         Ok(0)
@@ -417,10 +324,6 @@ pub fn sys_getegid() -> Result<u64, Errno> {
 }
 
 /// `getresuid` (118): записать `(ruid, euid, suid)` в три пользовательских
-/// указателя.
-///
-/// Все три указателя обязательны (Linux даёт `EFAULT` на плохой), и все
-/// проверяются до первой записи, поэтому частичный результат ненаблюдаем.
 pub fn sys_getresuid(ruid: u64, euid: u64, suid: u64) -> Result<u64, Errno> {
     let c = compat::current_creds();
     check_user_ptr_writable(ruid, 4)?;
@@ -433,7 +336,6 @@ pub fn sys_getresuid(ruid: u64, euid: u64, suid: u64) -> Result<u64, Errno> {
 }
 
 /// `getresgid` (120): записать `(rgid, egid, sgid)` в три пользовательских
-/// указателя.
 pub fn sys_getresgid(rgid: u64, egid: u64, sgid: u64) -> Result<u64, Errno> {
     let c = compat::current_creds();
     check_user_ptr_writable(rgid, 4)?;
@@ -508,11 +410,7 @@ pub fn sys_setresgid(gid: u64, egid: u64, sgid: u64) -> Result<u64, Errno> {
 }
 
 /// `getgroups` (115): записать дополнительные группы в пользовательский массив.
-///
 /// Контракт Linux: `size == 0` — вернуть число групп и не трогать `list`;
-/// `size < ngroups` — `EINVAL`; иначе записать ровно `ngroups` gid'ов (не `size`)
-/// и вернуть их число. `list` проверяется на запись до первой записи, поэтому
-/// частичный результат при плохом указателе ненаблюдаем.
 pub fn sys_getgroups(size: u64, list: u64) -> Result<u64, Errno> {
     let creds = compat::current_creds();
     let groups = creds.groups();
@@ -536,12 +434,6 @@ pub fn sys_getgroups(size: u64, list: u64) -> Result<u64, Errno> {
 }
 
 /// `setgroups` (116): заменить дополнительные группы процесса.
-///
-/// Порядок проверок как в Linux: сначала привилегия (`CAP_SETGID` сведён к
-/// `euid == 0`) → `EPERM`, затем предел `NGROUPS_MAX` (pagh:
-/// [`super::cred::GROUPS_CAP`] = 32) → `EINVAL`, затем чтение массива
-/// (`EFAULT`). `size == 0` разрешён и очищает набор, `list` при этом не читается.
-/// Число gid'а не ограничивается: gid 0 разрешён, как и в Linux с `CAP_SETGID`.
 pub fn sys_setgroups(size: u64, list: u64) -> Result<u64, Errno> {
     let creds = compat::current_creds();
     if !creds.is_root() {
@@ -573,15 +465,12 @@ pub fn sys_getppid() -> Result<u64, Errno> {
 }
 
 /// `gettid` (186): вернуть tid вызывающего потока (R2.10), откатываясь к pid для
-/// контекста без compat-состояния.
 pub fn sys_gettid() -> Result<u64, Errno> {
     let tid = compat::with_current_compat(|cs| cs.tid).unwrap_or_else(scheduler::current_pid);
     Ok(tid)
 }
 
 /// `gettimeofday` (96): заполнить пользовательский `struct timeval` стенным
-/// временем (целые секунды с CMOS RTC, дробные микросекунды с тиковых часов) и
-/// вернуть 0. Указатель таймзоны принимается и игнорируется.
 pub fn sys_gettimeofday(tvptr: u64, _tzptr: u64) -> Result<u64, Errno> {
     if tvptr == 0 {
         return Ok(0);
@@ -604,7 +493,6 @@ pub fn sys_gettimeofday(tvptr: u64, _tzptr: u64) -> Result<u64, Errno> {
 }
 
 /// `time` (201): вернуть стенные секунды, заодно записав их в необязательный
-/// пользовательский указатель `time_t`, когда он не NULL.
 pub fn sys_time(tptr: u64) -> Result<u64, Errno> {
     let secs = rtc::now_unix();
     if tptr != 0 {
@@ -618,8 +506,6 @@ pub fn sys_time(tptr: u64) -> Result<u64, Errno> {
 }
 
 /// Преобразовать длительность `(sec, nsec)` в число тиков при [`TICK_HZ`] с
-/// округлением вверх, чтобы любая ненулевая длительность спала хотя бы один тик.
-/// Везде saturating.
 pub(super) fn duration_to_ticks(sec: i64, nsec: i64) -> u64 {
     if sec <= 0 && nsec <= 0 {
         return 0;
@@ -639,7 +525,6 @@ pub(super) fn duration_to_ticks(sec: i64, nsec: i64) -> u64 {
 }
 
 /// Прочитать `struct timespec` (два i64) из проверенного пользовательского
-/// указателя.
 fn read_timespec(ptr: u64) -> Result<(i64, i64), Errno> {
     check_user_ptr(ptr, 16)?;
     // SAFETY: 16 байт по `ptr` проверены выше.
@@ -652,24 +537,17 @@ fn read_timespec(ptr: u64) -> Result<(i64, i64), Errno> {
 }
 
 /// `nanosleep` (35): спать запрошенную `struct timespec` длительность по счётчику
-/// тиков планировщика, вернуть 0. Указатель остатка игнорируется (в этой модели
-/// сон не прерывается сигналами).
 pub fn sys_nanosleep(req: u64, _rem: u64) -> Result<u64, Errno> {
     let (sec, nsec) = read_timespec(req)?;
     let ticks = duration_to_ticks(sec, nsec);
     if ticks > 0 && !sleep_interruptible(ticks) {
         // Доставимый сигнал толкнул сон; эпилог диспетчеризации доставит его
-        // сразу после возврата из обработчика. (`rem` остаётся незаписанным —
-        // эта минимальная модель его никогда не заполняла.)
         return Err(Errno::EINTR);
     }
     Ok(0)
 }
 
 /// `clock_nanosleep` (230): относительный сон относительно запрошенных часов.
-/// Абсолютный сон (`TIMER_ABSTIME`) и id часов в этой минимальной модели
-/// игнорируются; спит запрошенную относительную длительность, как `nanosleep`, и
-/// возвращает 0. Прерывается доставимым сигналом (`-EINTR`), как `nanosleep`.
 pub fn sys_clock_nanosleep(_clock_id: u64, _flags: u64, req: u64, _rem: u64) -> Result<u64, Errno> {
     let (sec, nsec) = read_timespec(req)?;
     let ticks = duration_to_ticks(sec, nsec);
@@ -680,17 +558,9 @@ pub fn sys_clock_nanosleep(_clock_id: u64, _flags: u64, req: u64, _rem: u64) -> 
 }
 
 /// Проспать `total` тиков кусками по одному, прерываясь досрочно, когда у
-/// текущего процесса есть доставимый сигнал (возвращает false). Проверка идёт до
-/// каждого куска, поэтому задержка пробуждения в худшем случае — один тик (~1 мс
-/// при 1000 Гц).
 fn sleep_interruptible(total: u64) -> bool {
     let mut left = total;
     // Раз в 100 тиков сбрасываем возраст in-flight записи: спящая задача не
-    // «застряла» — она делает ровно то, что попросила. Без этого watchdog
-    // печатал `[WATCHDOG] pid=N stuck in syscall ? (nr=230 …)` для любого
-    // законного сна, который вытеснили дольше чем на 500 мс (живой пример:
-    // фоновый сетевой опрос композитора спит по 100 мс и под нагрузкой
-    // просыпается позже). 100 < порога 500, поэтому ложных срабатываний нет,
     // а настоящий висяк всё равно виден по другим маркерам (тик/EXC/panic).
     let mut since_refresh = 0u64;
     while left > 0 {
@@ -725,22 +595,10 @@ struct Sysinfo {
     freehigh: u64,
     mem_unit: u32,
     // Хвостовые паддинг-байты (`_f`), чтобы структура совпадала с 64-битной
-    // раскладкой; C-определение дополняется до фиксированного размера, что
-    // воспроизводит выравнивание `#[repr(C)]`.
     _f: [u8; 0],
 }
 
 /// Средние нагрузки за 1/5/15 минут в 16.16 fixed-point форме `struct sysinfo`
-/// (ABI Linux: `si_loads[i] = load * 65536`).
-///
-/// `sysinfo(2)` раньше заполнял `loads` жёстко зашитыми нулями, тогда как
-/// `/proc/loadavg` печатал настоящие затухающие средние планировщика: одно ядро,
-/// два ответа на один вопрос, поэтому userspace-инструмент, читающий `sysinfo`,
-/// показывал `0.00 0.00 0.00` на загруженной машине. Оба представления теперь
-/// берутся из [`crate::task::scheduler::load_averages`]; функция лишь переводит
-/// сотые (`123` = 1.23) в fixed-point ABI ядра. Перевод закреплён in-QEMU
-/// selftest'ом, потому что «сырые сотые там, где ABI требует 16.16» — ровно та
-/// ошибка единиц, которая читается как правдоподобное число.
 pub fn sysinfo_loads() -> [u64; 3] {
     let (one, five, fifteen) = scheduler::load_averages();
     let fixed = |hundredths: u32| -> u64 {
@@ -753,9 +611,6 @@ pub fn sysinfo_loads() -> [u64; 3] {
 pub const SYSTEM_LOAD_FIXED_ONE: u64 = 1 << 16;
 
 /// `sysinfo` (99): заполнить пользовательский `struct sysinfo` аптаймом (из
-/// часов тиков), средними нагрузками (16.16 fixed point, тот же источник, что
-/// `/proc/loadavg`) и общим/свободным объёмом RAM (из счётчиков кадров PMM),
-/// вернув 0.
 pub fn sys_sysinfo(info: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(info, core::mem::size_of::<Sysinfo>() as u64)?;
     let uptime = (scheduler::ticks() / TICK_HZ) as i64;
@@ -797,16 +652,6 @@ pub fn sys_sched_yield() -> Result<u64, Errno> {
 }
 
 /// `rt_sigaction` (13): установить или прочитать диспозицию для `sig`.
-///
-/// Пользовательский ABI — `struct kernel_sigaction` (32 байта при
-/// `sigsetsize == 8`): `{ handler, flags, restorer, mask }`. Адрес обработчика
-/// хранится дословно — `SIG_DFL` (0) и `SIG_IGN` (1) — специальные значения, — а
-/// доставка применяет `sa_mask` на время обработчика
-/// ([`super::signal::deliver_one_pending_syscall`]).
-///
-/// `oldact`, если запрошен, получает ТЕКУЩУЮ диспозицию, поэтому
-/// save-and-restore пользователи (bash, readline) делают точный круговой обход.
-/// Диспозиции `SIGKILL` и `SIGSTOP` менять нельзя (`EINVAL`, как в Linux).
 pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Result<u64, Errno> {
     if sig == 0 || sig > super::signal_frame::SIGNAL_COUNT as u64 {
         return Err(Errno::EINVAL);
@@ -830,7 +675,6 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
         let mask = u64::from_le_bytes(b[24..32].try_into().unwrap());
         if flags & crate::arch::x86_64::linux::signal_frame::SA_RESTORER == 0 {
             // glibc всегда ставит SA_RESTORER; обработчик, возвращающийся без
-            // него, не имеет пути назад в ядро (Linux дал бы page fault).
             crate::warn!(
                 "[linux] rt_sigaction: sig={} without SA_RESTORER (handler return will fault)",
                 sig
@@ -864,21 +708,12 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
 }
 
 /// `rt_sigprocmask` (14): прочитать/сменить маску заблокированных сигналов
-/// вызывающего потока. `how` — `SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK`; биты
-/// `SIGKILL` и `SIGSTOP` никогда не могут оказаться заблокированными
-/// ([`apply_mask_op`](super::signal_frame::apply_mask_op) их вычищает).
-/// Реализованы только младшие 64 бита sigset (сигналы 1..=64); больший
-/// `sigsetsize` принимается, остальные байты игнорируются.
 pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> Result<u64, Errno> {
     let size = if sigsetsize != 0 { sigsetsize } else { 8 };
     if size < 8 {
         return Err(Errno::EINVAL);
     }
     // F-r4-arch-1: user-память не трогается под `COMPAT_STATES`. Входную маску
-    // читаем и входной указатель проверяем ДО реестра; выходной указатель
-    // проверяем на право записи тоже до него. Раньше store в present-read-only
-    // `oldset` шёл ВНУТРИ замыкания, давал ring-0 #PF, а kill-путь повторно
-    // брал нереентерабельный спинлок и вешал CPU.
     let requested = if set != 0 {
         check_user_ptr(set, 8)?;
         let mut b = [0u8; 8];
@@ -894,8 +729,6 @@ pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> R
         check_user_ptr_writable(oldset, 8)?;
     }
     // Под локом — только чтение/запись compat-состояния: вычислить старую маску
-    // и применить новую. `oldset` в Linux — ПРЕДЫДУЩАЯ маска, поэтому снимок
-    // берётся до применения.
     let previous = compat::with_current_compat(|cs| {
         let previous = cs.sig_blocked;
         if let Some(mask) = requested {
@@ -920,12 +753,6 @@ pub fn sys_rt_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> R
 }
 
 /// `sigaltstack` (131): зарегистрировать или прочитать альтернативный стек
-/// сигналов (на нём выполняются обработчики
-/// [`SA_ONSTACK`](super::signal_frame::SA_ONSTACK)). 24-байтный ABI `stack_t` —
-/// `{ ss_sp, ss_flags(+pad), ss_size }`. Регистрация стека, когда мы уже
-/// выполняемся НА альтернативном стеке, не детектируется (проверке нужен
-/// прерванный RSP, которого этот обработчик не получает); glibc никогда не
-/// переключает altstack изнутри обработчика, так что упущение безвредно.
 pub fn sys_sigaltstack(ss: u64, old_ss: u64) -> Result<u64, Errno> {
     // F-r4-arch-1: см. `sys_rt_sigprocmask`. 24-байтный `old_ss` копировался в
     // user-память внутри реестра; вход разбирается до лока, выход пишется после.
@@ -973,7 +800,6 @@ pub fn sys_sigaltstack(ss: u64, old_ss: u64) -> Result<u64, Errno> {
 }
 
 /// `set_robust_list` (273): принять и вернуть 0 (поддержки futex/robust-списков
-/// нет).
 pub fn sys_set_robust_list(head: u64, len: u64) -> Result<u64, Errno> {
     const ROBUST_HEAD_SIZE: u64 = 24;
     if len != ROBUST_HEAD_SIZE {
@@ -1003,8 +829,6 @@ pub fn sys_get_robust_list(pid: u64, head_ptr: u64, len_ptr: u64) -> Result<u64,
 }
 
 /// `rseq` (334): restartable sequences не поддерживаются. Возврат 0 (а не
-/// `-ENOSYS`) позволяет glibc-подобной инициализации не уходить в запасной путь;
-/// rseq — чистая оптимизация, поэтому успех без регистрации безвреден.
 pub fn sys_rseq() -> Result<u64, Errno> {
     Ok(0)
 }
@@ -1023,12 +847,9 @@ const RLIMIT_STACK: u64 = 3;
 /// Id ресурса `RLIMIT_NOFILE`.
 const RLIMIT_NOFILE: u64 = 7;
 /// Число ресурсов rlimit, определённых Linux (`RLIMIT_NLIMITS`); большие id
-/// отвергаются с `EINVAL`.
 pub(crate) const RLIMIT_NLIMITS: u64 = 16;
 
 /// Пара `(cur, max)` rlimit по умолчанию ядра для `resource`, когда у процесса нет
-/// переопределения `prlimit64`/`setrlimit`. Жёсткий лимит `RLIMIT_NOFILE` — это
-/// ёмкость таблицы дескрипторов (`io_sys::NOFILE_MAX`).
 pub(crate) fn default_rlimit(resource: u64) -> (u64, u64) {
     match resource {
         RLIMIT_STACK => (8 * 1024 * 1024, RLIM_INFINITY), // мягкий лимит стека 8 МиБ
@@ -1038,8 +859,6 @@ pub(crate) fn default_rlimit(resource: u64) -> (u64, u64) {
 }
 
 /// Эффективный `(cur, max)` rlimit текущего процесса для `resource`:
-/// per-process переопределение из [`CompatState`](crate::task::compat::CompatState),
-/// если оно есть, иначе умолчание ядра.
 fn current_rlimit(resource: u64) -> (u64, u64) {
     compat::with_current_compat(|cs| match cs.rlimits.get(&resource) {
         Some(lim) => *lim,
@@ -1049,7 +868,6 @@ fn current_rlimit(resource: u64) -> (u64, u64) {
 }
 
 /// Записать эффективный `Rlimit` текущего процесса для `resource` в проверенный
-/// пользовательский указатель. Неизвестные id ресурсов отвергаются (`EINVAL`).
 fn write_rlimit(ptr: u64, resource: u64) -> Result<(), Errno> {
     if resource >= RLIMIT_NLIMITS {
         return Err(Errno::EINVAL);
@@ -1074,10 +892,6 @@ fn write_rlimit(ptr: u64, resource: u64) -> Result<(), Errno> {
 }
 
 /// `prlimit64` (302): сообщить эффективный лимит текущего процесса для
-/// `resource` через `old_limit` (если не NULL); не NULL `new_limit`
-/// (пользовательский указатель на `struct rlimit64`) обновляет per-process
-/// переопределение для будущих запросов. Лимиты не принудительно
-/// применяются. Неизвестные id ресурсов и `rlim_cur > rlim_max` дают `EINVAL`.
 pub fn sys_prlimit64(
     _pid: u64,
     resource: u64,
@@ -1111,7 +925,6 @@ pub fn sys_getrlimit(resource: u64, rlim: u64) -> Result<u64, Errno> {
 }
 
 /// `setsid` (112): начать новую сессию; вызывающий становится лидером сессии и
-/// лидером новой группы процессов (сами сессии не моделируются).
 pub fn sys_setsid() -> Result<u64, Errno> {
     let pid = scheduler::current_pid();
     compat::with_current_compat(|cs| {
@@ -1121,9 +934,6 @@ pub fn sys_setsid() -> Result<u64, Errno> {
 }
 
 /// `setpgid` (109): перевести вызывающего или одного из его детей в `pgid`.
-///
-/// `pid == 0` означает вызывающего, `pgid == 0` — собственный pid цели. Цель
-/// должна быть вызывающим или прямым ребёнком.
 pub fn sys_setpgid(pid: u64, pgid: u64) -> Result<u64, Errno> {
     let me = scheduler::current_pid();
     let target = if pid == 0 { me } else { pid };
@@ -1154,8 +964,6 @@ pub fn sys_getpgrp() -> Result<u64, Errno> {
 }
 
 /// `umask` (95): задать маску создания режима файлов процесса `mask & 0777` и
-/// вернуть прежнюю маску. Маска применяется к битам прав свежесозданных
-/// файлов/каталогов (см. обработчики `open`/`mkdir`).
 pub fn sys_umask(mask: u64) -> Result<u64, Errno> {
     let old = compat::with_current_compat(|cs| {
         let old = cs.umask;
@@ -1167,8 +975,6 @@ pub fn sys_umask(mask: u64) -> Result<u64, Errno> {
 }
 
 /// `flock` (73): рекомендательные блокировки бессмысленны при одном пользователе
-/// и внутрипроцессном VFS; сообщить успех, чтобы блокировка swap-файла nvim
-/// пошла дальше.
 pub fn sys_flock(_fd: u64, _op: u64) -> Result<u64, Errno> {
     Ok(0)
 }
@@ -1191,10 +997,7 @@ pub fn sys_getcpu(cpu: u64, node: u64, _tcache: u64) -> Result<u64, Errno> {
 }
 
 /// `sched_getaffinity` (204): маска сродства — всегда ровно CPU 0.
-///
 /// `pid` должен называть вызывающего (`0` или `getpid`); маска — одно 64-битное
-/// слово, поэтому `cpusetsize < 8` — `EINVAL`. Возвращает число записанных
-/// байт (8), как соглашение Linux «сколько байт скопировано».
 pub fn sys_sched_getaffinity(pid: u64, cpusetsize: u64, mask: u64) -> Result<u64, Errno> {
     let me = compat::with_current_compat(|cs| cs.tgid).unwrap_or(0);
     if pid != 0 && pid != me {
@@ -1239,15 +1042,11 @@ pub fn sys_fadvise64(fd: u64, _offset: u64, _len: u64, advice: u64) -> Result<u6
 }
 
 /// `setrlimit` (160): `prlimit64` для вызывающего процесса, старый лимит не
-/// нужен.
 pub fn sys_setrlimit(resource: u64, new_limit: u64) -> Result<u64, Errno> {
     sys_prlimit64(0, resource, new_limit, 0)
 }
 
 /// `getrusage` (98): Linux `struct rusage` — 144 байта. pagh пока не учитывает
-/// per-process CPU-время и faults, поэтому вся структура обнуляется — та же
-/// честная подмена, что обнулённые поля в `/proc/<pid>/stat`, а не выдуманные
-/// числа.
 pub fn sys_getrusage(who: u64, usage: u64) -> Result<u64, Errno> {
     if who > 2 && who != u64::MAX {
         return Err(Errno::EINVAL);
@@ -1279,7 +1078,6 @@ pub fn sys_readahead(fd: u64, _offset: u64, _count: u64) -> Result<u64, Errno> {
 }
 
 /// `syncfs` (306): путь записи VFS/ext2 синхронный, сбрасывать нечего; проверить
-/// fd, как Linux.
 pub fn sys_syncfs(fd: u64) -> Result<u64, Errno> {
     let open = compat::with_current_compat(|cs| cs.fds.get(fd as u32).is_some()).unwrap_or(false);
     if !open {
@@ -1294,7 +1092,6 @@ pub fn sys_getpriority(_which: u64, _who: u64) -> Result<u64, Errno> {
 }
 
 /// `setpriority` (141): один CPU, классов приоритета планировщика нет;
-/// принимается.
 pub fn sys_setpriority(_which: u64, _who: u64, priority: u64) -> Result<u64, Errno> {
     if priority < 40 {
         Ok(0)
@@ -1345,7 +1142,6 @@ pub fn sys_sync_file_range(fd: u64, _offset: u64, _nbytes: u64, _flags: u64) -> 
 }
 
 /// `fallocate` (285): режим 0 растягивает файл до `offset + len`; остальные режимы
-/// (punch-hole, collapse, zero-range) не реализованы.
 pub fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> Result<u64, Errno> {
     if mode != 0 {
         return Err(Errno::EINVAL);

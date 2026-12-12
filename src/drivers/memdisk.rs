@@ -1,31 +1,4 @@
 //! RAM-диск: блочное устройство над загруженным в память образом.
-//!
-//! Зачем: на реальном железе ядро может смонтировать ФС только с устройства, для
-//! которого есть драйвер, а список драйверов короток: virtio-blk (QEMU) и NVMe.
-//! Машина только с SATA — или та, где оператор не хочет отдавать pagh целый диск, —
-//! не имела что монтировать: boot-лог говорил `fs (no disk)`, и система поднималась
-//! на одном ramfs — shell без программ, потому что всё живёт в ext2-образе в `/mnt`.
-//!
-//! Limine умеет загружать произвольные файлы рядом с ядром и отдавать их в память,
-//! так что образ, с которого работает система, может ехать на той же USB-флешке или
-//! ISO, что и `pagh.elf`. Модуль — половина `BlockDevice` этого: 512-байтовый
-//! посекторный вид над одним таким буфером. `boot.rs` находит модуль с именем на
-//! `.img`, регистрирует его, а обычный путь монтирования ext2 берёт дальше — без
-//! каких-либо изменений кода ФС.
-//!
-//! ЗАПИСИ ИДУТ В ПАМЯТЬ. Буфер — это Limine-модуль, который PMM держит
-//! зарезервированным (часть memmap-региона kernel-and-modules), так что записи
-//! безопасны, но не переживают перезагрузку: загрузка с RAM-диска — живая система,
-//! чьи изменения отбрасываются, как live CD. Для персистентности нужен записываемый
-//! носитель, то есть настоящий драйвер хранения (NVMe сегодня, USB mass storage
-//! позже).
-//!
-//! Поэтому WAL на таком томе — НЕ механизм durability: носитель умирает с
-//! загрузкой, а образ на загрузочном носителе никогда не модифицируется, так что
-//! воспроизводить на следующем старте нечего. Он всё равно ценен как
-//! внутрисессионная атомарность (прерванная на середине мутация оставляет живое
-//! дерево консистентным), и `fs/README.md` фиксирует различие, а не позволяет «WAL»
-//! подразумевать «безопасно при потере питания» там, где это невозможно.
 
 use alloc::sync::Arc;
 
@@ -33,11 +6,6 @@ use crate::drivers::BlockDevice;
 use crate::sync::spinlock::Spinlock;
 
 /// A block device over a caller-owned byte buffer.
-///
-/// The buffer outlives every use: it is the Limine module, reserved by the PMM
-/// for the whole life of the kernel. The raw pointer (rather than a
-/// `&'static mut [u8]`) keeps `read_block`/`write_block` — which take `&self` —
-/// honest about the fact that both directions touch the same bytes.
 pub struct MemDisk {
     name: &'static str,
     /// Start of the backing buffer (identity-mapped through the HHDM).
@@ -61,16 +29,13 @@ const SECTOR: usize = 512;
 
 impl MemDisk {
     /// Wrap `base`/`len` as a block device named `name`.
-    ///
     /// # Safety
     /// `base` must point at `len` readable and writable bytes that stay valid
-    /// (and are not aliased by another `BlockDevice`) for the kernel lifetime.
     pub unsafe fn new(name: &'static str, base: usize, len: usize) -> Self {
         Self { name, base, len }
     }
 
     /// Sectors in the backing buffer (rounded down: a trailing partial sector is
-    /// not addressable).
     pub fn sectors(&self) -> u64 {
         (self.len / SECTOR) as u64
     }
@@ -130,14 +95,8 @@ impl BlockDevice for MemDisk {
 }
 
 /// Wrap a boot module's buffer and register it as a block device.
-///
-/// Returns the sector count so the caller can log what it is about to mount, or
-/// `0` when the buffer is too small to hold a single sector.
-///
 /// # Safety
 /// `base`/`len` must describe a buffer that stays valid for the kernel
-/// lifetime and is not aliased by another `BlockDevice` — the Limine module
-/// region satisfies both (the PMM keeps it reserved).
 pub unsafe fn register(name: &'static str, base: usize, len: usize) -> u64 {
     let disk = Arc::new(unsafe { MemDisk::new(name, base, len) });
     let sectors = disk.sectors();

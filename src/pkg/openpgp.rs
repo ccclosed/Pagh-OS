@@ -1,37 +1,7 @@
 //! Чистая *политика верификации* OpenPGP для метаданных Debian-репозитория
 //! (issue #32): выбор доверенного ключа, subkey binding, обработка
-//! expiry/revocation/key-flag и две точки входа, которые вызовет `apt` — detached
-//! подпись над `Release` (`Release.gpg`) и clear-signed `InRelease`.
-//!
-//! Только `core` + `alloc`, без глобалов: доверенный keyring всегда явный аргумент
-//! ([`PinnedKey`]), так что модуль не может обратиться к изменяемому trust store, а
 //! host-тесты гоняют тот же код с синтетическими keyring'ами. Реализуемый контракт —
-//! `docs/OPENPGP-VERIFY-CONTRACT.md` (§2, §3, §7); эмпирические факты за каждым правилом
-//! (v4 digest trailer, канонизация clearsign, «EdDSA подписывает дайджест»,
-//! legacy Ed25519 OID, subkey issuers) записаны там и перепроверены на живых
-//! артефактах Debian в P52/P53.
-//!
-//! ## Приём при нескольких подписях
-//!
-//! Реальные метаданные `stable` несут три подписи (сегодня: два RSA-4096 subkey и
-//! один Ed25519 primary), и зеркало может добавить подписантов из ротации Debian.
-//! Правило поэтому такое:
-//!
-//! * подпись, чей issuer fingerprint **не** в закреплённом keyring'е, игнорируется
-//!   (её нельзя проверить, а отказ сломал бы зеркало в день, когда Debian добавит
-//!   подписанта);
-//! * подпись, чей issuer fingerprint **закреплён**, должна проверяться полностью —
-//!   одна плохая подпись закреплённого ключа фатальна, даже когда другие хороши
-//!   (это собственное поведение `gpgv`: одна плохая подпись даёт exit 1);
-//! * требуется хотя бы одна полностью проверенная подпись.
-//!
-//! ## Намеренное усиление против `gpgv`
-//!
-//! `gpgv` проверяет и выходит с 0 для подписи **просроченным** ключом. pagh
-//! отказывает: ключ, чьё окно валидности закрылось, не используется, и оператор
 //! должен намеренно перегенерировать закреплённый keyring
-//! (`tools/gen_debian_keyring.py`). `SECURITY.md` называет это усилением, а не
-//! совместимостью.
 
 #![allow(dead_code)]
 
@@ -42,21 +12,12 @@ use super::openpgp_packet::{self as packet, PacketError, SignaturePacket};
 
 /// Clock floor shared with the TLS verifier: below 2025-01-01 the RTC is treated
 /// as unset and *no* date comparison can be trusted. Must stay equal to
-/// `net::tls_chain::CLOCK_FLOOR`; P53 asserts the two never drift apart.
 pub const CLOCK_FLOOR: i64 = 1_735_689_600;
 
 /// Tolerance for clock skew when comparing "now" against a signature or key
-/// creation time (seconds). A signature dated further in the future than this is
-/// refused.
 pub const MAX_SKEW: i64 = 86_400;
 
 /// One entry of the committed trust store.
-///
-/// The generator (`tools/gen_debian_keyring.py`) writes these as constants and
-/// pins everything the trust decision needs: the primary fingerprint, the
-/// subkey fingerprints, the validity window and the *exact* keyring bytes. The
-/// runtime re-derives the fingerprints from `block` with the local SHA-1 and
-/// refuses on any disagreement.
 #[derive(Debug, Clone, Copy)]
 pub struct PinnedKey {
     /// User ID string (human label for diagnostics; also cross-checked).
@@ -72,7 +33,6 @@ pub struct PinnedKey {
     /// Primary key expiry (Unix seconds), `None` for a key that does not expire.
     pub expires: Option<u32>,
     /// The keyring block: this primary key, its user IDs, its certifications, its
-    /// subkeys and their binding signatures.
     pub block: &'static [u8],
     /// v4 fingerprints of the subkeys that may sign.
     pub subkeys: &'static [[u8; 20]],
@@ -92,17 +52,14 @@ pub enum OpenPgpError {
     /// More than [`packet::MAX_SIGNATURES`] signature packets.
     TooManySignatures,
     /// Signature type does not match the framing (e.g. a binary signature inside
-    /// a clear-signed block).
     SigTypeMismatch,
     /// A clear-signed message's `Hash:` header does not name the hash algorithm
-    /// the signature uses.
     HashHeaderMismatch,
     /// Hash algorithm this verifier does not implement (MD5/SHA-1 included).
     UnsupportedHashAlgo(u8),
     /// Public-key algorithm this verifier does not implement.
     UnsupportedPubAlgo(u8),
     /// The signature's public-key algorithm does not match the key's material
-    /// (e.g. an ECDSA signature packet issued by an RSA key).
     AlgoMismatch,
     /// No signature carried an issuer fingerprint or key ID.
     NoIssuer,
@@ -113,7 +70,6 @@ pub enum OpenPgpError {
     /// The committed keyring block does not hash to its pinned fingerprint.
     FingerprintMismatch,
     /// The committed keyring block disagrees with its pinned metadata
-    /// (algorithm, size, creation time or expiry).
     KeyMetadataMismatch,
     /// The primary key carries no self-signature that verifies with its own key.
     UncertifiedKey,
@@ -130,18 +86,11 @@ pub enum OpenPgpError {
     /// The key (or subkey) carries a revocation signature that verifies.
     Revoked,
     /// The signature is dated implausibly far in the future, or before the key
-    /// existed.
     FutureSignature,
 }
 
 impl OpenPgpError {
     /// The `(stage, cause)` pair for the `ppkg: verify FAIL stage=… cause=…`
-    /// diagnostic and for `AptOpError::BadSignature`.
-    ///
-    /// Stages name the layer that refused (`armor`, `clearsign`, `packet`,
-    /// `signature`, `key`, `clock`); the cause is the specific check, so a
-    /// serial log says exactly what failed without dumping bytes. The e2e
-    /// harnesses grep these strings, so they are stable API.
     pub fn diagnostic(self) -> (&'static str, &'static str) {
         match self {
             OpenPgpError::Packet(e) => (packet_stage(e), packet_cause(e)),
@@ -242,7 +191,6 @@ pub struct Verified {
     /// Primary fingerprint of the pinned key that vouched for the data.
     pub signer: [u8; 20],
     /// Fingerprint of the key that actually produced the signature (the primary
-    /// key or one of its subkeys).
     pub key: [u8; 20],
     /// Human label of the pinned key.
     pub label: &'static str,
@@ -259,9 +207,7 @@ enum KeyChoice {
 
 impl packet::Clearsigned<'_> {
     /// The `Hash:` armor header as OpenPGP hash algorithms.
-    ///
     /// A clear-signed message must declare its hash algorithm (RFC 4880 §7.1);
-    /// the signature is only accepted if the algorithm it names appears here.
     pub fn declared_hashes(&self) -> Vec<HashAlgo> {
         let mut out = Vec::new();
         for header in &self.headers {
@@ -309,10 +255,6 @@ fn check_clock(now: i64) -> Result<(), OpenPgpError> {
 }
 
 /// Verify a detached signature (`Release.gpg`) over `data`.
-///
-/// `signature` may be an armored signature block or a binary packet stream (see
-/// [`packet::dearmor_or_binary`]); `data` are the bytes of the `Release` file as
-/// fetched, unmodified.
 pub fn verify_detached(
     keyring: &[PinnedKey],
     signature: &[u8],
@@ -325,9 +267,6 @@ pub fn verify_detached(
 }
 
 /// Parse and verify a clear-signed message (`InRelease`).
-///
-/// Returns the parsed message (whose [`packet::Clearsigned::canonical_text`] is
-/// the signed byte string and whose `text` is exactly the `Release` content the
 /// caller must parse for the `SHA256:` section) together with the signer.
 pub fn verify_clearsigned<'a>(
     keyring: &[PinnedKey],
@@ -381,8 +320,6 @@ fn verify_stream(
             return Err(OpenPgpError::SigTypeMismatch);
         }
         // The `Hash:` header of a clear-signed message declares the hash
-        // algorithms used for the WHOLE message, so every signature packet in
-        // the block is checked against it.
         if let Some(declared) = declared_hashes {
             match HashAlgo::from_id(sig.hash_algo) {
                 Some(alg) if declared.contains(&alg) => {}
@@ -399,9 +336,6 @@ fn verify_stream(
             }
         };
         // A pinned key's signature must verify completely; any failure here is
-        // fatal (never "another signature was fine"). Verification therefore
-        // continues over the remaining packets even after a good one, so a
-        // tampered signature appended behind a valid one cannot hide.
         let verified = verify_with_pinned(keyring, located, sig, parts, now)?;
         if winner.is_none() {
             winner = Some(verified);
@@ -432,7 +366,6 @@ fn locate(keyring: &[PinnedKey], sig: &SignaturePacket<'_>) -> Option<(usize, Ke
     }
     if let Some(id) = sig.issuer_keyid {
         // Key IDs are a *hint* only: the signature still has to verify with the
-        // key the entry names, so a collision cannot widen trust.
         for (i, key) in keyring.iter().enumerate() {
             if key.fingerprint[12..] == id {
                 return Some((i, KeyChoice::Primary));
@@ -448,15 +381,7 @@ fn locate(keyring: &[PinnedKey], sig: &SignaturePacket<'_>) -> Option<(usize, Ke
 }
 
 /// Validate a committed keyring block against its pinned metadata, without
-/// verifying any document signature.
-///
 /// This is the trust-store integrity check: the block must hash to the pinned
-/// fingerprint, agree with the pinned algorithm/size/creation/expiry, carry a
-/// self-certification that verifies with its own key, and have every pinned
-/// subkey bound by a binding signature issued by the primary. It is what the
-/// host property P53 runs against the committed Debian keyring (real GnuPG
-/// signatures over RSA-4096 and Ed25519 keys) and what the apt trust chain can
-/// run before relying on the keyring at all.
 pub fn check_pinned_key(pinned: &PinnedKey, now: i64) -> Result<(), OpenPgpError> {
     check_clock(now)?;
     let block = packet::parse_key_block(pinned.block)?;
@@ -465,7 +390,6 @@ pub fn check_pinned_key(pinned: &PinnedKey, now: i64) -> Result<(), OpenPgpError
 }
 
 /// Every check that binds a keyring block to its pin, plus revocation and
-/// validity. Returns the primary key's certification (expiry and key flags).
 fn validate_block(
     pinned: &PinnedKey,
     block: &packet::KeyBlock<'_>,
@@ -482,7 +406,6 @@ fn validate_block(
     }
 
     // The pinned label must be one of the key's own user IDs: a swapped or
-    // truncated block cannot masquerade as the key the table names.
     if !block.uids.iter().any(|uid| *uid == pinned.label.as_bytes()) {
         return Err(OpenPgpError::KeyMetadataMismatch);
     }
@@ -543,7 +466,6 @@ fn verify_with_pinned(
     let block = packet::parse_key_block(pinned.block)?;
 
     // 1. Trust-store integrity: fingerprint, metadata, self-certification,
-    //    subkey bindings, revocations and the validity window of the primary.
     let primary_cert = validate_block(pinned, &block, now)?;
 
     // 2. Pick the key that signs: the primary itself or one of its subkeys.
@@ -566,7 +488,6 @@ fn verify_with_pinned(
                 .find(|s| s.key.fingerprint() == want)
                 .ok_or(OpenPgpError::FingerprintMismatch)?;
             // The binding was verified by `validate_block`; only its declared
-            // validity data is needed here.
             let binding = sub.binding.as_ref().ok_or(OpenPgpError::NoSubkeyBinding)?;
             (
                 sub.key.material,
@@ -651,10 +572,6 @@ struct PrimaryCert {
 }
 
 /// Require at least one certification of the primary key that verifies with the
-/// primary key itself, and return the validity data it carries.
-///
-/// Cross-certifications by *other* keys also live in this list (Debian ships
-/// several); they simply fail to verify with our primary's key and are skipped.
 fn certified(block: &packet::KeyBlock<'_>) -> Result<PrimaryCert, OpenPgpError> {
     let mut best: Option<PrimaryCert> = None;
     for cert in &block.certifications {
@@ -665,8 +582,6 @@ fn certified(block: &packet::KeyBlock<'_>) -> Result<PrimaryCert, OpenPgpError> 
             continue;
         };
         // Direct key signature: the hash covers only the key body. A
-        // certification (0x11–0x13) covers the key body plus one user ID, so
-        // every user ID is tried until one pairing verifies.
         let digest: Option<Vec<u8>> = match cert.sig_type {
             packet::SIG_DIRECT_KEY => {
                 let d = crypto::key_digest(alg, block.primary.body, cert.hashed_portion);
@@ -701,7 +616,6 @@ fn certified(block: &packet::KeyBlock<'_>) -> Result<PrimaryCert, OpenPgpError> 
         };
         if digest.is_none() {
             // Cross-certification by another key, or a signature this verifier
-            // cannot check: not a self-certification, so it carries no weight.
             continue;
         }
         let this = PrimaryCert {
@@ -710,7 +624,6 @@ fn certified(block: &packet::KeyBlock<'_>) -> Result<PrimaryCert, OpenPgpError> 
         };
         best = Some(match best {
             // Prefer the most conservative expiry when several certifications
-            // verify (a later re-certification may extend it).
             Some(prev) => PrimaryCert {
                 expires: match (prev.expires, this.expires) {
                     (Some(a), Some(b)) => Some(core::cmp::min(a, b)),
@@ -726,11 +639,6 @@ fn certified(block: &packet::KeyBlock<'_>) -> Result<PrimaryCert, OpenPgpError> 
 }
 
 /// Refuse if any revocation signature verifies with the (primary) key.
-///
-/// The revocation has to verify — a bare, unverifiable 0x20 packet is not an
-/// attack (an attacker cannot revoke a key they do not hold), but it also is not
-/// a reason to refuse; the pinned block is a constant that the generator
-/// reviewed, so in practice this is a tripwire for a hand-edited artifact.
 fn check_revocations(
     revocations: &[SignaturePacket<'_>],
     revoker: &packet::PublicKey<'_>,
@@ -742,7 +650,6 @@ fn check_revocations(
             continue;
         };
         // A key revocation (0x20) is hashed over the revoked key alone; a
-        // subkey revocation (0x28) over the primary key and the subkey.
         let digest = match subkey_body {
             Some(sub) => crypto::key_pair_digest(alg, primary_body, sub, rev.hashed_portion),
             None => crypto::key_digest(alg, primary_body, rev.hashed_portion),
@@ -780,9 +687,6 @@ fn signature_bytes<'a>(
 }
 
 /// A binding signature is always made by the primary key, so its MPI shape must
-/// match the primary's algorithm — the same rule as a document signature.
-/// Algorithm-shaped signature MPIs (`Copy`: an RSA signature is one MPI, a
-/// EdDSA/ECDSA signature is the pair r, s).
 #[derive(Clone, Copy)]
 enum SignatureMpis<'a> {
     Rsa(&'a [u8]),
@@ -810,7 +714,6 @@ fn verify_material(
                 packet::Curve::P256 => crypto::verify_ecdsa_p256(point, digest, r, s)?,
                 packet::Curve::P384 => crypto::verify_ecdsa_p384(point, digest, r, s)?,
                 // P-521 has no compiled-in backend: refuse by name rather than
-                // pretending the signature was bad.
                 packet::Curve::P521 => {
                     return Err(OpenPgpError::Crypto(CryptoError::UnsupportedCurve))
                 }
@@ -822,7 +725,6 @@ fn verify_material(
 }
 
 /// The public-key algorithm a key material must be used with, for the check
-/// against a signature packet's declared algorithm.
 pub fn alg_of(material: packet::KeyMaterial<'_>) -> u8 {
     match material {
         packet::KeyMaterial::Rsa { .. } => packet::ALGO_RSA,

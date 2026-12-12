@@ -1,25 +1,9 @@
 //! Чистый кодировщик начального стека процесса System V x86_64 и auxv.
-//!
-//! **Чистая половина** компонента `Stack_Initializer` (design §5): вычисляет
-//! точный байтовый образ начального пользовательского стека, совместимого с
-//! Linux — `argc`, массивы указателей `argv`/`envp`, ELF auxiliary vector,
-//! 16 байт `AT_RANDOM` и NUL-терминированные строки аргументов/окружения, —
-//! вместе с входным `rsp`. Отображения страниц здесь **нет**; эффектное
-//! отображение — в `task::stack_map` (обвязка `run_linux_binary`).
-//!
-//! Только `core` + `alloc` (использует [`alloc::vec::Vec`]), поэтому
-//! проверяется host-харнессом `proptest` (R11.6). Ядро даёт глобальный
-//! аллокатор, host-test крейт линкует `std` (дающий `alloc`), так что один и
-//! тот же исходник компилируется в обоих местах.
-//!
-//! Покрытые требования: R6.1–R6.8 (раскладка стека/auxv) и R7.5 (гейт аргументов).
 #![allow(dead_code)]
 
 use alloc::vec::Vec;
 
 /// Теги типов ELF auxiliary vector, используемые кодировщиком.
-///
-/// Значения точно соответствуют ABI Linux x86_64 (design Data Models → `at`).
 pub mod at {
     /// Маркер конца вектора.
     pub const NULL: u64 = 0;
@@ -40,12 +24,7 @@ pub mod at {
 }
 
 /// Входы auxiliary vector, передаваемые ELF-загрузчиком.
-///
-/// `random_ptr` — выход, а не вход: кодировщик сам *вычисляет* адрес 16
 /// случайных байт в стеке (он владеет их размещением) и игнорирует переданное
-/// значение. Поле оставлено, чтобы вызывающий мог прочитать выбранный адрес,
-/// если строит структуру как заготовку, но [`build_initial_stack`] его никогда
-/// не читает.
 pub struct AuxInputs {
     /// `AT_PHDR`: адрес program headers в пользовательском образе.
     pub phdr: u64,
@@ -64,12 +43,6 @@ pub struct AuxInputs {
 }
 
 /// Закодированный начальный стек: байты для копирования и ключевые
-/// пользовательские адреса.
-///
-/// `bytes` — непрерывный образ, занимающий `[initial_rsp, stack_top)`; индекс 0
-/// в `bytes` соответствует пользовательскому адресу `argc_addr` (==
-/// `initial_rsp`). Вызывающий (или property-тест) находит любой адрес в стеке `a`
-/// по `bytes[a - argc_addr]`.
 pub struct StackImage {
     /// Сырой образ стека, от младшего адреса. `bytes[0]` живёт по `argc_addr`.
     pub bytes: Vec<u8>,
@@ -96,25 +69,6 @@ fn align_down_16(x: u64) -> u64 {
 }
 
 /// Построить образ начального стека процесса System V x86_64 (чисто; R6.1–R6.8).
-///
-/// Раскладка от младшего адреса (`argc_addr`, куда указывает `rsp` на входе)
-/// вверх к `stack_top`:
-///
-/// ```text
-/// argc_addr -> [ argc (== argv.len()) ]
-///              [ argv[0] .. argv[N-1] ][ NULL ]
-///              [ envp[0] .. envp[M-1] ][ NULL ]
-///              [ (AT_PHDR,..)(AT_PHENT,..)(AT_PHNUM,..)
-///                (AT_ENTRY,..)(AT_PAGESZ,..)(AT_RANDOM,&rand)(AT_NULL,0) ]
-///              [ ... нулевой паддинг ... ]
-///              [ 16 случайных байт ]   <- сюда указывает AT_RANDOM
-///              [ строки argv/envp, каждая с NUL ]   (кончается на stack_top)
-/// ```
-///
-/// Каждый указатель `argv`/`envp` ссылается на первый байт своей
-/// NUL-терминированной копии в этом образе (R6.7), а `&argc` выровнен на 16
-/// (R6.5). Возвращает [`StackError::TooLarge`], если образ не помещается в
-/// `[stack_low, stack_top)` (R6.8).
 pub fn build_initial_stack(
     stack_top: u64,
     stack_low: u64,
@@ -124,8 +78,6 @@ pub fn build_initial_stack(
     random16: [u8; 16],
 ) -> Result<StackImage, StackError> {
     // ── Фиксированный размер таблицы указателей/auxv (в байтах), всё 8-байтные
-    // слова: argc (1) + указатели argv (N) + NULL (1) + указатели envp (M) + NULL
-    // (1) + auxv: 6 реальных записей + 1 AT_NULL = 7 пар = 14 слов.
     let n = argv.len() as u64;
     let m = envp.len() as u64;
     let table_words = 1u64
@@ -138,8 +90,6 @@ pub fn build_initial_stack(
     let table_size = table_words.checked_mul(8).ok_or(StackError::TooLarge)?;
 
     // ── Блоб строк: сначала строки argv, затем envp, каждая с NUL ────────
-    // Запоминаем смещение каждой строки в блобе, чтобы вычислить её итоговый
-    // абсолютный пользовательский адрес, когда `argc_addr` зафиксирован.
     let mut str_blob: Vec<u8> = Vec::new();
     let mut argv_str_off: Vec<u64> = Vec::with_capacity(argv.len());
     let mut envp_str_off: Vec<u64> = Vec::with_capacity(envp.len());
@@ -156,9 +106,6 @@ pub fn build_initial_stack(
     let str_total = str_blob.len() as u64;
 
     // ── Вычисление адресов (сверху вниз) ─────────────────────────────────
-    // Строки прилегают к stack_top; 16 случайных байт — сразу под ними;
-    // фиксированная таблица — ниже, с argc, выровненным на 16. Любой зазор
-    // становится нулевым паддингом между таблицей и случайными байтами.
     let str_start = stack_top
         .checked_sub(str_total)
         .ok_or(StackError::TooLarge)?;
@@ -205,7 +152,6 @@ pub fn build_initial_stack(
     put_u64(&mut bytes, cur, 0);
     cur += 8;
     // auxv: каждый тег один раз (R6.3), PHENT/PHNUM/ENTRY из входов (R6.4),
-    // AT_RANDOM указывает на случайный блок в стеке (R6.6), AT_NULL последним (R6.1).
     let auxv: [(u64, u64); 8] = [
         (at::PHDR, aux.phdr),
         (at::PHENT, aux.phent),
@@ -240,9 +186,6 @@ pub fn build_initial_stack(
 }
 
 /// Гейт аргументов run-запроса (R7.5).
-///
-/// `true` тогда и только тогда, когда в `argv` не больше 256 записей **и**
-/// суммарная длина всех аргументов не больше 4096 байт.
 pub fn arg_gate(argv: &[&[u8]]) -> bool {
     if argv.len() > 256 {
         return false;
