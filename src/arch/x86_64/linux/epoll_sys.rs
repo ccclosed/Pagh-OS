@@ -1,5 +1,4 @@
 //! Syscall'ы таймеров/часов, eventfd и epoll: clock_getres(229),
-//! eventfd2(290), epoll_create1(291), epoll_ctl(233), epoll_wait(232).
 #![allow(dead_code)]
 use super::{check_user_ptr, check_user_ptr_writable};
 use crate::arch::x86_64::linux::errno::Errno;
@@ -12,15 +11,8 @@ use alloc::vec::Vec;
 // ── clock_getres (229) ───────────────────────────────────────────────────────
 
 /// `clock_getres` (229): сообщить разрешение часов как `struct timespec`.
-/// Для всех поддерживаемых часов сообщаем 1 мс (= 10 000 000 нс), что совпадает
-/// с гранулярностью тика LAPIC. `EINVAL` для неизвестных id, согласованно с
-/// `clock_gettime`.
 pub fn sys_clock_getres(clock_id: u64, ts_ptr: u64) -> Result<u64, Errno> {
     // Поддерживаемые id: CLOCK_REALTIME(0), CLOCK_MONOTONIC(1),
-    // CLOCK_PROCESS_CPUTIME_ID(2), CLOCK_THREAD_CPUTIME_ID(3),
-    // CLOCK_MONOTONIC_RAW(4), CLOCK_REALTIME_COARSE(5), CLOCK_MONOTONIC_COARSE(6),
-    // CLOCK_BOOTTIME(7). libuv проверяет CLOCK_MONOTONIC_COARSE(6) при
-    // инициализации цикла, поэтому отвечать должны оба.
     if !matches!(clock_id, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7) {
         return Err(Errno::EINVAL);
     }
@@ -42,7 +34,6 @@ pub fn sys_clock_getres(clock_id: u64, ts_ptr: u64) -> Result<u64, Errno> {
 // ── eventfd2 (290) ───────────────────────────────────────────────────────────
 
 /// `eventfd2` (290): создать event-дескриптор с начальным значением `initval`.
-/// Флаги: EFD_CLOEXEC(0x80000), EFD_NONBLOCK(0x800), EFD_SEMAPHORE(0x1).
 pub fn sys_eventfd2(initval: u64, flags: u64) -> Result<u64, Errno> {
     let semaphore = flags & 1 != 0;
     let state = Arc::new(Spinlock::new(initval));
@@ -66,7 +57,6 @@ pub fn sys_eventfd2(initval: u64, flags: u64) -> Result<u64, Errno> {
 // ── epoll_create1 (291) ──────────────────────────────────────────────────────
 
 /// `epoll_create1` (291): создать экземпляр epoll. `flags` может быть
-/// EPOLL_CLOEXEC (0x80000); остальные игнорируются.
 pub fn sys_epoll_create1(flags: u64) -> Result<u64, Errno> {
     let interests: Arc<Spinlock<Vec<EpollEntry>>> = Arc::new(Spinlock::new(Vec::new()));
     let fd = compat::with_current_compat(|cs| {
@@ -97,10 +87,8 @@ pub struct EpollEntry {
 }
 
 /// `epoll_ctl` (233): добавить / изменить / удалить интерес в экземпляре epoll.
-/// Раскладка `event_ptr`: { events: u32, _pad: u32, data: u64 } (epoll_event).
 pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> Result<u64, Errno> {
     // Клонировать Arc списка интересов из fd-таблицы, не держа compat-лок через
-    // саму мутацию.
     let interests = compat::with_current_compat(|cs| match cs.fds.get(epfd as u32) {
         Some(OpenObject::Epoll { interests }) => Some(Arc::clone(interests)),
         _ => None,
@@ -145,7 +133,6 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> Result<u64,
             let present = list.iter().any(|e| e.fd == fd as i32);
             if !present {
                 // Семантика Linux: DEL незарегистрированного fd — ENOENT (и не
-                // требует валидного event_ptr — здесь он не читается).
                 return Err(Errno::ENOENT);
             }
             list.retain(|e| e.fd != fd as i32);
@@ -165,7 +152,6 @@ const EPOLLRDHUP: u64 = 0x2000;
 
 /// `epoll_wait` (232): ждать событий на экземпляре epoll.
 /// `events_ptr` должен указывать на `maxevents` * 12 байт (struct epoll_event[]).
-/// `timeout_ms`: -1 = бесконечно, 0 = вернуться сразу.
 pub fn sys_epoll_wait(
     epfd: u64,
     events_ptr: u64,
@@ -196,16 +182,9 @@ pub fn sys_epoll_wait(
     loop {
         // Проверка живости после каждой уступки CPU: записи событий строятся в
         // памяти ядра, поэтому сосед, снявший пользовательский массив, обязан
-        // превратиться в -EFAULT на следующей итерации, а не в бесконечное
-        // ожидание.
         check_user_ptr_writable(events_ptr, maxevents * event_sz)?;
         let snapshot: Vec<EpollEntry> = interests.lock().clone();
         // Собирать готовые события в памяти ЯДРА, а не прямо в массив
-        // пользователя: массив проверялся один раз на входе, а цикл уступает CPU
-        // между итерациями, и поток-сосед по CLONE_VM может снять его отображение
-        // в этом окне (тот же класс, что poll/select). Устаревшая запись из ring 0
-        // даёт #PF режима ядра с остановкой машины; перепроверенная публикация
-        // ниже сообщает -EFAULT.
         let mut out: Vec<u8> = Vec::with_capacity(maxevents as usize * event_sz as usize);
         for entry in &snapshot {
             if (out.len() as u64) / event_sz >= maxevents {
@@ -229,7 +208,6 @@ pub fn sys_epoll_wait(
             return Ok((out.len() as u64) / event_sz);
         }
         // Доставимый сигнал → -EINTR (проверка `errno == EINTR` в libuv уже
-        // ждёт эту форму); эпилог диспетчеризации доставит сигнал.
         if super::signal::has_deliverable_current() {
             return Err(Errno::EINTR);
         }
@@ -238,9 +216,6 @@ pub fn sys_epoll_wait(
 }
 
 /// `epoll_pwait` (281): `epoll_wait` плюс sigmask. Атомарная семантика
-/// «подменить маску, потом восстановить» не реализована (маска принимается и
-/// игнорируется); само ожидание прерывается сигналом — доставимый сигнал даёт
-/// `-EINTR`, что uv__io_poll из libuv уже терпит.
 pub fn sys_epoll_pwait(
     epfd: u64,
     events_ptr: u64,
@@ -264,9 +239,6 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
             Some(OpenObject::InetTcp(_)) | Some(OpenObject::InetUdp(_)) => EPOLLIN | EPOLLOUT,
             Some(OpenObject::Stdin) => {
                 // Сообщать читаемость, только когда чтение реально может
-                // продвинуться. Прежний ответ «всегда готов» заставлял libuv
-                // выдать read, который блокировался в ядре и вешал TUI-цикл
-                // nvim до отрисовки первого кадра.
                 if events & EPOLLIN != 0 && super::io_sys::stdin_input_available() {
                     EPOLLIN
                 } else {
@@ -324,12 +296,7 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
             Some(OpenObject::UnixSocketUnbound { .. }) => 0,
             Some(OpenObject::Signalfd { mask }) => {
                 // Эта ветка выполняется ВНУТРИ `with_current_compat`, то есть
-                // `COMPAT_STATES` уже удерживается этим контекстом. Вызов
-                // `compat::signalfd_readable` здесь взял бы нереентерабельный
-                // спинлок второй раз и заблокировал CPU с выключенными
-                // прерываниями (зависание машины на 4 syscall'ах из аудита).
                 // Считаем готовность по состоянию, которым уже владеет
-                // замыкание.
                 let mask = *mask.lock();
                 if cs.sig_pending & mask & !cs.sig_blocked != 0 {
                     EPOLLIN
@@ -354,7 +321,6 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
             }
             Some(OpenObject::File { node, .. }) => {
                 // evdev: IN только при непустой очереди; fbdev: OUT всегда;
-                // regular-файл: прежняя семантика «оба направления».
                 if node.is_evdev() {
                     if events & EPOLLIN != 0 && crate::drivers::evdev::has_events() {
                         EPOLLIN
@@ -380,10 +346,6 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
 }
 
 /// Напечатать список интересов epoll ТЕКУЩЕЙ задачи вместе с разрешённым
-/// типом каждого fd и его готовностью ПРЯМО СЕЙЧАС. Вызывается watchdog'ом
-/// зависших syscall'ов в контексте самой зависшей задачи. Прямо отвечает на
-/// вопрос nvim: есть ли RPC-сокет в наборе, во что разрешается его fd и видит ли
-/// poll поставленные в очередь байты.
 pub(super) fn dump_epoll_self(epfd: u32) {
     use crate::task::fd::OpenObject;
     let pid = crate::task::scheduler::current_pid();

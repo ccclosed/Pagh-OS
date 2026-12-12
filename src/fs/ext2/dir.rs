@@ -1,13 +1,5 @@
 //! Записи каталога ext2: обход по цепочке `rec_len`, вставка (с расщеплением
-//! запаса) и удаление (со слиянием `rec_len` с предыдущей записью) в пределах
-//! одного 4-КиБ блока каталога.
-//!
 //! Инвариант для каждого блока: цепочка `rec_len` точно замощает `[0, BS)` —
-//! без дыр, без перекрытий, ни одна запись не пересекает границу блока, а
-//! `rec_len` последней записи доходит до `BS`.
-//!
-//! При `s_feature_incompat == 0` (без FILETYPE) байт `file_type` пишется нулём;
-//! тип записи определяется по `i_mode` целевого inode.
 
 #![allow(dead_code)]
 
@@ -50,8 +42,6 @@ fn write_header(block: &mut [u8], pos: usize, inode: u32, rec_len: u16, name_len
 }
 
 /// Обходит записи блока каталога и возвращает их разобранными.
-///
-/// `Corrupt`, если цепочка `rec_len` не замощает `[0, BS)` точно.
 pub fn iter_entries(block: &[u8]) -> Result<Vec<DirEntry>, FsError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -100,7 +90,6 @@ pub fn find(block: &[u8], name: &str) -> Result<Option<(u32, u8)>, FsError> {
 }
 
 /// Инициализирует свежевыделенный блок каталога одной свободной записью на
-/// весь блок.
 pub fn init_empty_block(block: &mut [u8]) {
     for b in block.iter_mut() {
         *b = 0;
@@ -109,7 +98,6 @@ pub fn init_empty_block(block: &mut [u8]) {
 }
 
 /// Пишет пару `.`/`..` в свежеобнулённый блок каталога (используется mkfs и
-/// `mkdir`). `self_ino` — сам каталог, `parent_ino` — его родитель.
 pub fn init_dot_entries(block: &mut [u8], self_ino: u32, parent_ino: u32) {
     for b in block.iter_mut() {
         *b = 0;
@@ -127,8 +115,6 @@ pub fn init_dot_entries(block: &mut [u8], self_ino: u32, parent_ino: u32) {
 }
 
 /// Пытается вставить `(name, ino)` в блок каталога, расщепив запас существующей
-/// записи. `Ok(true)` при успехе, `Ok(false)`, если места нет (вызывающий
-/// выделяет новый блок), либо `NameTooLong`.
 pub fn insert_into_block(block: &mut [u8], name: &str, ino: u32) -> Result<bool, FsError> {
     let name_bytes = name.as_bytes();
     if name_bytes.len() > 255 {
@@ -164,9 +150,6 @@ pub fn insert_into_block(block: &mut [u8], name: &str, ino: u32) -> Result<bool,
 }
 
 /// Удаляет запись `name` из блока, сливая её `rec_len` с предыдущей записью
-/// (или обнуляя inode, если это первая запись).
-///
-/// `Ok(Some(inode))` — inode удалённой записи; `Ok(None)`, если такой записи нет.
 pub fn remove_from_block(block: &mut [u8], name: &str) -> Result<Option<u32>, FsError> {
     let entries = iter_entries(block)?;
     let mut prev_pos: Option<usize> = None;

@@ -1,34 +1,4 @@
 //! Чистый ABI `SIOCGIF*` для x86_64-Linux: `struct ifreq` (40 байт),
-//! `sockaddr` в его union'е и номера запросов.
-//!
-//! Это **чистая** половина ioctl-поверхности сети: кодирование/декодирование
-//! 40-байтного `ifreq` без единого обращения к ядру. Эффектный слой
-//! [`super::net_if_sys::if_ioctl`] только проверяет пользовательский указатель,
-//! копирует буфер и заполняет поля из `net::iface_stats()` — раскладка целиком
-//! здесь, поэтому `host-tests` включают ровно тот исходник, что компилирует
-//! ядро (свойство `net_if_abi`).
-//!
-//! Раскладка сверена с Linux UAPI (`include/uapi/linux/if.h`,
-//! `include/uapi/linux/sockios.h`, `include/uapi/linux/arp.h`,
-//! `include/uapi/asm-generic/socket.h`):
-//!
-//! ```text
-//! struct ifreq {                 // sizeof = 40, alignof = 8
-//!     char ifr_name[IFNAMSIZ];   // 16 байт, смещение 0
-//!     union {                    // 24 байта, смещение 16
-//!         struct sockaddr ifr_addr;   // 16 байт @16
-//!         short           ifr_flags;  // @16
-//!         int             ifr_mtu;    // @16
-//!         int             ifr_ifindex;// @16
-//!         struct ifmap    ifr_map;    // 24 байта
-//!         ...
-//!     } ifr_ifru;
-//! };
-//! ```
-//!
-//! `struct sockaddr_in` — `u16 sin_family` (native LE), `u16 sin_port`
-//! (network order), `u32 sin_addr`, 8 нулей; `struct sockaddr` для
-//! `SIOCGIFHWADDR` несёт `sa_family = ARPHRD_ETHER` и MAC в `sa_data[0..6]`.
 #![allow(dead_code)]
 
 /// `IFNAMSIZ`: длина `ifr_name` вместе с NUL.
@@ -53,22 +23,16 @@ pub const SOCKADDR_OFF: usize = UNION_OFF;
 pub const SOCKADDR_IN_SIZE: usize = 16;
 
 /// `sizeof(struct ifconf)` на x86_64: `int ifc_len` (4) + 4 байта выравнивания
-/// + `char *ifc_buf` (8) = 16.
 pub const IFCONF_SIZE: usize = 16;
 
 /// Смещение `ifc_buf` внутри `struct ifconf` (после `int` + padding).
 pub const IFCONF_BUF_OFF: usize = 8;
 
 // ─── запросы (SIOC*) ────────────────────────────────────────────────────────
-//
-// Значения — из `linux/sockios.h`; ioctl в Linux принимает их как
-// `unsigned long`, поэтому константы u64 и сравниваются с `sys_ioctl`-аргументом
-// без расширений.
 
 /// `SIOCGIFNAME`: имя интерфейса по `ifr_ifindex`.
 pub const SIOCGIFNAME: u64 = 0x8910;
 /// `SIOCGIFCONF`: перечисление интерфейсов в массив `ifreq` (аргумент —
-/// `struct ifconf`, не `ifreq`).
 pub const SIOCGIFCONF: u64 = 0x8912;
 /// `SIOCGIFFLAGS`: `short ifr_flags` (IFF_*).
 pub const SIOCGIFFLAGS: u64 = 0x8913;
@@ -116,10 +80,6 @@ pub const ARPHRD_ETHER: u16 = 1;
 pub const AF_INET: u16 = 2;
 
 // ─── статические проверки раскладки ─────────────────────────────────────────
-//
-// `repr(C)`-зеркала выравнивают ровно так же, как C на x86_64; `assert!` в
-// `const`-контексте падает на этапе компиляции, если UAPI-числа разойдутся с
-// тем, что кодируют функции ниже.
 
 #[repr(C)]
 struct IfreqLayout {
@@ -131,7 +91,6 @@ struct IfreqLayout {
 struct IfconfLayout {
     ifc_len: i32,
     // Явный padding: `char *` в C выравнивается на 8, а `[u8; 8]` — на 1,
-    // поэтому без этого поля repr(C) положил бы указатель на смещение 4.
     _pad: [u8; IFCONF_BUF_OFF - 4],
     ifc_buf: [u8; 8],
 }
@@ -155,10 +114,6 @@ const _: () = assert!(core::mem::offset_of!(IfconfLayout, ifc_buf) == IFCONF_BUF
 // ─── ifr_name ───────────────────────────────────────────────────────────────
 
 /// Длина имени в `ifr_name`: до первого NUL, иначе весь `IFNAMSIZ`.
-///
-/// Linux заполняет имя через `strscpy`, поэтому имя короче 16 байт всегда
-/// NUL-terminated; «16 байт без NUL» — легальное (хоть и невозможное для
-/// настоящего имени) состояние буфера, которое нельзя считать ошибкой чтения.
 pub fn ifname_len(req: &[u8; IFREQ_SIZE]) -> usize {
     req[..IFNAMSIZ]
         .iter()
@@ -167,18 +122,11 @@ pub fn ifname_len(req: &[u8; IFREQ_SIZE]) -> usize {
 }
 
 /// Имя интерфейса из `ifr_name` или `None`, если это не UTF-8.
-///
-/// Ядро сравнивает имена побайтово; `None` здесь значит «имени, которое можно
-/// сравнить со строкой, нет» — вызывающий отвечает `ENODEV`, а не паникует.
 pub fn read_ifname(req: &[u8; IFREQ_SIZE]) -> Option<&str> {
     core::str::from_utf8(&req[..ifname_len(req)]).ok()
 }
 
 /// Записать имя интерфейса в `ifr_name` (остаток — нули).
-///
-/// Имена длиннее `IFNAMSIZ - 1` обрезаются, как `strscpy`: ядро не выпускает
-/// имён из 16 байт без NUL, и обрезка — единственный способ остаться
-/// NUL-terminated.
 pub fn write_ifname(req: &mut [u8; IFREQ_SIZE], name: &str) {
     req[..IFNAMSIZ].fill(0);
     let n = name.len().min(IFNAMSIZ - 1);
@@ -234,11 +182,6 @@ pub fn write_ifconf_buf(conf: &mut [u8; IFCONF_SIZE], buf: u64) {
 // ─── sockaddr ───────────────────────────────────────────────────────────────
 
 /// `struct sockaddr_in` для IPv4: family `AF_INET`, порт в network order,
-/// адрес, 8 нулей.
-///
-/// `port` у `SIOCGIFADDR`/`SIOCGIFNETMASK` всегда 0 (Linux отдаёт `sin_port`
-/// как есть из конфигурации, а у интерфейса порта нет); параметр оставлен,
-/// чтобы функция была полной и host-свойство могло проверить порядок байт.
 pub fn sockaddr_in(addr: [u8; 4], port: u16) -> [u8; SOCKADDR_IN_SIZE] {
     let mut out = [0u8; SOCKADDR_IN_SIZE];
     out[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
@@ -249,7 +192,6 @@ pub fn sockaddr_in(addr: [u8; 4], port: u16) -> [u8; SOCKADDR_IN_SIZE] {
 }
 
 /// `struct sockaddr` для `SIOCGIFHWADDR`: `sa_family = ARPHRD_ETHER`,
-/// `sa_data[0..6] = MAC`, `sa_data[6..14]` — нули.
 pub fn sockaddr_hwaddr(mac: [u8; 6]) -> [u8; SOCKADDR_IN_SIZE] {
     let mut out = [0u8; SOCKADDR_IN_SIZE];
     out[0..2].copy_from_slice(&ARPHRD_ETHER.to_ne_bytes());

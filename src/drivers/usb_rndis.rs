@@ -1,17 +1,6 @@
 //! USB RNDIS link: управляющая последовательность, RX/TX-очереди и состояние.
-//!
-//! Транспорт (EP0 class-запросы и bulk-кольца) живёт в `drivers::xhci`; здесь —
-//! протокол поверх него и граница с сетевым стеком. Разделение намеренное:
-//! сетевой поток забирает кадры из очереди и кладёт свои, но никогда не ждёт
 //! контроллер USB, а поток `usb` никогда не берёт лок сетевого стека. Очереди
 //! ограничены, поэтому медленный потребитель теряет кадры (как переполненное
-//! TX-кольцо e1000), а не растит кучу ядра.
-//!
-//! Устройство поднимается в такой последовательности: INITIALIZE (1.0), QUERY
-//! physical medium (необязательно), QUERY MAC, SET packet filter — и только
-//! после ненулевого фильтра устройство начинает передавать кадры. Xid
-//! уникален для каждого запроса; ответ принимается только с тем же xid и
-//! только при успешном статусе.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -25,8 +14,6 @@ use crate::sync::spinlock::Spinlock;
 const QUEUE_DEPTH: usize = 64;
 
 /// `bInterface`-независимый транспорт EP0: послать encapsulated-команду и
-/// прочитать encapsulated-ответ. Реализация — в xHCI; ошибка любого шага —
-/// `None`.
 pub trait RndisTransport {
     fn command(&mut self, request: &[u8], response: &mut [u8]) -> Option<usize>;
 }
@@ -66,15 +53,9 @@ static RX_QUEUE: Spinlock<VecDeque<Vec<u8>>> = Spinlock::new(VecDeque::new());
 static TX_QUEUE: Spinlock<VecDeque<Vec<u8>>> = Spinlock::new(VecDeque::new());
 
 /// Сколько poll'ов между keepalive. Поток `usb` спит 1 тик между проходами,
-/// поэтому это примерно 5 секунд — требование RNDIS для соединения, которое
-/// иначе считается потерянным.
 const KEEPALIVE_POLLS: u32 = 5_000;
 
 /// Поднять RNDIS поверх готового транспорта.
-///
-/// Возвращает MAC и параметры устройства; `None` — любой обязательный шаг не
-/// завершился успехом. Состояние и очереди при этом остаются сброшенными, чтобы
-/// следующий повтор начинался с чистого листа.
 pub fn bring_up(t: &mut impl RndisTransport) -> Option<LinkInfo> {
     reset();
 
@@ -127,7 +108,6 @@ pub fn bring_up(t: &mut impl RndisTransport) -> Option<LinkInfo> {
     }
 
     // 3. MAC. Permanent address — то, что нужно DHCP; current address — запасной
-    // вариант для устройств, которые не отвечают на первый OID.
     let mac = query_mac(t, &mut next_xid, proto::OID_802_3_PERMANENT_ADDRESS)
         .or_else(|| query_mac(t, &mut next_xid, proto::OID_802_3_CURRENT_ADDRESS))?;
     let mac = normalize_mac(mac);
@@ -198,7 +178,6 @@ fn query_mac(
 
 /// Привести MAC к адресу, пригодному для DHCP: нулевой и multicast-адрес
 /// ломают ARP-ответы. Нулевому даётся постоянный локальный адрес, у multicast
-/// очищается младший бит первого октета.
 fn normalize_mac(mut mac: [u8; 6]) -> [u8; 6] {
     if mac == [0u8; 6] {
         return [0x02, 0x52, 0x4E, 0x44, 0x49, 0x53]; // 02:52:4e:44:49:53
@@ -208,7 +187,6 @@ fn normalize_mac(mut mac: [u8; 6]) -> [u8; 6] {
 }
 
 /// Сбросить состояние и обе очереди. Вызывается при подъёме и при потере
-/// устройства/перезапуске контроллера.
 pub fn reset() {
     *STATE.lock() = None;
     RX_QUEUE.lock().clear();
@@ -238,8 +216,6 @@ pub fn stats() -> Stats {
 // ─── RX: кадры от USB-потока к сетевому стеку ───────────────────────────────
 
 /// Положить принятый Ethernet-кадр в очередь для сетевого стека.
-///
-/// Вызывается из потока `usb` после разбора конверта. Очередь ограничена:
 /// переполнение считается потерей, а не поводом ждать сетевой стек.
 pub fn push_rx_frame(frame: &[u8]) {
     if frame.len() < 14 {
@@ -286,7 +262,6 @@ pub fn note_rx_error() {
 // ─── TX: кадры от сетевого стека к USB-потоку ───────────────────────────────
 
 /// Поставить Ethernet-кадр в очередь передачи. Возвращает длину кадра или 0,
-/// если канал не поднят либо очередь полна (сетевой стек повторит отправку).
 pub fn send(frame: &[u8]) -> usize {
     if frame.len() < 14 || frame.len() > 1518 {
         return 0;
@@ -328,7 +303,6 @@ pub fn note_tx_error() {
 // ─── Keepalive ──────────────────────────────────────────────────────────────
 
 /// Пора ли послать keepalive. Считает poll'ы, поэтому не зависит от тиков
-/// планировщика, которые в boot-меню могут стоять.
 pub fn keepalive_due() -> bool {
     let due = match STATE.lock().as_mut() {
         Some(s) => {
@@ -356,8 +330,6 @@ pub fn note_keepalive(ok: bool) {
 }
 
 /// Послать keepalive и проверить ответ. Вызывается из потока `usb`; при
-/// неудаче канал не сбрасывается — следующая попытка придёт через интервал, а
-/// данные продолжат идти, если устройство живо.
 pub fn keepalive(t: &mut impl RndisTransport, xid: u32) -> bool {
     let msg = proto::encode_keepalive(xid);
     let mut resp = [0u8; 64];

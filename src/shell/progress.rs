@@ -1,26 +1,5 @@
 //! Effectful console driver for the `ppkg install` progress UI.
-//!
-//! The pure model/renderers live in [`super::ppkg_progress`] (host-tested
-//! snapshots); this module is the thin I/O half: it selects a [`ProgressMode`]
-//! from the console's capabilities, feeds [`crate::pkg::apt::InstallObserver`]
-//! call-backs in, and writes the returned strings to serial + framebuffer.
-//!
-//! ## Capability model
-//!
-//! The Pagh framebuffer console understands `\n`, `\r` and `\x08` only — it has
-//! no cursor addressing (see [`crate::net::progress`], which documents the same
-//! constraint). Therefore:
-//!
-//!   * interactive framebuffer/VT session -> [`ProgressMode::CarriageReturn`]:
-//!     one live line redrawn with `\r`, completed package bars printed once above
-//!     it, no escape bytes ever written to the framebuffer;
-//!   * serial capture / background provisioning / `--quiet` ->
-//!     [`ProgressMode::Plain`]: no live UI at all, only the normal `ppkg:` lines
 //!     (acceptance runs assert on those and must not see ANSI noise);
-//!   * an ANSI-capable terminal can opt into the multi-line VT100 renderer with
-//!     `--progress=ansi` (cursor hide/show, `ESC[nA\rESC[K` repaint at 10 FPS).
-//!
-//! Nothing here changes install semantics: it only observes the transaction.
 
 use crate::pkg::apt::{InstallObserver, InstallPhase};
 
@@ -29,7 +8,6 @@ use super::ppkg_progress::{
 };
 
 /// Map the package layer's phase enum onto the UI model's (kept separate so the
-/// pure renderer has no dependency on `pkg::apt` and stays host-testable).
 fn ui_phase(phase: InstallPhase) -> Phase {
     match phase {
         InstallPhase::Download => Phase::Download,
@@ -70,8 +48,6 @@ impl ProgressDriver {
     }
 
     /// Write raw progress bytes to both consoles, mirroring the rest of the
-    /// shell I/O (framebuffer updates are skipped while the background mirror is
-    /// paused, exactly like [`crate::net::progress`]).
     fn out(&self, text: &str) {
         if text.is_empty() {
             return;
@@ -138,9 +114,6 @@ impl ProgressDriver {
     }
 
     /// End the transaction: erase any live block and print the final total once.
-    ///
-    /// Idempotent and safe on both the success and the error path (the shell calls
-    /// it unconditionally after `install_observed` returns).
     pub fn finish(&mut self) {
         if self.finished {
             return;
@@ -160,7 +133,6 @@ impl ProgressDriver {
                 let seq = self.cr.clear();
                 self.out(&seq);
                 // The final total as a permanent line (the live line held it while
-                // the transaction was running).
                 let line = self.model.cr_line(now);
                 let seq = self.cr.permanent(&line);
                 self.out(&seq);
@@ -200,7 +172,6 @@ impl InstallObserver for ProgressDriver {
             }
             _ => {
                 // Only the unpack phase is long and log-free (the fetch draws its
-                // own transport bar), so the live block covers exactly that span.
                 if phase == InstallPhase::Unpack {
                     self.start_live();
                     self.redraw();
@@ -233,10 +204,6 @@ impl InstallObserver for ProgressDriver {
 }
 
 /// Select the progress mode for an interactive session from console capability.
-///
-/// Called by the shell when no explicit `--progress=` was given: the framebuffer
-/// (and any VT built on it) gets the carriage-return renderer; a serial-only or
-/// mirrored/paused console gets plain lines so captured logs stay clean.
 pub fn auto_mode() -> ProgressMode {
     if crate::drivers::framebuffer::is_initialized() && !crate::log::fb_mirror_paused() {
         ProgressMode::CarriageReturn

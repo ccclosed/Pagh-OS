@@ -1,8 +1,5 @@
 //! Карта блоков inode ext2 (чтение): смещение в файле → номер блока ext2, в
 //! котором оно лежит; обход классических 12 direct + single/double/triple
-//! indirect (`ptrs_per_block = BS / 4 = 1024`).
-//!
-//! Путь записи и аллокации за EOF живёт в `ext2::mod` (`Tx::map_or_alloc`): он
 //! обязан выделять блоки и обновлять битмапы в той же транзакции журнала.
 
 #![allow(dead_code)]
@@ -31,9 +28,6 @@ fn read_ptr(fs: &Ext2Fs, block: u32, index: u32) -> Result<u32, FsError> {
 }
 
 /// Блок ext2, содержащий смещение `off` в файле, либо `None`, если логический
-/// блок не выделен (дыра или за последним блоком).
-///
-/// `Err` — только при ошибке нижележащего устройства.
 pub fn block_for_offset(fs: &Ext2Fs, inode: &Ext2Inode, off: u64) -> Result<Option<u32>, FsError> {
     let mut idx = off / super::structs::BS as u64;
     let ppb = PTRS_PER_BLOCK as u64;

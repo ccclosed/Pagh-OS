@@ -1,17 +1,4 @@
 //! USB storage: потоки подключения/отключения MSC-устройств.
-//!
-//! `xhci::poll()` только перечисляет устройство и складывает его slot id в
-//! очередь; BOT-команды (probe, разделы) выполняются здесь, потому что `poll`
-//! держит `CONTROLLER`, а спинлок нереентерабелен. Этот поток — единственный
-//! читатель очередей [`xhci::take_msc_pending`]/[`xhci::take_msc_removed`].
-//!
-//! Имена `usbN` выдаются монотонным счётчиком и не переиспользуются: старые
-//! `usb0p1` не должны алиаситься на новое устройство, пока открытые fd или
-//! mount-точки ещё ссылаются на прежнее. Идентичность тома между reboot — это
-//! `uuid`/label в uevent (S1c), а не `usbN`.
-//!
-//! Auto-mount здесь отсутствует намеренно: ядро только перечисляет и публикует
-//! событие; `mount(2)` вызывает root-композитор (S1d).
 
 use alloc::format;
 use alloc::string::String;
@@ -31,8 +18,6 @@ use crate::drivers::{self, xhci};
 static NEXT_USB_INDEX: AtomicU32 = AtomicU32::new(0);
 
 /// Снимок одного перечисленного тома для uevent и диагностики. Поля те же,
-/// что в 144-байтовой записи v2; держим их рядом, чтобы `ADD`/`CHANGE` не
-/// собирались из разных источников.
 #[derive(Clone)]
 pub struct DeviceRecord {
     pub dev: String,
@@ -45,7 +30,6 @@ pub struct DeviceRecord {
     pub uuid: [u8; 16],
     pub fs_class: u8,
     /// Последняя ошибка тома (ABI `error`); `push_state` может передать более
-    /// свежую, но снимок берёт это значение.
     pub error: u8,
     pub removable: bool,
     pub read_only: bool,
@@ -59,8 +43,6 @@ pub struct DeviceRecord {
     pub usb_index: u32,
     /// Прямая ссылка на устройство: после unregister `get_block` его уже не
     /// найдёт, а `umount2` обязан видеть dead-флаг.
-    /// `None` — устройство видно (ошибка ёмкости/блока), но блочного имени у
-    /// него нет.
     pub block: Option<Arc<dyn drivers::BlockDevice>>,
 }
 
@@ -80,8 +62,6 @@ fn next_index() -> Option<u32> {
 }
 
 /// Опубликовать `ERROR`-запись для имени, которое не стало `BlockDevice`
-/// (4K-блок, >2 TiB, нет носителя). Устройство остаётся видимым для UI: это
-/// `ADD`-состояние с `error != 0`, а не тихое исчезновение.
 fn emit_error(name: &str, vendor: [u8; 16], product: [u8; 32], fs: u8, err: u8, removable: bool) {
     let record = DeviceRecord {
         dev: String::from(name),
@@ -161,7 +141,6 @@ fn bring_up(slot_id: u8) -> bool {
     );
     if info.inquiry.pdt != 0 {
         // PDT != direct access — CD-ROM/tape/vendor. Честный отказ: Phase 1
-        // умеет только диски.
         crate::warn!(
             "usb-msc: {}: peripheral device type {:#x} is not direct-access; not a disk",
             name,
@@ -229,8 +208,6 @@ fn bring_up(slot_id: u8) -> bool {
     let count = partition::register_partitions(&block);
 
     // Имена, которые видны пользователю: разделы, а если таблицы нет —
-    // superfloppy (целое устройство). Целое устройство с таблицей не является
-    // томом, поэтому в uevent/снимке его нет.
     let mut names: Vec<String> = Vec::new();
     if count == 0 {
         let content = partition::classify(&*dev);
@@ -266,7 +243,6 @@ fn bring_up(slot_id: u8) -> bool {
             }
         }
         // pagh `format` пишет нулевой s_uuid; в этом случае идентичность GPT
-        // раздела — следующий по надёжности ключ (MBR/unknown — нули честно).
         if uuid == [0u8; 16] && count > 0 {
             if let Some(part) = partition_index(&node_name, &name) {
                 if let Some(guid) = partition::gpt_unique_guid(&*block, part) {
@@ -315,7 +291,6 @@ fn fs_class_name(content: PartitionContent) -> &'static str {
 fn remove(index: u32) {
     let prefix = format!("usb{}", index);
     // События — до удаления из таблицы: снимок, пришедший между шагами, должен
-    // видеть прежнее состояние с `surprise`, а не «устройство исчезло молча».
     let records: Vec<DeviceRecord> = DEVICES
         .lock()
         .iter()
@@ -327,7 +302,6 @@ fn remove(index: u32) {
         let was_mounted = record.mounted && !record.detached;
         if was_mounted {
             // Mount остаётся «stale» до umount2: I/O уже даёт EIO, а том
-            // нельзя объявлять clean. `unclean` — это «WAL не проверен».
             record.surprise = true;
             record.unclean = true;
             record.safe_to_remove = false;
@@ -340,7 +314,6 @@ fn remove(index: u32) {
         usb_uevent::push_state(&record, kind::REMOVE, error::NONE);
         if was_mounted {
             // Оставить запись, пока `umount2` не снимет stale-mount и не
-            // отправит UNMOUNTED: иначе у umount нет состояния для события.
             keep.push(record);
         }
     }
@@ -372,9 +345,6 @@ fn sanitize(src: &[u8]) -> String {
 }
 
 /// Поток `usb-storage`: probe новых устройств и снятие исчезнувших.
-///
-/// Просыпается каждый тик; работа ограничена одним устройством за проход, чтобы
-/// probe не задерживал обработку REMOVE (и наоборот).
 pub fn usb_storage_thread() {
     loop {
         let pending = xhci::take_msc_pending();
@@ -405,10 +375,6 @@ pub fn snapshot() -> alloc::vec::Vec<DeviceRecord> {
 // ─── mount(2)/umount2(2): только pagh-ext2 USB-тома ─────────────────────────
 
 /// Активное монтирование, созданное `mount(2)`.
-///
-/// `fs` держит журнал/суперблок живыми до `umount2`; `root` — корневой узел,
-/// который уже вставлен в VFS. `dev` — тот же `Arc`, что у `BlockDevice`, чтобы
-/// `umount2` видел dead-флаг после исчезновения устройства.
 struct ActiveMount {
     source: String,
     target: String,
@@ -453,9 +419,6 @@ fn mutate_record(dev: &str, change: impl FnOnce(&mut DeviceRecord)) -> Option<De
 }
 
 /// `mount(2)` для USB-тома: source — `usbN`/`usbNpM`, target — `"/" + source`
-/// (проверку формы делает syscall-слой). Монтируется только pagh-том:
-/// `Ext2Fs::mount_fs` пишет group descriptors и резервирует WAL, поэтому чужой
-/// ext2 здесь — отказ, а не «тихо поправим счётчики».
 pub fn mount(source: &str, target: &str) -> Result<(), MountError> {
     if !source.starts_with("usb") {
         return Err(MountError::NoDevice);
@@ -493,7 +456,6 @@ pub fn mount(source: &str, target: &str) -> Result<(), MountError> {
         Ok(fs) => fs,
         Err(e) => {
             // `mount_fs` делает Journal::recover до публикации; отказ здесь —
-            // это fail-closed replay (или I/O), и том нельзя объявлять живым.
             crate::warn!(
                 "usb-storage: mounting {} failed ({:?}); replay failed closed",
                 source,
@@ -537,10 +499,7 @@ pub fn mount(source: &str, target: &str) -> Result<(), MountError> {
 }
 
 /// `umount2(2)`. `force` — `MNT_FORCE`, допустим только для dead-устройства.
-///
-/// Живой том: busy → `EBUSY`; flush → `SYNCHRONIZE CACHE`; ошибка flush
 /// оставляет том смонтированным (UI не должен показывать «можно отключать»).
-/// Мёртвый том: detach разрешён, но без `MNT_FORCE` это `EIO` + `unclean`,
 /// потому что durable-гарантии нет.
 pub fn umount(target: &str, force: bool) -> Result<UmountOutcome, MountError> {
     let (source, dev) = {
@@ -570,7 +529,6 @@ pub fn umount(target: &str, force: bool) -> Result<UmountOutcome, MountError> {
                 record.mounted = true;
                 record.safe_to_remove = false;
                 // Durability не подтверждён: до следующего успешного flush/replay
-                // том честно «unclean», даже если остался смонтированным.
                 record.unclean = true;
             }) {
                 usb_uevent::push_state(&record, kind::ERROR, error::FLUSH_FAILED);

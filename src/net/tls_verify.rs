@@ -1,56 +1,5 @@
 //! Проверка подписей для верификатора X.509-сертификатов (серия issue #14) —
 //! чистый `core` + `alloc`, panic-free, самодостаточный.
-//!
-//! `verify_certificate_signature` диспетчеризует по OID AlgorithmIdentifier из
-//! `tbsCertificate.signature` (валидируется на равенство внешнему полю через
-//! `x509::parse_certificate`) и проверяет сырые байты `signatureValue` (из
-//! [`CertificateRef::signature`]) над точными байтами `tbs` публичным ключом
-//! ЭМИТЕНТА ([`SpkiKey`] из SPKI сертификата эмитента). Без сервисов ядра, RNG и
-//! host-вызовов.
-//!
-//! Поддерживаемая поверхность (каждое отображение фиксировано, без
-//! algorithm agility сверх неё):
-//!   * `sha256WithRSAEncryption` / `sha384WithRSAEncryption` /
-//!     `sha512WithRSAEncryption` — RSASSA-PKCS1-v1_5 над RSA SPKI;
-//!   * `ecdsa-with-SHA256` — ECDSA (P-256) над `ecPublicKey/prime256v1` SPKI;
-//!   * `ecdsa-with-SHA384` — ECDSA (P-384) над `ecPublicKey/secp384r1` SPKI;
-//!   * `Ed25519` — чистый Ed25519 над сырым 32-байтовым SPKI-ключом.
-//!
-//! Правила fail-closed:
-//!   * RSA-PSS-сертификаты (PSS OID семейства `rsaEncryption`) явно ОТВЕРГАЮТСЯ:
-//!     схема живёт в параметрах AlgorithmIdentifier, а неверно разобранные
-//!     PSS-параметры — классический вектор downgrade. Реальные цепочки Debian-
-//!     зеркал — PKCS1-v1_5 или ECDSA, так что доступность не страдает;
-//!     поддержка PSS — задокументированный follow-up, не мягкий fallback.
-//!   * RSA-модули меньше 2048 бит отвергаются (`MalformedKey`) независимо от
-//!     валидности подписи (минимум NIST SP 800-57 / CA/B).
-//!   * Любое несоответствие формы ключа/подписи между OID алгоритма и типом
-//!     ключа SPKI — жёсткая ошибка (`KeyTypeMismatch`), никогда не мягкая попытка.
-//!
-//! Кроме подписей X.509-цепочки модуль также проверяет сообщение TLS 1.3
-//! `CertificateVerify` (RFC 8446 §4.4.3) для `net::tls_auth`:
-//! [`verify_certificate_verify_signature`] диспетчеризует по согласованной
-//! [`Tls13Scheme`]. RSA-PSS там ОБЯЗАТЕЛЕН (RFC 8446 §4.2.3) и однозначен:
-//! идентификатор схемы фиксирует хеш, длину salt (= длину хеша) и trailer, так что
-//! поверхности параметров нет — это иное решение, чем отказ PSS OID выше, который
-//! существует потому, что внутри X.509 параметры PSS живут в сертификате, где ими
-//! управляет peer.
-//!
-//! В этом сообщении появляются два РАЗНЫХ хеша (RFC 8446 §4.4.3), и их смешение —
-//! баг, который API модуля спроектирован предотвращать:
-//!
-//!   * **transcript hash** считается хешем согласованного CIPHER SUITE — всегда 32
-//!     байта (SHA-256) для единственного suite, который согласует это ядро,
-//!     `Aes128GcmSha256`;
-//!   * **signature digest** — тот, что назван схемой подписи (SHA-384 для
-//!     `ecdsa_secp384r1_sha384`, …).
-//!
-//! Они независимы: P-384-сервер подписывает SHA-384-дайджест *от* 32-байтового
-//! транскрипт-хеша, и RFC 8446 это допускает. Гейтинг транскрипт-хеша по ширине
-//! дайджеста самой схемы поэтому отвергал каждый leaf схем SHA-384/SHA-512, хотя
-//! хеш согласованного suite был 32 байта. Гейт ширины принадлежит только suite:
-//! [`crate::net::tls_auth::verify_certificate_verify`] принимает длину хеша
-//! согласованного suite явным параметром и вообще не смотрит на ширину схемы.
 
 use super::x509::SpkiKey;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -73,29 +22,9 @@ pub const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0
 pub const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 
 /// TLS 1.3 `CertificateVerify` context string for the SERVER signature
-/// (RFC 8446 §4.4.3): NUL-terminated, prepended by 64 spaces by the caller.
 pub const TLS13_CTX_SERVER_CV: &[u8] = b"TLS 1.3, server CertificateVerify\0";
 
 /// The TLS 1.3 `CertificateVerify` signature schemes the verifier accepts
-/// (RFC 8446 §4.2.3).
-///
-/// Defined HERE, next to the backends it dispatches to, and re-exported by
-/// `net::tls_auth` (the single TLS-auth surface callers use) — there is no
-/// second declaration, so the accepted set cannot drift between layers. The
-/// pure layers never import embedded-tls types; the kernel call site
-/// (`net::tls::tls13_scheme`) maps the wire values 1:1.
-///
-/// Every variant names BOTH the key type and the digest signed with, and the
-/// digest is independent of the cipher suite's hash: `EcdsaSecp384r1Sha384`
-/// under an `Aes128GcmSha256` suite is a legal handshake, and the backend
-/// verifies exactly that (a SHA-384 ECDSA signature over the 32-byte suite
-/// transcript hash). There is consequently no separate "transcript width"
-/// method here — the only width that gates anything is the suite's.
-///
-/// Deliberately absent: `rsa_pkcs1_*` (banned for TLS 1.3 CertificateVerify
-/// — their presence in a handshake is a downgrade marker), `Ed448`,
-/// `EcdsaSecp521r1Sha512`, and PSS-with-PSS-key (`rsa_pss_pss_*` — the SPKI
-/// is `rsassaPss`, an algorithm family the X.509 layer rejects anyway).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tls13Scheme {
     EcdsaSecp256r1Sha256,
@@ -110,10 +39,6 @@ pub enum Tls13Scheme {
 const RSA_MIN_MODULUS_BITS: usize = 2048;
 
 /// Actual bit length of a big-endian modulus. The byte length overstates it
-/// by up to 8 bits when the top byte is small — a 256-byte modulus starting
-/// `0x01` is only 2041 bits, below the documented floor. The X.509 parser
-/// sign-strips INTEGERs, so `n` should never START with `0x00`, but this
-/// stays correct even for such caller-supplied input.
 fn modulus_bits(n: &[u8]) -> usize {
     match n.split_first() {
         None => 0,
@@ -122,16 +47,13 @@ fn modulus_bits(n: &[u8]) -> usize {
 }
 
 /// Why a certificate signature check refused to pass. Every variant is a
-/// hard reject — the chain is untrusted until a check returns `Ok(())`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigVerifyError {
     /// Signature algorithm OID outside the supported surface (including the
-    /// explicitly rejected RSA-PSS).
     UnsupportedAlg,
     /// SPKI key type does not fit the signature algorithm (RSA sig + EC key…).
     KeyTypeMismatch,
     /// SPKI key material malformed for the algorithm (short RSA modulus,
-    /// bad EC point encoding, wrong Ed25519 key length).
     MalformedKey,
     /// Signature blob malformed for the scheme (lengths, DER shape).
     MalformedSignature,
@@ -140,13 +62,6 @@ pub enum SigVerifyError {
 }
 
 /// Verify the signature of one certificate against the ISSUER's public key.
-///
-/// * `sig_alg` — the `tbsCertificate.signature` AlgorithmIdentifier OID
-///   (content bytes as decoded by the X.509 parser);
-/// * `tbs` — the exact raw `TBSCertificate` element bytes the signature is
-///   computed over ([`CertificateRef::tbs`]);
-/// * `signature` — the raw `signatureValue` bytes ([`CertificateRef::signature`]);
-/// * `key` — the issuer certificate's parsed SPKI key.
 pub fn verify_certificate_signature(
     sig_alg: &[u8],
     tbs: &[u8],
@@ -188,9 +103,6 @@ pub fn verify_certificate_signature(
 }
 
 /// Verify a TLS 1.3 `CertificateVerify` signature: dispatch on the
-/// negotiated [`Tls13Scheme`] and check `signature` over `message` (already
-/// built per RFC 8446 §4.4.3 by `net::tls_auth::certificate_verify_message`)
-/// with the authenticated LEAF key.
 pub fn verify_certificate_verify_signature(
     scheme: Tls13Scheme,
     message: &[u8],
@@ -217,7 +129,6 @@ pub fn verify_certificate_verify_signature(
 }
 
 /// Compare an OID against a known content-byte constant (`x509::oid_is`
-/// semantics: the decoded OID content of the AlgorithmIdentifier).
 fn oid_is(oid: &[u8], known: &[u8]) -> bool {
     oid == known
 }
@@ -235,9 +146,6 @@ where
         return Err(SigVerifyError::KeyTypeMismatch);
     };
     // Empty/oversized-INTEGER encodings are already rejected by the parser;
-    // a leading zero byte (positive-INTEGER padding) is legal and harmless
-    // for from_bytes_be. The floor is the ACTUAL bit length, not the byte
-    // length (see `modulus_bits`): a 256-byte modulus with a small top byte
     // is below 2048 bits and must be rejected.
     if modulus_bits(n) < RSA_MIN_MODULUS_BITS {
         return Err(SigVerifyError::MalformedKey);
@@ -256,8 +164,6 @@ where
 }
 
 /// ECDSA (P-256) verification. The certificate carries a DER-encoded
-/// `ECDSA-Sig-Value` (r,s); the SPKI point is the uncompressed 0x04 form the
-/// parser validated.
 fn verify_ecdsa_p256(point: &[u8], tbs: &[u8], signature: &[u8]) -> Result<(), SigVerifyError> {
     let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
         .map_err(|_| SigVerifyError::MalformedKey)?;
@@ -282,7 +188,6 @@ fn verify_ecdsa_p384(point: &[u8], tbs: &[u8], signature: &[u8]) -> Result<(), S
 }
 
 /// Pure Ed25519 verification (RFC 8410): 32-byte key, 64-byte signature,
-/// signed over the TBS bytes directly (no digest OID involved).
 fn verify_ed25519(pk: &[u8], tbs: &[u8], signature: &[u8]) -> Result<(), SigVerifyError> {
     let pk: [u8; 32] = <[u8; 32]>::try_from(pk).map_err(|_| SigVerifyError::MalformedKey)?;
     let verifying =
@@ -296,11 +201,6 @@ fn verify_ed25519(pk: &[u8], tbs: &[u8], signature: &[u8]) -> Result<(), SigVeri
 }
 
 /// RSASSA-PSS verification for one digest width — the TLS 1.3
-/// `CertificateVerify` scheme for RSA keys (RFC 8446 §4.2.3). The scheme
-/// identifier fully determines the parameters (hash = the digest, salt
-/// length = hash length, trailer 0xBC), which is exactly what
-/// `rsa::pss::VerifyingKey::new` constructs — unlike the X.509 PSS OID, there
-/// are no peer-controlled parameters here (see the module docs).
 fn verify_rsa_pss<D>(
     message: &[u8],
     signature: &[u8],
@@ -313,7 +213,6 @@ where
         return Err(SigVerifyError::KeyTypeMismatch);
     };
     // Same modulus floor as the PKCS1-v1_5 path: TLS does not make a weak
-    // key acceptable.
     if modulus_bits(n) < RSA_MIN_MODULUS_BITS {
         return Err(SigVerifyError::MalformedKey);
     }
@@ -351,9 +250,7 @@ mod tests {
     }
 
     /// The modulus floor is the ACTUAL bit length, not the byte length: a
-    /// 256-byte modulus with a small top byte (2041..2047 bits) is below the
     /// documented 2048-bit floor and must be rejected, while an exactly
-    /// 2048-bit modulus passes the gate (and only then fails cryptographically).
     #[test]
     fn modulus_floor_is_bit_exact() {
         // 256 bytes, top byte 0x01 → 2041 bits: BELOW the floor.
@@ -366,7 +263,6 @@ mod tests {
             Err(SigVerifyError::MalformedKey)
         );
         // 255 bytes, top byte 0xFF → 2040 bits: BELOW the floor (byte-length
-        // alone would have flagged this one correctly; bit-length agrees).
         let short = SpkiKey::Rsa {
             n: &[0xff; 255],
             e: &[0x01, 0x00, 0x01],
@@ -376,8 +272,6 @@ mod tests {
             Err(SigVerifyError::MalformedKey)
         );
         // Exactly 2048 bits, odd (a key rsa would even construct): the gate
-        // passes and the failure moves to the cryptographic step (bogus
-        // signature) — anything but MalformedKey here.
         let mut n_exact = [0x01u8; 256];
         n_exact[0] = 0x80; // top bit set → exactly 2048 bits; last byte 0x01 → odd
         let exact = SpkiKey::Rsa {
@@ -434,7 +328,6 @@ mod tests {
     }
 
     /// Signature-blob shape errors for Ed25519: key must be 32 bytes and the
-    /// signature exactly 64.
     #[test]
     fn ed25519_shape_errors() {
         let key = SpkiKey::Ed25519 { key: &[0u8; 31] };

@@ -1,17 +1,5 @@
 //! Чистый POSIX/ustar reader и writer для слоя Debian-пакетов.
-//!
 //! Чистая, только `core` + `alloc`, allocation-bounded и **panic-free** логика,
-//! разделяемая с `host-tests` (R11.6). [`read_tar`] перечисляет (распакованный)
-//! поток `data.tar` в заимствованные записи [`TarEntry`], выставляя содержимое каждого
-//! regular file как zero-copy срез входа, при этом проверяя checksum и
-//! согласованность длины каждого 512-байтового ustar-заголовка, никогда не читая за
-//! буфер (R9.5, R9.6). [`write_tar`] — обратная операция: выдаёт валидный ustar-поток,
-//! так что round-trip свойство (R9.7) выполняется для любого набора именованных
-//! записей.
-//!
-//! Модуль намеренно самодостаточен: он не зависит ни от чего из `deb.rs` (или любого
-//! другого модуля ядра), так что может `#[path]`-включаться host-крейтом и
-//! компилироваться тем же `#![no_std]`-ядром.
 #![allow(dead_code)]
 
 use alloc::string::String;
@@ -48,11 +36,7 @@ pub enum TarType {
     /// **verbatim** — the extractor never resolves or normalizes it (issue #18).
     Symlink,
     /// A hard link (`typeflag` `'1'`): [`TarEntry::link_target`] is the *archive*
-    /// path of another member this entry shares an inode with.
-    ///
     /// Split out of `Symlink` by issue #18: the two need opposite handling (a
-    /// symlink is created immediately and may dangle, while a hard link needs its
-    /// target to exist first), and dpkg's archives carry both.
     Hardlink,
     /// Any other entry kind (device, fifo, ...).
     Other,
@@ -62,15 +46,8 @@ pub enum TarType {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct TarEntry<'a> {
     /// The entry's path, taken from the NUL-trimmed `name` field.
-    ///
-    /// Long paths arrive either as a GNU `'L'`/"@LongLink" header (the path is then
-    /// borrowed from that header's content) or through the ustar `prefix` field;
-    /// join the two with [`effective_path`] before using the entry.
     pub path: &'a str,
     /// The ustar `prefix` field, empty for GNU-format archives.
-    ///
-    /// The canonical path is `prefix + "/" + path` when this is non-empty. It is
-    /// kept separate so [`TarEntry`] stays a zero-copy `Copy` view of the input.
     pub prefix: &'a str,
     /// The entry kind, classified from the `typeflag` byte.
     pub kind: TarType,
@@ -85,26 +62,9 @@ pub struct TarEntry<'a> {
 }
 
 /// Owned metadata of one archive member — everything [`TarEntry`] carries except
-/// the content bytes.
-///
-/// This is the currency of the **streaming two-pass** `.deb` install (apt-fast
-/// W1): pass 1 decompresses `data.tar` and collects one `TarMeta` per member
-/// (paths, kinds, modes, sizes, link targets — no content), the planner runs over
-/// that list, and pass 2 decompresses again and writes each regular file as its
-/// bytes stream past. Peak heap is therefore the metadata and small decode
-/// buffers, not the decompressed archive plus a `Vec<TarEntry>`.
-///
-/// `path` is the **effective** path: the ustar `prefix` field (or a GNU `'L'` /
-/// pax `path=` value) is already joined, so callers never need
-/// [`effective_path`] on it.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct TarMeta {
     /// The member's ordinal in the stream (0-based, extension headers excluded).
-    ///
-    /// This is the key the metadata plan uses to decide, in pass 2, whether an
-    /// arriving member was accepted and how to install it. [`TarMeta::from_entry`]
-    /// leaves it 0 because a borrowed entry list carries no stream position; the
-    /// in-memory adapter stamps the list index.
     pub index: usize,
     /// The member's effective, root-relative path (prefix joined with `/`).
     pub path: String,
@@ -120,7 +80,6 @@ pub struct TarMeta {
 
 impl TarMeta {
     /// Project a borrowed [`TarEntry`] onto owned metadata (for the in-memory
-    /// adapter and for the plan-equivalence tests).
     pub fn from_entry(entry: &TarEntry<'_>) -> TarMeta {
         TarMeta {
             index: 0,
@@ -145,30 +104,18 @@ pub enum TarError {
     /// The declared content or padding extends beyond the end of the buffer.
     Truncated,
     /// A pax extension record (`'x'`/`'g'`) is malformed. A stream the parser
-    /// cannot interpret is refused as a whole rather than mis-read entry by entry.
     BadExtension,
     /// A symlink/hard link entry carries an empty or unusable link target.
     BadLinkTarget,
     /// A GNU/pax extension header's value exceeded [`STREAM_MAX_EXTENSION`]; such
-    /// a value could not be a path (`PATH_MAX` is far smaller), so the stream is
-    /// refused instead of buffering it.
     ExtensionTooLarge,
     /// The stream carried more members than [`STREAM_MAX_MEMBERS`]. A 64 MiB
-    /// `data.tar` cannot reach this under the `.deb` decompressed cap; the limit
-    /// only exists so a future cap increase cannot turn a hostile archive into an
-    /// unbounded metadata allocation.
     TooManyEntries,
     /// The [`TarVisitor`] refused the stream. The visitor owns the reason (e.g. a
-    /// filesystem error during the streaming install); this variant is only the
-    /// sentinel that stops the walk.
     VisitorFailure,
 }
 
 /// Parse an octal ASCII numeric field.
-///
-/// ustar numeric fields are octal digits, optionally surrounded by leading spaces
-/// and terminated by a NUL or space. An empty/all-blank field parses to `0`. Returns
-/// `None` if a non-octal byte appears or if a digit follows a terminator, or on
 /// arithmetic overflow. Never panics.
 fn parse_octal(field: &[u8]) -> Option<u64> {
     let mut value: u64 = 0;
@@ -201,7 +148,6 @@ fn parse_octal(field: &[u8]) -> Option<u64> {
 }
 
 /// Recompute a ustar header checksum: the unsigned sum of all 512 bytes with the
-/// 8-byte checksum field (`148..156`) treated as ASCII spaces (`0x20`).
 fn header_checksum(block: &[u8]) -> u64 {
     let mut sum: u64 = 0;
     let mut i = 0;
@@ -233,46 +179,14 @@ fn round_to_block(n: u64) -> Option<u64> {
 }
 
 /// Enumerate the entries of a (decompressed) ustar/gnu/pax `data.tar` stream.
-///
-/// Iterates fixed 512-byte headers, stopping at the end-of-archive marker (a header
-/// whose `name` field begins with a NUL byte, which also covers the conventional two
-/// trailing zero blocks). For each entry it parses the name, mode, size, and
-/// typeflag, validates the header checksum, and exposes regular-file content as a
-/// zero-copy slice. Never reads past `buf` and never panics (R9.5, R9.6).
-///
 /// # Long paths and long link targets (issue #18)
-///
-/// Three encodings exist in the wild and all three are understood:
-///
-///   * **GNU** — a `'L'` header (`././@LongLink`) whose *content* is the path of the
-///     **next** entry, and a `'K'` header the same for its link target. The
-///     extension headers are not entries themselves; the borrowed path comes from
-///     the extension's content, so [`TarEntry`] stays zero-copy.
-///   * **ustar** — the `prefix` field, joined as `prefix + "/" + path` by
-///     [`effective_path`].
-///   * **pax** — an `'x'` (per-entry) or `'g'` (global) record stream; the `path=`
-///     and `linkpath=` keys are applied to the following entries. Other keys are
-///     ignored, but a *malformed* record refuses the whole archive
-///     ([`TarError::BadExtension`]) rather than risking a mis-read.
-///
 /// Before issue #18 only the 100-byte `name` field was read, so a long path was
-/// silently truncated and the file was installed under the wrong name.
-///
-/// Errors:
-///   * [`TarError::BadHeaderChecksum`] — stored checksum mismatch or unparseable.
-///   * [`TarError::BadSizeField`] — the octal `size` field is malformed.
 ///   * [`TarError::LengthInconsistent`] — a length/padding computation overflows.
-///   * [`TarError::Truncated`] — a header or content runs past the buffer end.
-///   * [`TarError::BadExtension`] — a pax record is malformed.
-///   * [`TarError::BadLinkTarget`] — a link entry has no usable target.
 pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
 
     // State carried by the extension headers, all borrowed from `buf`:
-    // pending long name (`'L'` or pax `path=`), pending link target (`'K'` or pax
-    // `linkpath=`), and — for pax `'g'` — the same values applied to every
-    // following entry until the archive ends.
     let mut next_path: Option<&str> = None;
     let mut next_link: Option<&str> = None;
     let mut global_path: Option<&str> = None;
@@ -307,8 +221,6 @@ pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
         let mode = parse_octal(&block[OFF_MODE..END_MODE]).unwrap_or(0) as u32;
 
         // Locate the content slice, bounds-checked against the buffer. Every entry
-        // (including the extension headers) declares its own size, so this happens
-        // before the kind is acted upon.
         let content_start = offset + BLOCK;
         let size_usize = usize::try_from(size).map_err(|_| TarError::LengthInconsistent)?;
         let content_end = content_start
@@ -330,8 +242,6 @@ pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
         }
 
         // Path from the NUL-trimmed name field; must be valid UTF-8 to borrow as &str.
-        // (Corruption in the name flips the checksum and is rejected above, so this is
-        // only reached for checksum-valid headers.)
         let name_bytes = nul_trim(&block[OFF_NAME..END_NAME]);
         let name = core::str::from_utf8(name_bytes).map_err(|_| TarError::LengthInconsistent)?;
         let prefix_bytes = nul_trim(&block[OFF_PREFIX..END_PREFIX]);
@@ -340,7 +250,6 @@ pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
 
         match block[OFF_TYPEFLAG] {
             // GNU long name (`L`) / long link target (`K`): the content is the value
-            // for the next entry. Neither is an entry of its own.
             b'L' => {
                 next_path = Some(str_from_nul_padded(content)?);
                 offset = next;
@@ -352,7 +261,6 @@ pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
                 continue;
             }
             // pax extended headers: apply `path=`/`linkpath=` to the following entry
-            // (`x`) or to every following entry (`g`).
             b'x' | b'g' => {
                 let (p_path, p_link) = parse_pax_records(content)?;
                 if block[OFF_TYPEFLAG] == b'g' {
@@ -385,9 +293,6 @@ pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
         };
 
         // The pending extension value wins over the header field; the per-entry one
-        // is consumed, the global one persists.
-        // A per-entry extension wins over the global one, which wins over the
-        // 100-byte `name` field.
         let path = next_path.or(global_path).unwrap_or(name);
         let link_target = if matches!(kind, TarType::Symlink | TarType::Hardlink) {
             let header_link = core::str::from_utf8(nul_trim(&block[OFF_LINKNAME..END_LINKNAME]))
@@ -416,19 +321,11 @@ pub fn read_tar(buf: &[u8]) -> Result<Vec<TarEntry<'_>>, TarError> {
 }
 
 /// A NUL- (and padding-) terminated string from an extension header's content.
-///
-/// GNU `'L'`/`'K'` contents are NUL-terminated; pax values are not, which is why
-/// the trailing NULs are trimmed rather than required.
 fn str_from_nul_padded(content: &[u8]) -> Result<&str, TarError> {
     core::str::from_utf8(nul_trim(content)).map_err(|_| TarError::LengthInconsistent)
 }
 
 /// Parse a pax extension payload into its `path=` and `linkpath=` keys.
-///
-/// A record is `<decimal length> <key>=<value>\n`, where the length covers the whole
-/// record including the length field itself. Unknown keys are ignored; a malformed
-/// record is [`TarError::BadExtension`], because guessing here would install files
-/// under wrong names.
 fn parse_pax_records(content: &[u8]) -> Result<(Option<&str>, Option<&str>), TarError> {
     let mut path = None;
     let mut link = None;
@@ -471,10 +368,6 @@ fn parse_pax_records(content: &[u8]) -> Result<(Option<&str>, Option<&str>), Tar
 }
 
 /// The entry's effective path: `prefix + "/" + path` when the ustar `prefix` field
-/// is set, else `path` itself.
-///
-/// The join allocates only for prefixed entries; the common (GNU-format) case stays
-/// a borrow of the input buffer.
 pub fn effective_path(entry: &TarEntry<'_>) -> String {
     if entry.prefix.is_empty() {
         String::from(entry.path)
@@ -488,8 +381,6 @@ pub fn effective_path(entry: &TarEntry<'_>) -> String {
 }
 
 /// Write a zero-padded octal numeric field of width `field.len()`: `width - 1`
-/// octal digits followed by a trailing NUL. High bits beyond the field width are
-/// dropped (callers only pass values that fit).
 fn write_octal(field: &mut [u8], mut value: u64) {
     let last = field.len() - 1;
     field[last] = 0;
@@ -502,7 +393,6 @@ fn write_octal(field: &mut [u8], mut value: u64) {
 }
 
 /// Write the 8-byte checksum field as 6 octal digits, a NUL, then a space — the
-/// conventional ustar encoding that [`header_checksum`] / [`parse_octal`] accept.
 fn write_chksum(field: &mut [u8], mut value: u64) {
     // field is exactly 8 bytes.
     field[6] = 0;
@@ -516,14 +406,11 @@ fn write_chksum(field: &mut [u8], mut value: u64) {
 }
 
 /// How [`write_tar_members`] encodes a path that does not fit the 100-byte `name`
-/// field.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum TarFormat {
     /// ustar `prefix` (`prefix + "/" + name`), what `--format=ustar` produces.
-    /// Paths that fit neither field fall back to a GNU `'L'` header.
     UstarPrefix,
     /// GNU `'L'`/`'K'` headers for every long path/target, what dpkg's `tar`
-    /// produces by default.
     GnuLongName,
 }
 
@@ -541,14 +428,8 @@ pub enum TarMember<'a> {
 }
 
 /// Emit a valid ustar/GNU stream for `members`, using `format` for long paths.
-///
 /// This is the fixture builder for the link tests (issue #18): it can produce
-/// symlinks, hard links, GNU `'L'`/`'K'` extension headers and ustar `prefix`
-/// paths, so the parser's handling of all of them is exercised by properties
 /// instead of hand-assembled byte buffers. Pure and panic-free; a member whose
-/// path or target exceeds the representable length is dropped rather than
-/// truncated (a truncated path would be a wrong entry, which is exactly the bug
-/// this writer exists to catch).
 pub fn write_tar_members(members: &[TarMember<'_>], format: TarFormat) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -671,11 +552,6 @@ fn append_padded(out: &mut Vec<u8>, data: &[u8]) {
 }
 
 /// Emit a valid ustar stream for the given `(name, content)` entries.
-///
-/// Each entry is written as a 512-byte regular-file (`typeflag '0'`) header with
-/// mode `0644`, the correct octal size, a valid `ustar\0`/`00` magic, and a correct
-/// checksum, followed by the content padded up to a 512-byte boundary. The archive is
-/// terminated by two zero blocks. This is the inverse of [`read_tar`], enabling the
 /// round-trip property (R9.7). Pure and panic-free.
 pub fn write_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let members: Vec<TarMember<'_>> = entries
@@ -686,38 +562,15 @@ pub fn write_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 // ───────────────────────── streaming metadata scan (W1) ─────────────────────────
-//
-// The two-pass `.deb` install (apt-fast W1) needs to walk a `data.tar` that is
-// never fully resident: pass 1 collects member metadata, pass 2 writes content as
-// it decompresses. `read_tar` materializes a `Vec<TarEntry>` over one buffer, so
-// it cannot do either. `TarWalker` is the incremental equivalent: it accepts the
-// decompressed stream in arbitrary chunks, parses the same ustar/GNU/pax encodings
-// with the same checks, emits one [`TarMeta`] per member and forwards regular-file
-// content to the visitor chunk by chunk. It is pure, allocation-bounded (the only
 // unbounded-looking thing, an extension value, is capped) and panic-free like the
-// rest of this module.
 
 /// Upper bound on a GNU/pax extension value (long member path or link target)
-/// that the streaming walker buffers before refusing the stream.
-///
-/// `PATH_MAX` on Linux is 4096, so 64 KiB is far beyond any path a package builder
-/// emits while still keeping a hostile `'L'` header from asking for an unbounded
-/// buffer. Exceeding it is [`TarError::ExtensionTooLarge`].
 pub const STREAM_MAX_EXTENSION: usize = 64 * 1024;
 
 /// Upper bound on the members [`TarWalker`] will emit (see
-/// [`TarError::TooManyEntries`]).
-///
-/// A 64 MiB decompressed `data.tar` can hold at most 131 072 512-byte headers, so
-/// a real archive cannot reach this limit under the `.deb` decompressed cap; it
-/// exists only so that raising that cap could never turn a hostile archive into an
-/// unbounded metadata allocation.
 pub const STREAM_MAX_MEMBERS: usize = 200_000;
 
 /// Visitor interface of [`TarWalker`]: exactly one `on_entry` per member header,
-/// followed (for regular files only) by `on_data` calls carrying the content in
-/// stream order. Non-regular content and the contents of GNU/pax extension headers
-/// are consumed internally and never forwarded.
 pub trait TarVisitor {
     /// One member header was parsed (and validated) — `meta` is its metadata.
     fn on_entry(&mut self, meta: &TarMeta) -> Result<(), TarError>;
@@ -739,11 +592,6 @@ enum WalkState {
 }
 
 /// Incremental ustar/GNU/pax scanner (see the module section comment above).
-///
-/// Feed decompressed `data.tar` bytes with [`TarWalker::push`] and terminate with
-/// [`TarWalker::finish`]. The parser state is entirely inside the walker, so
-/// arbitrary chunk boundaries are supported: a header or a file's content may be
-/// split across any number of `push` calls.
 pub struct TarWalker {
     state: WalkState,
     /// Partial header accumulated across pushes.
@@ -754,7 +602,6 @@ pub struct TarWalker {
     /// Padding bytes still owed after the current member's content.
     pad: usize,
     /// Metadata of the member whose content is being forwarded (`None` while an
-    /// extension header is being consumed).
     current: Option<TarMeta>,
     /// Typeflag of the GNU/pax extension being consumed, if any.
     extension: Option<u8>,
@@ -793,7 +640,6 @@ impl TarWalker {
     }
 
     /// Consume one chunk of the decompressed stream, emitting metadata/content to
-    /// `visitor`. Never reads outside `chunk`; never panics.
     pub fn push<V: TarVisitor>(
         &mut self,
         mut chunk: &[u8],
@@ -802,7 +648,6 @@ impl TarWalker {
         while !chunk.is_empty() {
             match self.state {
                 // Trailing bytes after the end-of-archive marker are ignored, as in
-                // `read_tar` (a tar may be followed by unrelated padding).
                 WalkState::Done => return Ok(()),
                 WalkState::Header => {
                     let take = core::cmp::min(BLOCK - self.header_len, chunk.len());
@@ -849,8 +694,6 @@ impl TarWalker {
     }
 
     /// Finish the stream: a clean end is either the end-of-archive marker or a
-    /// stream that stopped exactly on a header boundary (which `read_tar` also
-    /// accepts). A partial header, content or padding is [`TarError::Truncated`].
     pub fn finish<V: TarVisitor>(&mut self, _visitor: &mut V) -> Result<(), TarError> {
         match self.state {
             WalkState::Done => Ok(()),
@@ -862,7 +705,6 @@ impl TarWalker {
     /// Parse the 512-byte header just accumulated in [`Self::header`].
     fn begin_entry<V: TarVisitor>(&mut self, visitor: &mut V) -> Result<(), TarError> {
         // Copy the header out of `self` so the parsing below can borrow the walker
-        // fields mutably without fighting the borrow checker.
         let block = self.header;
 
         // End-of-archive: a zero `name` block (covers the two trailing zero blocks).
@@ -889,8 +731,6 @@ impl TarWalker {
 
         match block[OFF_TYPEFLAG] {
             // GNU long name (`L`) / long link target (`K`) and pax extended headers
-            // (`x`/`g`) carry values for the following member(s), not entries of
-            // their own. Their payload is buffered (bounded) and parsed when complete.
             b'L' | b'K' | b'x' | b'g' => {
                 if size > STREAM_MAX_EXTENSION as u64 {
                     return Err(TarError::ExtensionTooLarge);
@@ -911,7 +751,6 @@ impl TarWalker {
                     _ => TarType::Other,
                 };
                 // Effective path: the pending per-entry extension wins over the
-                // global one, which wins over the ustar `prefix`/`name` fields.
                 let path = match self.next_path.take().or_else(|| self.global_path.clone()) {
                     Some(p) => p,
                     None if prefix.is_empty() => String::from(name),
@@ -933,7 +772,6 @@ impl TarWalker {
                     }
                 } else {
                     // Matches `read_tar`: a pending link value never survives a
-                    // non-link member.
                     self.next_link = None;
                     String::new()
                 };
@@ -956,7 +794,6 @@ impl TarWalker {
 
         if size == 0 {
             // No content bytes: apply an extension value (if this was one) and go
-            // straight to the padding/header state.
             self.end_content()?;
         } else {
             self.state = WalkState::Content;
@@ -965,7 +802,6 @@ impl TarWalker {
     }
 
     /// The current member's declared content is complete: apply an accumulated
-    /// extension value, then move to its padding (if any) or the next header.
     fn end_content(&mut self) -> Result<(), TarError> {
         if let Some(kind) = self.extension.take() {
             match kind {
@@ -1016,10 +852,6 @@ impl Default for TarWalker {
 }
 
 /// Scan an in-memory tar stream into **metadata only** with [`TarWalker`].
-///
-/// This is the pass-1 building block for callers that already hold a decompressed
-/// archive (tests, the in-memory adapter). It allocates one [`TarMeta`] per member
-/// and never copies content.
 pub fn scan_tar_meta(buf: &[u8]) -> Result<Vec<TarMeta>, TarError> {
     struct Collect(Vec<TarMeta>);
     impl TarVisitor for Collect {

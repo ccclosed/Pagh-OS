@@ -1,20 +1,4 @@
 //! Свой IPv4-слой: маршрутизация, фрагментация (отправка), сборка датаграмм
-//! (приём) и ICMP echo.
-//!
-//! Заметки по устройству:
-//!   * Маршрутизация: назначение внутри настроенной подсети -> ARP-разрешение
-//!     самого назначения; иначе через шлюз по умолчанию; limited broadcast
-//!     всегда идёт на broadcast MAC без ARP (это нужно DHCP до появления любого
-//!     адреса).
-//!   * Отправка: payload'ы больше MTU фрагментируются на чанки, чья байтовая
-//!     длина кратна 8 (кроме последнего), как требует RFC 791; каждый фрагмент
-//!     несёт один и тот же identification.
-//!   * Приём: фрагментированные датаграммы собираются в ограниченных буферах
-//!     (макс. 4 одновременно, время жизни 10 с); полные датаграммы диспетчеризуются
-//!     в ICMP/UDP/TCP ровно один раз.
-//!   * ICMP: echo-запросы отвечаются нативно; echo-ответы разрешают
-//!     зарегистрированных ping-waiter'ов (`net::ping`).
-//!
 //! Все функции выполняются под локом стека из thread-контекста.
 
 use alloc::vec::Vec;
@@ -121,10 +105,6 @@ impl Reassembler {
             Some(b) => b,
             None => {
                 // CAP превышен -> тихо дропнуть (намеренно). Заметьте: буфер
-                // создаётся, даже когда ЭТОТ фрагмент последний (MF=0): фрагменты
-                // приходят в любом порядке, и отказ создать буфер здесь потерял бы
-                // записанный total — датаграмма тогда никогда не завершится с
-                // приходом более поздних фрагментов.
                 if self.bufs.len() >= REASM_CAP {
                     return None;
                 }
@@ -160,8 +140,6 @@ impl Reassembler {
 // ─── Ingress ─────────────────────────────────────────────────────────────────
 
 /// Обработать один IP-пакет, принятый с провода (`pkt` начинается с IP-заголовка).
-/// Диспетчеризует по нибблу версии; оба семейства валидируют, собирают при
-/// необходимости и диспетчеризуют по протоколу.
 pub(crate) fn input(st: &mut Stack, pkt: &[u8], eth_src: Mac, now: u64) {
     match pkt.first().map(|b| b >> 4) {
         Some(4) => input_v4(st, pkt, now),
@@ -171,15 +149,12 @@ pub(crate) fn input(st: &mut Stack, pkt: &[u8], eth_src: Mac, now: u64) {
 }
 
 /// Обработать один IPv6-пакет. Также обслуживает NDP (NS/NA) и Router
-/// Advertisements (SLAAC): RA с autonomous on-link префиксом настраивает наш
-/// глобальный адрес и маршрутизатор по умолчанию (RFC 4862).
 fn input_v6(st: &mut Stack, pkt: &[u8], eth_src: Mac, now: u64) {
     let Some((h, payload)) = ipv6_parse(pkt) else {
         return;
     };
 
     // Принимать пакеты, адресованные нам (глобальный SLAAC-адрес или link-local),
-    // плюс node-local/link-local multicast'ы, на которые опирается NDP.
     let ll = st.ll_addr6;
     let global = st.cidr6.map(|c| c.addr);
     let dst = h.dst;
@@ -200,9 +175,6 @@ fn input_v6(st: &mut Stack, pkt: &[u8], eth_src: Mac, now: u64) {
         let is_ra = payload.first() == Some(&wire::ICMPV6_ROUTER_ADVERT);
         if is_ndp || is_ra {
             // Anti-off-link-spoof проверки RFC 4861: ND/RA-сообщения валидны
-            // только с hop limit 255 (у forward'нутого пакета он уменьшен) и
-            // on-link (link-local или unspecified для DAD solicitation)
-            // источником. Off-link атакующий не может подделать ни то, ни другое.
             if h.hop_limit != 255 {
                 return;
             }
@@ -218,7 +190,6 @@ fn input_v6(st: &mut Stack, pkt: &[u8], eth_src: Mac, now: u64) {
         if is_ndp {
             if let Some(p) = wire::ndp_parse(h.src, h.dst, payload) {
                 // Link-layer отправитель — Ethernet-источник, а не байты из
-                // IPv6-заголовка (там были next-header/hop-limit/src).
                 let mac = Mac(eth_src.0);
                 // (временно вынесено, чтобы занять остальной стек)
                 let mut nd = core::mem::take(&mut st.nd);
@@ -276,8 +247,6 @@ fn rest_first(rest: &[u8]) -> u8 {
 }
 
 /// Применить префикс Router Advertisement (SLAAC). Идентификатор интерфейса
-/// берётся из нашего EUI-64 link-local адреса, так что настроенный адрес стабилен
-/// между загрузками.
 fn ra_apply(st: &mut Stack, router: Ipv6Addr, pi: wire::PrefixInfo) {
     if !pi.on_link || !pi.autonomous || pi.valid_lifetime_secs == 0 || pi.prefix_len == 0 {
         return;
@@ -300,7 +269,6 @@ fn ra_apply(st: &mut Stack, router: Ipv6Addr, pi: wire::PrefixInfo) {
     if changed {
         crate::info!("net: SLAAC address {} via router {}", addr, router);
         // Непрошеный NA, чтобы соседи быстро нас узнали (RX в promiscuous, так что
-        // solicited-node multicast-группе явный join не нужен).
         let adv = wire::neighbor_advert(
             addr,
             Ipv6Addr::ALL_NODES,
@@ -348,14 +316,12 @@ fn icmpv6_input(st: &mut Stack, src: Ipv6Addr, dst: Ipv6Addr, msg: &[u8]) {
 }
 
 /// Обработать один IPv4-пакет, принятый с провода (`pkt` начинается с IP-
-/// заголовка). Валидирует, собирает при необходимости, диспетчеризует по протоколу.
 fn input_v4(st: &mut Stack, pkt: &[u8], now: u64) {
     let Some((h, payload)) = ipv4_parse(pkt) else {
         return;
     };
 
     // Принимать только пакеты, адресованные нам (или limited broadcast — нужен,
-    // пока не настроены, во время DHCP).
     let ours = match st.cidr {
         Some(c) => h.dst == c.addr || h.dst.is_broadcast(),
         None => h.dst.is_broadcast(),
@@ -402,7 +368,6 @@ fn icmp_input(st: &mut Stack, src: Ipv4Addr, dst: Ipv4Addr, msg: &[u8]) {
     match icmp_echo_parse(msg) {
         Some((wire::ICMP_ECHO_REQUEST, ident, seq, data)) => {
             // Отвечать на echo-запросы нативно (поменять тип 8 -> 0); отвечать
-            // запрашивающему с адреса, на который он к нам обратился.
             let reply = icmp_echo_build(wire::ICMP_ECHO_REPLY, ident, seq, data);
             let now = crate::task::scheduler::ticks();
             output(
@@ -432,11 +397,6 @@ fn icmp_input(st: &mut Stack, src: Ipv4Addr, dst: Ipv4Addr, msg: &[u8]) {
 // ─── Egress ──────────────────────────────────────────────────────────────────
 
 /// Послать один L3-payload к `dst_ip` по `proto`. Обрабатывает выбор next-hop,
-/// разрешение соседа через ARP/NDP (с очередью, пока не разрешено) и IPv4-
-/// фрагментацию (IPv6 никогда не фрагментируется на TX по RFC 2460 §4.5).
-///
-/// `src_override` позволяет DHCP отправлять с 0.0.0.0 до конфигурации; передайте
-/// `None`, чтобы использовать настроенный адрес соответствующего семейства.
 pub(crate) fn output(
     st: &mut Stack,
     src_override: Option<IpAddr>,
@@ -523,7 +483,6 @@ fn output_v6(
     }
 
     // Выбор источника: link-local назначение -> link-local источник; иначе
-    // глобальный SLAAC-адрес, когда он есть.
     let ll = st.ll_addr6;
     let global = st.cidr6.map(|c| c.addr);
     let src: Ipv6Addr = src_override.unwrap_or(if dst_ip.is_link_local() {
@@ -533,7 +492,6 @@ fn output_v6(
     });
 
     // Next hop: multicast отображается прямо в его MAC; on-link/link-local цели
-    // разрешаются сами; всё остальное идёт через router из RA.
     let on_link = dst_ip.is_link_local() || st.cidr6.is_some_and(|c| dst_ip.in_subnet(c));
     let next_hop: Option<Ipv6Addr> = if dst_is_multicast(dst_ip.octets()) || on_link {
         Some(dst_ip)
@@ -556,7 +514,6 @@ struct Chunk<'a> {
 }
 
 /// Разбить `payload` на чанки размера MTU, длины которых кратны 8, кроме
-/// последнего. Влезающий payload даёт один чанк с нулевым смещением.
 fn fragment_chunks(payload: &[u8], max_payload: usize) -> Vec<Chunk<'_>> {
     let mut out = Vec::new();
     if payload.len() <= max_payload {
@@ -581,7 +538,6 @@ fn fragment_chunks(payload: &[u8], max_payload: usize) -> Vec<Chunk<'_>> {
 }
 
 /// Отдать IPv4-пакет link-слою, разрешив MAC next-hop через ARP (broadcast-
-/// назначения обходят разрешение полностью).
 fn send_v4(st: &mut Stack, next_hop: Ipv4Addr, packet: &[u8], now: u64) {
     if next_hop.is_broadcast() {
         let frame = eth_frame(Mac::BROADCAST, st.mac, ETHERTYPE_IPV4, packet);
@@ -608,7 +564,6 @@ fn send_v4(st: &mut Stack, next_hop: Ipv4Addr, packet: &[u8], now: u64) {
 }
 
 /// Отдать IPv6-пакет link-слою, разрешив MAC next-hop через NDP (multicast-
-/// назначения отображаются прямо в MAC 33:33:*).
 fn send_v6(st: &mut Stack, next_hop: Ipv6Addr, packet: &[u8]) {
     let dst_mac = if dst_is_multicast(next_hop.octets()) {
         wire::ipv6_multicast_mac(next_hop)

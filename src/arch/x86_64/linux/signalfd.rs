@@ -1,10 +1,4 @@
 //! `signalfd` (282) / `signalfd4` (289).
-//!
-//! Signalfd — читаемый fd над pending-набором сигналов вызывающего: подходящий
-//! ожидающий сигнал потребляется из битмапа (не доставляется обычным путём
-//! обработчика) и возвращается как 128-байтный `signalfd_siginfo`, первые u32
-//! которого — `ssi_signo`. pagh хранит на ожидающий бит только номер сигнала,
-//! поэтому остальные поля siginfo нулевые — это документировано, а не выдумано.
 
 use alloc::sync::Arc;
 
@@ -82,7 +76,6 @@ fn update(fd: u64, mask: u64) -> Result<u64, Errno> {
 }
 
 /// `read(2)` на signalfd: блокироваться до подходящего ожидающего сигнала, затем
-/// вернуть одну 128-байтную запись `signalfd_siginfo`.
 pub fn read_signalfd(mask: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     if count < SIGNALFD_SIGINFO_SIZE as u64 {
         return Err(Errno::EINVAL);
@@ -93,8 +86,6 @@ pub fn read_signalfd(mask: u64, buf: u64, count: u64) -> Result<u64, Errno> {
             let mut record = [0u8; SIGNALFD_SIGINFO_SIZE];
             record[..4].copy_from_slice(&(signal as u32).to_le_bytes());
             // Ожидание выше уступает CPU; перепроверить указатель на 128-байтную
-            // запись перед публикацией. Поток-сосед по CLONE_VM мог снять её
-            // отображение — EFAULT, а не #PF режима ядра с остановкой машины.
             copy_out_checked(buf, &record)?;
             return Ok(SIGNALFD_SIGINFO_SIZE as u64);
         }

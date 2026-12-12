@@ -1,24 +1,7 @@
 //! Kernel log mirror to a text file on the mounted filesystem.
-//!
-//! WHY. A real machine has no serial port, so the only record of a boot is what
-//! was on the screen — and the screen scrolls, the machine is not always
-//! reachable, and nothing survives a reboot. An operator debugging pagh on their
-//! own hardware asked for the log on the disk, as a file they can open from
-//! another system. This is that file.
-//!
-//! WHY A BUFFER AND A FLUSHER, NOT A DIRECT WRITE. `log::_log` runs everywhere:
 //! inside the timer IRQ, inside the ext2 transaction lock, during a panic. Writing
 //! to a file from there would re-enter the filesystem (deadlock), allocate from
-//! the heap in interrupt context, or corrupt a half-updated metadata block. So the
 //! logger only ever appends into a fixed in-memory ring, lock-free apart from one
-//! short spinlock over the ring itself, and a kernel thread drains it into
-//! `/mnt/pagh-log.txt` when the filesystem is idle from the logger's point of
-//! view. A dropped line under a flood is acceptable; a deadlock is not.
-//!
-//! WHAT IS WRITTEN. Every level, formatted exactly as the serial log, with no
-//! filtering: the point of the file is to be complete when a human reads it after
-//! the fact. Lines are truncated at [`LINE_MAX`] rather than split, so one entry
-//! stays one line.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -27,11 +10,9 @@ use crate::sync::spinlock::Spinlock;
 /// Longest single log line kept (a longer one is truncated).
 pub const LINE_MAX: usize = 200;
 /// Ring capacity in lines. At boot's chattiest this is several seconds of log;
-/// the flusher drains far faster than that in practice.
 const RING_LINES: usize = 512;
 
 /// Where the log lands. Under `/mnt` so it lives on whatever the operator
-/// mounted — a real disk when there is one, the RAM disk otherwise.
 pub const LOG_PATH: &str = "/mnt/pagh-log.txt";
 
 struct Ring {
@@ -53,19 +34,13 @@ static RING: Spinlock<Ring> = Spinlock::new(Ring {
 
 /// Buffering is on from early boot (see `enable_buffering`): the interesting
 /// part of a log is the boot itself, so lines must be captured before a
-/// filesystem exists to write them to. Only the WRITE waits for the mount.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Lines written to the file so far (diagnostics for the `log` shell command).
 static WRITTEN: AtomicUsize = AtomicUsize::new(0);
 /// Set while the flusher holds the filesystem, so a log call from inside a VFS
-/// operation cannot re-enter the file path.
 static FLUSHING: AtomicBool = AtomicBool::new(false);
 
 /// Start capturing log lines into the ring.
-///
-/// Called at the very start of boot, not at mount time: the boot log is exactly
-/// what an operator needs after a failure, and it is produced before there is
-/// anywhere to write it. `flush` is what waits for the filesystem.
 pub fn enable_buffering() {
     ENABLED.store(true, Ordering::Release);
 }
@@ -81,7 +56,6 @@ pub fn written() -> usize {
 }
 
 /// A fixed-capacity line buffer for `core::fmt`, so the logger can format once
-/// for the file without allocating (it may run in interrupt context).
 pub struct FixedLine {
     buf: [u8; LINE_MAX],
     len: usize,
@@ -104,18 +78,12 @@ impl core::fmt::Write for FixedLine {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for b in s.bytes() {
             // Already truncated by an EARLIER `write_str` call. The formatting
-            // machinery splits one message into many `write_str` calls (one per
-            // literal piece and per argument), so reaching LINE_MAX on one call
-            // does not end the message: without this guard the next call skipped
-            // the `== LINE_MAX - 1` test, wrote `buf[LINE_MAX]` and panicked with
-            // `index out of bounds: len is 200 but index is 200` — a real crash
             // (`panic = "abort"`) found by an E2E run on a long `[ERROR]` line.
             if self.len >= LINE_MAX {
                 return Ok(());
             }
             if self.len == LINE_MAX - 1 {
                 // Truncate rather than fail: a long line still gets recorded,
-                // marked by the trailing newline so a reader can see the cut.
                 self.buf[self.len] = b'\n';
                 self.len += 1;
                 return Ok(());
@@ -128,9 +96,7 @@ impl core::fmt::Write for FixedLine {
 }
 
 /// Append one already-formatted line to the ring.
-///
 /// Called from [`crate::log::_log`] on every enabled message, so it must be
-/// cheap and allocation-free: no `Vec`, no `String`, no formatting.
 pub fn push(bytes: &[u8]) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -143,7 +109,6 @@ pub fn push(bytes: &[u8]) {
     let next = (ring.tail + 1) % RING_LINES;
     if next == ring.head {
         // Full: drop the oldest so the newest (usually the interesting one) is
-        // kept. Counted, because a silent gap in a log is worse than a note.
         ring.head = (ring.head + 1) % RING_LINES;
         ring.dropped += 1;
     }
@@ -165,9 +130,6 @@ fn pop(ring: &mut Ring) -> Option<usize> {
 }
 
 /// Write everything buffered to [`LOG_PATH`]. Returns the number of lines
-/// written, or 0 when there was nothing to do / the filesystem is not ready.
-///
-/// Called from a kernel thread; never from an interrupt.
 pub fn flush() -> usize {
     if FLUSHING.swap(true, Ordering::AcqRel) {
         return 0;
@@ -182,7 +144,6 @@ fn flush_inner() -> usize {
 
     // Collect the pending lines first, releasing the ring before touching the
     // filesystem: the flusher must never hold the ring across VFS work (a log
-    // call during that work would find the ring busy and be dropped).
     let mut batch: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     let mut dropped = 0u64;
     {
@@ -261,8 +222,6 @@ fn flush_inner() -> usize {
 /// The flusher thread: append buffered log lines to the file, forever.
 pub fn flush_thread() {
     // Wait for the filesystem: before `/mnt` exists there is nowhere to write,
-    // but the ring has been filling since the first boot message, so nothing is
-    // lost — the first flush writes the whole boot log.
     while crate::vfs::lookup_path("/mnt").is_err() {
         crate::task::scheduler::sleep_ticks(50);
     }

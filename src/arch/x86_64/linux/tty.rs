@@ -1,53 +1,6 @@
 //! Чистая модель управления заданиями управляющего терминала (семантика tty Linux).
-//!
-//! Консоль ядра — управляющий терминал pagh: каждый `Compat_Process` стартует с
-//! stdin/stdout/stderr, заранее привязанными к ней
-//! (`FdTable::with_standard_streams`). У терминала ровно ОДНА foreground-группа
 //! процессов. Группа-владелец читает и пишет свободно; процесс из ЛЮБОЙ другой
-//! группы при чтении получает `SIGTTIN`, а при записи — `SIGTTOU`, если у
-//! терминала стоит `TOSTOP` (POSIX 11.1.4 "Terminal Access Control",
-//! `termios(3)`). `tcgetpgrp`/`tcsetpgrp` — это `TIOCGPGRP`/`TIOCSPGRP` на том же
-//! терминале.
-//!
-//! Модуль — чистое решение: [`TtyJobControl`] хранит foreground pgid + бит
-//! `TOSTOP`, [`TtyJobControl::access`] классифицирует доступ, а
-//! [`decode_pgrp_arg`]/[`may_set_foreground`] — правила входа `TIOCSPGRP`.
-//! [`Winsize`] и его кодирование — `struct winsize` / `TIOCGWINSZ` /
-//! `TIOCSWINSZ`; [`surface_winsize`] переводит пиксельную поверхность сессии в
 //! клетки. Ядерного состояния и локов здесь нет, поэтому `host-tests` включает
-//! этот же исходник через `#[path]` (свойства в `properties/tty_job.rs`).
-//! Ядерное состояние живёт в `src/drivers/tty.rs`: **массивы по консольным
-//! сессиям** (foreground pgid, группа шелла, `TOSTOP`, `winsize`) и вызов
-//! сигнального пути. `io_sys` применяет вердикт к ioctl и к путям read/write
-//! stdin/консоли; сессия — это консоль, поэтому boot-консоль (0) и каждое окно
-//! (`>= 1`) имеют СОБСТВЕННЫЙ управляющий терминал и не делят foreground-группу.
-//!
-//! ОТКЛОНЕНИЯ, заявленные явно:
-//!
-//! * В pagh нет полноценных POSIX-сессий (`setsid`/`TIOCSCTTY`). Правило
-//!   `tcsetpgrp` «группа должна быть в сессии вызывающего» аппроксимируется
-//!   [`may_set_foreground`] как «целевая группа жива, либо это текущая группа
-//!   терминала, либо группа шелла ядра» — иначе `EPERM`, как errno Linux для
-//!   группы вне сессии. Границей сессии служит консольная сессия
-//!   (`drivers::session`), а не отдельная структура `struct tty_struct`.
-//! * Фоновый доступ не перезапускает прерванный syscall после `SIGCONT`:
-//!   вызывающий получает `EINTR`, а остановку выполняет обычный путь доставки
-//!   сигнала при возврате из syscall. Linux перезапускает read/write, когда
-//!   диспозиция сигнала `SIG_DFL`, и возвращает `EINTR`, только если сработал
-//!   обработчик.
-//! * `TOSTOP` отслеживается и соблюдается, но по умолчанию ВЫКЛЮЧЕН, как в
-//!   Linux: фоновая запись в терминал не паркует писателя, пока программа сама
-//!   не поставит бит через `tcsetattr`. Это обязательно для композитора desktop'а:
-//!   он запущен фоновым job'ом boot-консоли и пишет диагностику. Включённый по
-//!   умолчанию `TOSTOP` останавливал всю его группу (`SIGTTOU`), и окна
-//!   переставали отвечать. Фоновое ЧТЕНИЕ по-прежнему всегда даёт `SIGTTIN`.
-//! * `winsize` — состояние СЕССИИ, а не одной глобальной консоли: `TIOCGWINSZ`
-//!   на stdin/stdout окна отвечает размером его поверхности, `TIOCSWINSZ`
-//!   (клиент окна после resize) двигает его и шлёт `SIGWINCH` foreground-группе
-//!   этой сессии. Пиксельная поверхность при этом остаётся размером с экран
-//!   (сетка kernel-консоли фиксирована), клиент масштабирует кадр; поэтому
-//!   приложение получает достоверный размер В КЛЕТКАХ, но не новый пиксельный
-//!   кадр — это названная граница, а не притворство.
 
 use super::errno::Errno;
 use super::signal_frame::{SIGTTIN, SIGTTOU};
@@ -57,7 +10,6 @@ pub const TIOCGPGRP: u64 = 0x540F;
 /// `TIOCSPGRP`: задать foreground-группу процессов терминала (`tcsetpgrp`).
 pub const TIOCSPGRP: u64 = 0x5410;
 /// `TOSTOP`, бит `c_lflag`, заставляющий фоновую запись генерировать `SIGTTOU`
-/// (`termios(3)`; значение Linux, та же позиция бита, что у любого `c_lflag`).
 pub const TOSTOP: u32 = 0x0000_0100;
 
 /// Какую операцию с терминалом пытается выполнить compat-процесс.
@@ -75,7 +27,6 @@ pub enum TtyVerdict {
     /// Вызывающий владеет терминалом: операция проходит.
     Allow,
     /// Вызывающий в фоновой группе процессов: поставить этот стоп-сигнал
-    /// группе и провалить вызов (`EINTR`).
     Background(u64),
 }
 
@@ -98,7 +49,6 @@ impl TtyJobControl {
     }
 
     /// Передать терминал `pgid` (`tcsetpgrp`). Проверка входа — дело вызывающего:
-    /// см. [`decode_pgrp_arg`] и [`may_set_foreground`].
     pub fn set_foreground(&mut self, pgid: u64) {
         self.fg_pgid = pgid;
     }
@@ -119,10 +69,6 @@ impl TtyJobControl {
     }
 
     /// Классифицировать доступ группы `caller`.
-    ///
-    /// Чтение из фоновой группы останавливает её всегда (`SIGTTIN`, при любой
-    /// конфигурации терминала). Запись останавливает (`SIGTTOU`) только при
-    /// `TOSTOP`; иначе фоновый вывод доставляется нормально.
     pub const fn access(&self, caller: u64, kind: TtyAccess) -> TtyVerdict {
         if self.fg_pgid == caller {
             return TtyVerdict::Allow;
@@ -150,8 +96,6 @@ pub enum PgrpRequest {
 }
 
 /// Классифицировать `request`: `Some(Get)`/`Some(Set)` для двух ioctl
-/// foreground-группы, `None` для всего остального (случай `ENOTTY` у
-/// вызывающего).
 pub const fn pgrp_request(request: u64) -> Option<PgrpRequest> {
     if request == TIOCGPGRP {
         Some(PgrpRequest::Get)
@@ -163,11 +107,6 @@ pub const fn pgrp_request(request: u64) -> Option<PgrpRequest> {
 }
 
 /// Декодировать `int`, прочитанный из пользовательского аргумента `TIOCSPGRP`.
-///
-/// Слово — C `int`, поэтому старший бит знаковый: отрицательный pgid — `EINVAL`
-/// (`tiocspgrp` в Linux отвергает `pgrp < 0` до любого поиска). Ноль
-/// декодируется, но никогда не называет группу; [`may_set_foreground`] его
-/// отвергает.
 pub const fn decode_pgrp_arg(raw: u32) -> Result<u64, Errno> {
     if (raw as i32) < 0 {
         Err(Errno::EINVAL)
@@ -177,13 +116,7 @@ pub const fn decode_pgrp_arg(raw: u32) -> Result<u64, Errno> {
 }
 
 /// Может ли `target` стать foreground-группой терминала?
-///
-/// * `live` — хотя бы один зарегистрированный процесс имеет `target` своим pgid.
 /// * `shell_pgid` — собственная группа шелла ядра, владелец терминала по умолчанию.
-/// * `current_fg` — группа, на которой терминал сейчас (идемпотентная установка).
-///
-/// `Ok(())` для живой группы, группы шелла или текущей группы; иначе `EPERM`
-/// (аппроксимация проверки сессии в pagh) и для бессмысленной группы 0.
 pub fn may_set_foreground(
     target: u64,
     live: bool,
@@ -211,9 +144,6 @@ pub const TIOCSWINSZ: u64 = 0x5414;
 pub const WINSIZE_SIZE: usize = 8;
 
 /// `struct winsize` Linux: число строк/колонок и пиксельные размеры.
-///
-/// Поля — `u16` и little-endian на проводе, ровно как в UAPI; в ядре это
-/// состояние КОНСОЛЬНОЙ СЕССИИ (`drivers::tty`), а не глобальной консоли.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Winsize {
     /// `ws_row` — строк (клеток) терминала.
@@ -228,9 +158,6 @@ pub struct Winsize {
 
 impl Winsize {
     /// Размер, которого не бывает: оба счётчика клеток нулевые.
-    ///
-    /// Linux принимает `0×0` и шлёт `SIGWINCH`; pagh тоже принимает (клиент
-    /// мог ещё не знать геометрию), но `TIOCGWINSZ` на неинициализированной
     /// сессии обязан вернуть осмысленный размер поверхности, а не этот ноль.
     pub const fn is_empty(&self) -> bool {
         self.rows == 0 || self.cols == 0
@@ -270,13 +197,6 @@ pub fn decode_winsize(bytes: &[u8]) -> Option<Winsize> {
 }
 
 /// Размер в клетках для поверхности `pixel_width × pixel_height` и клетки
-/// `cell_w × cell_h`.
-///
-/// Деление целочисленное, как у `drivers::vt::ensure` (консоль заполняется
-/// целыми клетками); нулевая клетка или нулевая поверхность дают `0×0`, а не
-/// ложный размер. Минимум — одна клетка, когда поверхность непустая: иначе
-/// `TIOCGWINSZ` вернул бы `0` строк для узкого окна, и приложение делило бы на
-/// ноль.
 pub fn surface_winsize(
     pixel_width: usize,
     pixel_height: usize,
@@ -304,7 +224,6 @@ pub enum WinsizeRequest {
 }
 
 /// Классифицировать `request`: `Some(Get)`/`Some(Set)` для двух ioctl
-/// `winsize`, `None` для остального (случай `ENOTTY` у вызывающего).
 pub const fn winsize_request(request: u64) -> Option<WinsizeRequest> {
     if request == TIOCGWINSZ {
         Some(WinsizeRequest::Get)
@@ -316,10 +235,6 @@ pub const fn winsize_request(request: u64) -> Option<WinsizeRequest> {
 }
 
 /// Пора ли слать `SIGWINCH`: размер действительно изменился.
-///
-/// Linux шлёт `SIGWINCH` на `TIOCSWINSZ`; pagh шлёт его только когда новое
-/// значение отличается, чтобы повторная установка того же размера не будила
-/// приложение впустую (`stty size` не меняет терминал).
 pub fn winsize_changed(old: &Winsize, new: &Winsize) -> bool {
     !old.same(new)
 }

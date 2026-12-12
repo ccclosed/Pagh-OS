@@ -1,29 +1,21 @@
 // vfs/mod.rs — виртуальная файловая система: трейт VfsNode, /dev/null, /dev/serial
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
 
 /// Символьные устройства варианта B: `/dev/fb0` и `/dev/input/event0`.
 pub mod block_dev;
 pub mod desktop_dev;
 pub mod elf;
 /// Чистый `core`-only классификатор ELF + выбор bias для static-PIE
-/// (host-тестируемо, R11.6). Отделён от `elf`, чтобы не тянуть зависимости ядра и
-/// пейджинга; `elf` реэкспортирует его публичные элементы.
 pub mod elf_classify;
 /// Чистый host-тестируемый резолвер путей с симлинками: обход по компонентам,
-/// стек `..`, относительные/абсолютные цели ссылок, бюджет `SYMLOOP_MAX`.
-/// Адаптер ниже подаёт ему хендлы `Arc<dyn VfsNode>`.
 pub mod link_walk;
 /// `memfd_create`: анонимный файл с общими страницами для `mmap(MAP_SHARED)`.
 pub mod memfd;
 /// Синтетический `/proc`: узлы, ленивый рендер, per-pid и per-thread view.
 pub mod procfs;
 /// Чистый (`core`+`alloc`) рендеринг текста + таблица путей/inode для
-/// синтетического `/proc`. Выделен, чтобы `host-tests` включали его через
-/// `#[path]` и проверяли свойства ровно тех форматов, что печатает ядро
 /// (контракт `docs/procfs.md` §7).
 pub mod procfs_format;
 /// In-memory `/tmp` — единственная часть дерева с настоящими
-/// `create_dir`/`create_file`.
 pub mod ramfs;
 
 use alloc::string::String;
@@ -34,10 +26,6 @@ use alloc::vec::Vec;
 pub type VfsResult<T> = Result<T, VfsError>;
 
 /// Бит sticky (`S_ISVTX`) в `VfsNode::mode` — тот же бит, что у Linux.
-///
-/// VFS его только *хранит* (например, `/tmp` — `0o1777`); решение о том, кому
-/// разрешено удалить запись в sticky-каталоге, принимает syscall-слой через
-/// `cred::Creds::may_delete_child`. Никакой проверки идентичности внутри VFS
 /// нет — инвариант `AGENTS.md` §11.
 pub const S_ISVTX: u32 = 0o1000;
 
@@ -48,19 +36,11 @@ pub enum VfsError {
     InvalidArgument,
     IoError,
     /// Нет места на устройстве (`ENOSPC`): `/dev/full` отвергает любую запись,
-    /// как Linux; файловые системы, которым не хватило блоков, пока сообщают
-    /// `IoError` (историческое поведение ext2).
     NoSpace,
     AlreadyExists,
 }
 
 /// Заменяет содержимое обычного файла на `bytes`.
-///
-/// Семантика POSIX `open(..., O_TRUNC)`: за пределами `bytes.len()` не должно
-/// остаться ничего от старого содержимого. Запись со смещения 0 — *не* замена:
-/// `write f BBB` поверх 20-байтного файла оставлял хвост `AAAAAAAAAAAAAAAAA`.
-/// Усечение живёт здесь, а не в каждом месте вызова, иначе следующий вызывающий
-/// о нём забудет.
 pub fn replace_contents(node: &Arc<dyn VfsNode>, bytes: &[u8]) -> VfsResult<usize> {
     node.truncate(0)?;
     if bytes.is_empty() {
@@ -70,9 +50,6 @@ pub fn replace_contents(node: &Arc<dyn VfsNode>, bytes: &[u8]) -> VfsResult<usiz
 }
 
 /// Снимок ёмкости ФС для `statfs`/`fstatfs`: счётчики блоков — в единицах
-/// `block_size`. Отдают ФС, которые ведут учёт (ext2); `fs_stat() == None`
-/// (дефолт трейта) означает, что у ФС узла нет ёмкости для отчёта (ramfs,
-/// синтетические узлы /dev).
 #[derive(Debug, Clone, Copy)]
 pub struct FsStat {
     pub block_size: u64,
@@ -109,23 +86,11 @@ pub trait VfsNode: Send + Sync {
         0
     }
     /// Стабильный, уникальный в пределах ФС номер inode для идентичности в
-    /// стиле `stat`, либо 0, когда у узла нет настоящей идентичности (синтетика
-    /// /dev).
-    ///
-    /// glibc ld.so дедуплицирует загруженные объекты по паре `(st_dev, st_ino)`
-    /// из `fstat`, поэтому разные файлы не должны делить пару.
     fn fs_ino(&self) -> u64 {
         0
     }
 
     /// Здесь возвращаются не биты прав (`0o7777`) с типом, а только девять бит
-    /// прав плюс setuid/setgid/sticky — ровно то, что принимает `chmod(2)`.
-    ///
-    /// По умолчанию `0o755` для каталогов и `0o644` для файлов. Метаданные —
-    /// это **данные**, а не политика: VFS никогда не проверяет credentials
-    /// вызывающего. Syscall-слой читает эти значения и обеспечивает доступ;
-    /// ядро-внутренние вызывающие (boot provisioning, установщик пакетов, shell)
-    /// продолжают ходить через VFS без credential.
     fn mode(&self) -> u32 {
         if self.is_directory() {
             0o755
@@ -135,67 +100,47 @@ pub trait VfsNode: Send + Sync {
     }
 
     /// `(uid, gid)` владельца узла. Синтетические узлы по умолчанию `(0, 0)`
-    /// (root) — то же ставит ext2-писатель на новые inode.
     fn owner(&self) -> (u32, u32) {
         (0, 0)
     }
 
     /// Сохраняет новые биты прав. По умолчанию `NotSupported`: узлы без on-disk
-    /// метаданных (`/dev`, `/proc`, ramfs) не могут хранить mode, и syscall-слой
-    /// держит для этого случая прежний per-process override.
     fn set_mode(&self, _mode: u32) -> VfsResult<()> {
         Err(VfsError::NotSupported)
     }
 
     /// Сохраняет нового владельца. По умолчанию `NotSupported` (см.
-    /// [`VfsNode::set_mode`]); писать `i_uid`/`i_gid` есть только у ext2-inode.
     fn set_owner(&self, _uid: u32, _gid: u32) -> VfsResult<()> {
         Err(VfsError::NotSupported)
     }
 
     /// Является ли узел симлинком?
-    ///
-    /// По умолчанию `false`; переопределяют только `/proc/self/exe` и ext2.
-    /// `readlink(2)`, `lstat` и `d_type` ветвятся по этому.
     fn is_symlink(&self) -> bool {
         false
     }
 
     /// Цель ссылки, когда [`is_symlink`](VfsNode::is_symlink) истинно.
-    ///
-    /// Пути в этом ядре — UTF-8 `String` (`read_user_cstr`, `resolve_path`),
     /// поэтому и цель — `String`. `None` означает «не ссылка или ссылка без
-    /// цели».
     fn read_link(&self) -> Option<String> {
         None
     }
 
     /// Число хардлинков на узел — Linux `st_nlink`.
-    ///
-    /// ext2 переопределяет через `i_links_count` (файл сообщает число имён на
-    /// него, каталог — `2 + подкаталоги`); синтетические узлы (`/dev`, `/proc`)
-    /// остаются с дефолтной единицей.
     fn nlink(&self) -> u64 {
         1
     }
 
     /// Создаёт симлинк `name` на сырые байты `target`. По умолчанию
-    /// `NotSupported`: держать его могут только записываемые каталоги (ext2).
     fn create_symlink(&self, _name: &str, _target: &[u8]) -> VfsResult<Arc<dyn VfsNode>> {
         Err(VfsError::NotSupported)
     }
 
     /// Создаёт хардлинк `name` на существующий узел `target` — тот же inode под
-    /// вторым именем. По умолчанию `NotSupported`.
     fn link(&self, _name: &str, _target: &Arc<dyn VfsNode>) -> VfsResult<Arc<dyn VfsNode>> {
         Err(VfsError::NotSupported)
     }
 
     // ── мутирующие операции каталога ──
-    //
-    // По умолчанию `NotSupported`, чтобы read-only узлам (например, `/dev`) не
-    // требовалось изменений; ext2-каталог переопределяет их, направляя в
-    // журналируемый путь записи.
 
     /// Создаёт дочерний каталог `name` и возвращает его узел.
     fn create_dir(&self, _name: &str) -> VfsResult<Arc<dyn VfsNode>> {
@@ -210,16 +155,10 @@ pub trait VfsNode: Send + Sync {
         Err(VfsError::NotSupported)
     }
     /// Сбрасывает буферизованное состояние на стабильный носитель. По умолчанию
-    /// no-op.
     fn sync(&self) {}
 
     // ── символьные устройства варианта B (desktop) ─────────────────────────
-    //
-    // Трейт описывает и обычные файлы, и устройства, поэтому device-specific
-    // ответы — это дефолтные `None`/`false`: ext2/ramfs/proc о них не знают, а
-    // syscall-слой (open/mmap/ioctl/read/poll) ветвится по ним. Сами узлы живут
     // в [`desktop_dev`]; здесь только контракт, чтобы `VfsNode` оставался
-    // единственной точкой, через которую syscall-слой видит открытый объект.
 
     /// Геометрия Limine-фреймбуфера, если узел — `/dev/fb0`.
     fn fb_info(&self) -> Option<crate::drivers::framebuffer::FbInfo> {
@@ -233,26 +172,21 @@ pub trait VfsNode: Send + Sync {
     }
 
     /// Является ли узел `/dev/input/event0` (read/poll идут через очередь
-    /// [`crate::drivers::evdev`], а не через байтовое смещение файла).
     fn is_evdev(&self) -> bool {
         false
     }
 
     /// Является ли узел сырым блочным устройством (`/dev/block/<name>`):
-    /// `stat` показывает `S_IFBLK`, запись запрещена на уровне узла.
     fn is_blockdev(&self) -> bool {
         false
     }
 
     /// Является ли узел `/dev/uevent`: один эксклюзивный читатель, fixed-record
-    /// `read`, `poll(POLLIN)`, `PUEV_IOC_SNAPSHOT`.
     fn is_uevent(&self) -> bool {
         false
     }
 
     /// Кадр страницы `index` файла для `mmap(MAP_SHARED)`, либо `None`, если
-    /// узел не поддерживает общие страницы (тогда `MAP_SHARED` — `EINVAL`).
-    ///
     /// Возвращённый кадр пинится самим файлом; вызывающий обязан добавить
     /// ссылку отображения (`pmm::cow_ref`) и пометить лист `SHARED_BIT`.
     fn shared_page(&self, _index: u64) -> Option<u64> {
@@ -260,8 +194,6 @@ pub trait VfsNode: Send + Sync {
     }
 
     /// Является ли узел `memfd` (единственный файловый тип с общими
-    /// страницами). `MAP_SHARED` на обычном файле отвергается, а не
-    /// превращается в приватную копию.
     fn is_memfd(&self) -> bool {
         false
     }
@@ -272,7 +204,6 @@ pub trait VfsNode: Send + Sync {
     }
 
     /// Геометрия shared VT surface; `None` — поверхность не поднялась
-    /// (open вернёт `ENODEV`).
     fn vtconsole_info(&self) -> Option<crate::drivers::vtsurface::VtConsoleInfo> {
         None
     }
@@ -288,20 +219,16 @@ pub trait VfsNode: Send + Sync {
     }
 
     /// Номер консольной сессии, если узел — `/dev/vtfb{N}` (read-only
-    /// пиксельная поверхность окна); `None` для всего остального.
     fn vtfb_session(&self) -> Option<usize> {
         None
     }
 
     /// Является ли узел `/dev/vtfb1` (read-only пиксельная поверхность
-    /// терминальной сессии). Сохранено для кода, который различает именно
-    /// первый слот; новый код спрашивает [`VfsNode::vtfb_session`].
     fn is_vtfb1(&self) -> bool {
         self.vtfb_session() == Some(1)
     }
 
     /// Информация о пиксельной поверхности сессии (`VTFBIOGET_INFO`/`mmap`);
-    /// `None` — сессия не запущена (open/ioctl ответят `ENODEV`).
     fn vtfb_info(&self) -> Option<crate::drivers::vtfb_abi::VtfbInfo> {
         None
     }
@@ -312,13 +239,11 @@ pub trait VfsNode: Send + Sync {
     }
 
     /// Номер консольной сессии, если узел — `/dev/vtinput{N}` (write-only
-    /// приём VT-байтов окна); `None` для всего остального.
     fn vtinput_session(&self) -> Option<usize> {
         None
     }
 
     /// Номер консольной сессии, если узел — `/dev/vtmouse{N}` (write-only
-    /// поток указателя окна).
     fn vtmouse_session(&self) -> Option<usize> {
         None
     }
@@ -350,8 +275,6 @@ impl VfsNode for NullDevice {
     }
 
     /// `/dev/null` — 0666: это не ресурс, а сток; его доступность не должна
-    /// зависеть от идентичности (иначе редирект `2>/dev/null` ломается у
-    /// непривилегированного процесса).
     fn mode(&self) -> u32 {
         0o666
     }
@@ -360,7 +283,6 @@ impl VfsNode for NullDevice {
 // ─── /dev/zero и /dev/full ─────────────────────────────────────────────────
 
 /// `/dev/zero`: чтение даёт нули, запись отбрасывается. Linux-совместимый узел
-/// для `mmap`-паддинга/POSIX-программ; 0666, как `/dev/null`.
 struct ZeroDevice;
 
 impl VfsNode for ZeroDevice {
@@ -387,7 +309,6 @@ impl VfsNode for ZeroDevice {
 
 /// `/dev/full`: чтение даёт нули, запись всегда `ENOSPC`. Linux-тест-узел для
 /// обработки ошибок записи; 0666, потому что отказ — часть контракта узла, а не
-/// вопрос прав.
 struct FullDevice;
 
 impl VfsNode for FullDevice {
@@ -443,8 +364,6 @@ impl VfsNode for SerialDevice {
 
     fn write(&self, _offset: u64, buf: &[u8]) -> VfsResult<usize> {
         // Каждый байт уходит в COM1 дословно. Байтовый API передаёт байт без
-        // изменений (R8.1, R8.2), а запись всегда успешна, поэтому возвращается
-        // полная длина входа (R8.3).
         crate::drivers::serial::write_bytes(buf);
         Ok(buf.len())
     }
@@ -481,12 +400,6 @@ impl VfsNode for DevDirectory {
 // ─── обёртка точки монтирования ─────────────────────────────────────────────
 
 /// Показывает произвольное поддерево `VfsNode` под выбранным именем монтирования.
-///
-/// `mount_at("/mnt", ext2_root)` оборачивает корень ФС (чей собственный `name()`
-/// — `"/"`) в `MountNode` с именем `"mnt"` и вставляет его в детей корня VFS,
-/// так что `lookup_path("/mnt")` его находит, а `lookup_path("/mnt/<file>")`
-/// уходит прямо в смонтированное дерево. Каждый метод `VfsNode` форвардится во
-/// внутренний узел.
 struct MountNode {
     name: String,
     inner: Arc<dyn VfsNode>,
@@ -619,8 +532,6 @@ impl VfsNode for MountNode {
 
 struct RootDirectory {
     // Мутабельно, чтобы `mount_at` мог вставлять новые записи верхнего уровня
-    // (например, `/mnt`) после boot. Под спинлоком; `lookup`/`readdir` берут его
-    // ненадолго.
     children: Spinlock<Vec<Arc<dyn VfsNode>>>,
 }
 
@@ -652,7 +563,6 @@ use crate::sync::spinlock::Spinlock;
 
 static VFS_ROOT: Spinlock<Option<Arc<dyn VfsNode>>> = Spinlock::new(None);
 /// Типизированный хендл того же корня, что и в `VFS_ROOT`: `mount_at` вставляет
-/// детей, не разыменовывая `dyn VfsNode` вниз.
 static ROOT_DIR: Spinlock<Option<Arc<RootDirectory>>> = Spinlock::new(None);
 
 /// Одна запись таблицы монтирования VFS — как её показывает `/proc/mounts`.
@@ -694,8 +604,6 @@ pub fn init() {
     let serial = Arc::new(SerialDevice) as Arc<dyn VfsNode>;
     crate::debug!("/dev/serial — ready");
     // Устройства desktop-варианта B. Узлы создаются всегда: если фреймбуфера
-    // нет (serial-only boot), open(/dev/fb0) сообщит ENODEV, а не ENOENT — так
-    // композитор отличает «железа нет» от «путь не смонтирован».
     let fb0 = desktop_dev::fb0();
     crate::debug!("/dev/fb0 — ready");
     let input = desktop_dev::input_dir();
@@ -705,10 +613,6 @@ pub fn init() {
     let vtinput = desktop_dev::vtinput();
     crate::debug!("/dev/vtinput — ready");
     // Терминальные окна desktop'а: на каждую сессию 1..MAX_SESSIONS — своя
-    // пиксельная поверхность, приём ввода и приём указателя. Узлы существуют
-    // всегда; `open` поднимает сессию, а на машине без фреймбуфера/PMM честно
-    // отвечает ENODEV. Несколько окон — независимые сессии, а не общий экран:
-    // именно это изолирует ввод и scrollback (см. `docs/terminal-session.md`).
     let mut terminal_devices: Vec<Arc<dyn VfsNode>> = Vec::new();
     for session in 1..crate::drivers::session_route::MAX_SESSIONS {
         terminal_devices.push(desktop_dev::vtfb(session));
@@ -720,7 +624,6 @@ pub fn init() {
         crate::drivers::session_route::MAX_SESSIONS - 1
     );
     // Сырые блочные узлы только для чтения: диагностика (`dd if=/dev/block/usb0`)
-    // без возможности обойти WAL записью.
     let block = block_dev::block_dir();
     crate::debug!("/dev/block — ready");
     // Push-события USB-томов для root-композитора (ABI v2).
@@ -743,10 +646,7 @@ pub fn init() {
         .collect(),
     }) as Arc<dyn VfsNode>;
     // Записываемый in-memory /tmp: Linux-userspace считает, что он есть, —
-    // nvim в vim_mktempdir делает mkdir("/tmp/nvim.XXXXXX").
     // 1777 + sticky: POSIX-контракт общего временного каталога. Без sticky
-    // любой мог бы удалять чужие файлы, а без `w` для other не-root вообще не
-    // смог бы создавать свои (прежние 0755).
     let tmp = Arc::new(ramfs::RamDir::new_with_mode("tmp", 0o1777)) as Arc<dyn VfsNode>;
     crate::debug!("/tmp (ramfs) - ready");
     let root = Arc::new(RootDirectory {
@@ -758,11 +658,6 @@ pub fn init() {
     record_mount("/dev", "devtmpfs");
     record_mount("/tmp", "ramfs");
     // Синтетический /proc монтируется здесь, а не в `boot::init_fs`, чтобы
-    // существовать и когда дерева ext2 нет или его отверг `format_policy`:
-    // /proc/meminfo и /proc/cpuinfo — ровно нужная в этой ситуации диагностика.
-    // Всё, что читает procfs (PMM, heap, тик-клок, планировщик), уже поднято:
-    // `pmm::init`/`vmm::init`/`heap::init`/`scheduler::init` идут раньше в
-    // `boot.rs`, а при монтировании ничего не рендерится.
     if let Err(e) = mount_at_named("/proc", procfs::root(), "proc") {
         crate::warn!("vfs: mounting /proc failed: {:?}", e);
     } else {
@@ -772,29 +667,17 @@ pub fn init() {
 }
 
 /// Подсоединяет произвольное поддерево `VfsNode` в дерево VFS по абсолютному
-/// пути.
-///
-/// Упрощение v1: поддерживаются только **однокомпонентные** точки монтирования
-/// (`"/mnt"`, но не `"/a/b"`). Узел вставляется ребёнком корня под этим именем,
-/// обёрнутый в [`MountNode`], чтобы представлять это имя (собственный корень ФС
-/// сообщает `"/"`). После этого `lookup_path("/mnt")` резолвится в монтирование,
-/// а `lookup_path("/mnt/<file>")` уходит в смонтированное дерево (его собственные
-/// `lookup`/`readdir` обрабатывают более глубокие компоненты). Существующие
-/// записи верхнего уровня вроде `/dev` не трогаются. Повторное монтирование того
-/// же имени заменяет прежнюю запись.
 pub fn mount_at(path: &str, node: Arc<dyn VfsNode>) -> VfsResult<()> {
     mount_at_named(path, node, "unknown")
 }
 
 /// Как [`mount_at`], но ещё записывает имя драйвера ФС для `/proc/mounts`
-/// (`"ext2"`, `"proc"`, ...).
 pub fn mount_at_named(path: &str, node: Arc<dyn VfsNode>, fs: &'static str) -> VfsResult<()> {
     let name = match path.strip_prefix('/') {
         Some(rest) => rest.trim_end_matches('/'),
         None => return Err(VfsError::InvalidArgument),
     };
     // Только одноуровневые точки монтирования (v1): пустые и вложенные пути
-    // отвергаются.
     if name.is_empty() || name.contains('/') {
         return Err(VfsError::InvalidArgument);
     }
@@ -818,10 +701,7 @@ pub fn mount_at_named(path: &str, node: Arc<dyn VfsNode>, fs: &'static str) -> V
 }
 
 /// Снять точку монтирования верхнего уровня (`"/usb0p1"`).
-///
 /// Одноуровневый контракт тот же, что у [`mount_at_named`]: вложенные пути и
-/// `"/"` отвергаются. Узлы, которые держат открытые fd, остаются живы через
-/// `Arc`; после снятия новые `open` не находят точку (`ENOENT`).
 pub fn unmount_at(path: &str) -> VfsResult<()> {
     let name = match path.strip_prefix('/') {
         Some(rest) => rest.trim_end_matches('/'),
@@ -853,20 +733,13 @@ pub fn unmount_at(path: &str) -> VfsResult<()> {
 // ─── резолвинг путей ────────────────────────────────────────────────────────
 
 /// Резолвит абсолютный путь от корня VFS до узла.
-///
 /// - путь ОБЯЗАН начинаться с `/` (иначе `VfsError::InvalidArgument`);
-/// - `/` резолвится в сам корневой узел;
-/// - пустые компоненты пропускаются, поэтому `/dev/serial`, `/dev/serial/` и
-///   `//dev//serial` резолвятся одинаково;
-/// - любой ненайденный компонент даёт `VfsError::NotFound`.
 pub fn lookup_path(path: &str) -> VfsResult<Arc<dyn VfsNode>> {
     if !path.starts_with('/') {
         return Err(VfsError::InvalidArgument);
     }
 
     // Снимаем клон Arc корня и отпускаем спинлок VFS_ROOT до обхода дерева.
-    // Узлы независимо подсчитаны и внутренне синхронизированы/иммутабельны,
-    // поэтому держать спинлок VFS_ROOT во время `lookup` нельзя — иначе
     // реентерабельность/дедлок.
     let mut node = match VFS_ROOT.lock().clone() {
         Some(root) => root,
@@ -884,23 +757,9 @@ pub fn lookup_path(path: &str) -> VfsResult<Arc<dyn VfsNode>> {
 }
 
 /// Резолвит абсолютный путь, переходя по симлинкам.
-///
-/// `lookup_path` выше остаётся одношаговым примитивом без перехода (возвращает
 /// сам узел ссылки) — это нужно `readlink`, `lstat`, `unlink` и `rmdir`. Всё, что
-/// говорит о «файле, на который указывает путь», — `stat`/`open`/`access`/
-/// `chdir`/`execve` — идёт через этот обход:
-///
 ///   * промежуточные ссылки следуются всегда, конечная — только при
-///     `follow_final`;
 ///   * пересечённая ссылка вставляет цель перед оставшимися компонентами
-///     (относительная — от каталога ссылки, абсолютная — от корня), с бюджетом
-///     `SYMLOOP_MAX` → [`link_walk::WalkError::TooManyLinks`];
-///   * промежуточный не-каталог — [`link_walk::WalkError::NotDir`], разросшийся
-///     путь ограничен ([`link_walk::WalkError::TooLong`]).
-///
-/// Сам алгоритм живёт в чистом модуле [`link_walk`]; эта функция — только
-/// адаптер над `Arc<dyn VfsNode>`, поэтому обход проверяется свойствами на хосте
-/// (R11.6).
 pub fn lookup_path_walk(
     path: &str,
     follow_final: bool,
@@ -909,14 +768,7 @@ pub fn lookup_path_walk(
 }
 
 /// Как [`lookup_path_walk`], но спрашивает `may_search` перед каждым lookup
-/// каталога: syscall-слой передаёт эффективные credentials вызвавшего процесса,
-/// и это обеспечивает POSIX-право поиска (`x`) на **каждом** пройденном
 /// каталоге, включая каталоги, достигнутые переходом по ссылке.
-///
-/// Сам VFS остаётся без credential: `may_search` — предикат вызывающего над
-/// метаданными узла (`mode`/`owner`), как и остальные проверки прав на границе
-/// syscall. Ядро-внутренние вызывающие (boot provisioning, установщик пакетов,
-/// `lxrun`) продолжают использовать непроверяемый [`lookup_path_walk`].
 pub fn lookup_path_walk_checked(
     path: &str,
     follow_final: bool,
@@ -930,7 +782,6 @@ pub fn lookup_path_walk_checked(
         .clone()
         .ok_or(link_walk::WalkError::NotFound)?;
     // Хендлы узлов для этого резолва: чистый walker работает на `usize`-id и
-    // никогда не видит `Arc`, поэтому адаптер интернирует каждый выдаваемый узел.
     let mut nodes = WalkNodes {
         nodes: alloc::vec![Arc::clone(&root)],
         root: 0,
@@ -996,7 +847,6 @@ impl link_walk::LinkTree for WalkNodes<'_> {
         }
         match node.read_link() {
             // Цель прочитана: интерпретируем её в гостевом пространстве
-            // (`/x` → `/mnt/x`).
             Some(target) if !target.is_empty() => Some(link_walk::map_guest_target(&target)),
             // Ссылка с пустой или нечитаемой целью обязана провалить обход
             // (`ENOENT`), а не молча резолвиться в сам узел ссылки.

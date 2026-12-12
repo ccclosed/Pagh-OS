@@ -1,37 +1,10 @@
 //! RFC 6125 hostname-матчинг для верификатора серверных TLS-сертификатов
 //! (серия issue #14) — чистый `core` + `alloc`, самодостаточный, panic-free.
-//!
-//! Верификатор вызывает [`hostname_matches`] против каждой SAN-записи
-//! `dNSName` серверного сертификата и [`ip_matches`] против записей `iPAddress`,
-//! когда цель соединения была IP-литералом ([`is_ip_literal`]).
-//!
-//! Поддерживаемое подмножество (намеренно строгое — всё вне его fail closed,
-//! то есть НЕТ совпадения, никогда не мягкое совпадение):
-//!
-//!   * регистронезависимое ASCII-сравнение по лейблам (`[u8]::eq_ignore_ascii_case`);
-//!   * wildcard `*` ТОЛЬКО как целиком левый лейбл SAN-шаблона, совпадающий
-//!     ровно с одним лейблом (`*.example.com` совпадает с `a.example.com`,
-//!     НЕ с `b.a.example.com`, НЕ с `example.com`);
-//!   * частичные wildcard'ы в лейбле (`w*.example.com`) и wildcard'ы не слева
-//!     (`www.*.com`) не поддерживаются → никогда не совпадают;
-//!   * `*` внутри стороны HOST — некорректный ввод → никогда не совпадает;
-//!   * одна завершающая точка допускается с любой стороны (корень FQDN DNS);
-//!     пустые лейблы (`a..b.com`, ведущие/завершающие точки сверх той) → нет
-//!     совпадения;
 //!   * не-ASCII байты с любой стороны → нет совпадения. IDN должен доходить до
-//!     нас как A-лейблы (xn--…); CA, выдающий сырые UTF-8 записи dNSName, вне
-//!     поддерживаемой поверхности.
-//!
-//! Известное ограничение (задокументировано, fail-open только в смысле
-//! доступности): wildcard'ы вида `*.com`, которые public-suffix-aware клиент
-//! отверг бы, здесь принимаются — PSL в ядро не входит. Настоящие CA не могут
-//! выпустить такие сертификаты, так что путь доверия дефолтного зеркала это не
-//! ослабляет.
 
 use alloc::vec::Vec;
 
 /// Разбить имя с точками на лейблы; `None`, когда есть пустой лейбл
-/// (`a..b.com`, ведущая точка или завершающая сверх одной допустимой).
 fn labels(name: &[u8]) -> Option<Vec<&[u8]>> {
     let ls: Vec<&[u8]> = name.split(|&b| b == b'.').collect();
     if ls.iter().any(|l| l.is_empty()) {
@@ -49,7 +22,6 @@ fn strip_trailing_dot(name: &[u8]) -> &[u8] {
 }
 
 /// Гейт только printable-ASCII: не-ASCII (сырой UTF-8 IDN) или пробелы/control
-/// fail closed.
 fn is_ascii_name(name: &[u8]) -> bool {
     name.iter().all(|&b| (0x21..=0x7e).contains(&b))
 }
@@ -63,7 +35,6 @@ fn labels_eq(a: &[&[u8]], b: &[&[u8]]) -> bool {
 }
 
 /// Сопоставить DNS `host` с SAN-записью `dNSName` сертификата
-/// (RFC 6125 §6.4). Поддерживаемое подмножество — в docs модуля.
 pub fn hostname_matches(host: &[u8], san: &[u8]) -> bool {
     if !is_ascii_name(host) || !is_ascii_name(san) {
         return false;
@@ -79,15 +50,11 @@ pub fn hostname_matches(host: &[u8], san: &[u8]) -> bool {
     }
 
     // `*` на стороне HOST — некорректный ввод: host — имя, которое
-    // ПРОВЕРЯЮТ, никогда не шаблон. Это должно выполняться до ветки wildcard —
-    // иначе host `a.*.example.com` проскочил бы SAN-шаблон `*.example.com`
-    // (там сравнивается только hl[1..], hl[0] не проверен).
     if hl.iter().any(|l| l.contains(&b'*')) {
         return false;
     }
 
     // Wildcard: ТОЛЬКО целиком левый SAN-лейбл, совпадающий ровно с одним
-    // лейблом host. `*` в любом другом месте SAN тоже никогда не совпадает.
     if sl[0] == b"*" {
         return hl.len() == sl.len() && labels_eq(&hl[1..], &sl[1..]);
     }
@@ -98,7 +65,6 @@ pub fn hostname_matches(host: &[u8], san: &[u8]) -> bool {
 }
 
 /// Классифицировать цель соединения `host` как IPv4-литерал (четыре
-/// разделённых точками десятичных октета, каждый 0..=255, не более трёх цифр).
 pub fn is_ip_literal(host: &[u8]) -> bool {
     let parts: Vec<&[u8]> = host.split(|&b| b == b'.').collect();
     parts.len() == 4
@@ -111,16 +77,11 @@ pub fn is_ip_literal(host: &[u8]) -> bool {
 }
 
 /// Сопоставить IP-цель с SAN-записью `iPAddress`: обе — сырые октеты (4 для IPv4,
-/// 16 для IPv6), сравниваемые побайтно.
 pub fn ip_matches(host: &[u8], san: &[u8]) -> bool {
     (host.len() == 4 || host.len() == 16) && host == san
 }
 
 /// Разобрать IPv4-литерал dotted-quad в его 4 сырых октета — форму, с которой
-/// [`ip_matches`] сравнивает SAN-записи `iPAddress`. `None` для всего, что не
-/// является ровно четырьмя разделёнными точками десятичными октетами в диапазоне
-/// (та же грамматика, что классифицирует [`is_ip_literal`], так что они не
-/// расходятся).
 pub fn parse_ipv4_literal(host: &[u8]) -> Option<[u8; 4]> {
     if !is_ip_literal(host) {
         return None;
@@ -171,7 +132,6 @@ mod tests {
         assert!(!m("www.example.com", "www.*.com"));
         assert!(!m("www.example.com", "www.example.*"));
         // Некорректный wildcard на стороне host — В ТОМ ЧИСЛЕ против wildcard
-        // SAN, чей хвост совпадает: проверяется host, никогда шаблон.
         assert!(!m("*.example.com", "*.example.com"));
         assert!(!m("a.*.example.com", "*.example.com"));
         assert!(!m("*.example.com", "a.example.com"));
@@ -226,7 +186,6 @@ mod tests {
         assert_eq!(parse_ipv4_literal(b"0.0.0.0"), Some([0, 0, 0, 0]));
         assert_eq!(parse_ipv4_literal(b"255.255.255.255"), Some([255; 4]));
         // Каждый нелитерал, отвергнутый is_ip_literal, парсится в None тоже —
-        // классификатор и парсер делят одну грамматику.
         for bad in [
             &b"999.1.1.1"[..],
             b"1.2.3.4.5",

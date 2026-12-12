@@ -1,45 +1,6 @@
 //! Политика подъёма и сброса корневого порта для драйвера xHCI по
-//! `hub.c`/`xhci-hub.c`.
-//!
-//! Отдельный чистый модуль нужен потому, что решения о таймингах и порядке
-//! записей не относятся к MMIO, а QEMU включает порты мгновенно, и boot-тест их
-//! не увидит. Здесь host-тесты прогоняют ту же state machine, что ядро, против
-//! симулированных портов PCH (линк, падающий в Polling; скачущее подключение;
-//! reset, который контроллер не завершает; пять неудачных reset подряд).
-//!
-//! 1. Запись PORTSC выполняется только через neutral-значение: сохраняются
-//!    read-only биты (CCS, speed) и read/write-биты, у которых 0 означает
-//!    «не трогать» (PLS, PP), затем добавляется ровно один бит действия
-//!    ([`port_state_to_neutral`]). В частности, PED — write-1-to-disable: запись
-//!    прочитанного PED отключает порт.
-//! 2. Порядок reset/change-битов: PR (USB2) или WPR (USB3) на neutral-значении,
-//!    ожидание выхода из reset с подключением, проверка PED и только затем
-//!    очистка C_PORT_RESET (PRC). PRC/CSC никогда не очищаются в той же записи,
-//!    что выдаёт reset.
-//! 3. Тайминги взяты из `hub.c`, а не придуманы: `HUB_DEBOUNCE_STEP` 25 мс,
-//!    `HUB_DEBOUNCE_STABLE` 100 мс неизменного подключения до первого reset,
-//!    `HUB_DEBOUNCE_TIMEOUT` 2000 мс всего, `PORT_RESET_TRIES` 5,
-//!    `HUB_SHORT_RESET_TIME` 10 мс и `HUB_LONG_RESET_TIME` 200 мс на опрос,
-//!    `HUB_RESET_TIMEOUT` 800 мс на reset и 100 мс power settle после PP.
-//!    2 с — максимальный бюджет debounce, а не тишина: подключённый порт
-//!    сбрасывается после 100 мс стабильного подключения.
-//! 4. Power-cycle корневого порта при отказе включения не делается: порт здесь
-//!    только включается, а порт, который не удалось включить, повторяется после
-//!    backoff, а не остаётся обесточенным.
-//! 5. После неудачного включения пауза ≥1 с и новый debounce, поэтому сломанный
-//!    порт повторяется осознанно раз в несколько секунд, а не сбрасывается
-//!    каждые 124 мс.
-//!
-//! Драйвер в `xhci.rs` — тонкий исполнитель: читает PORTSC, декодирует в
-//! [`PortObservation`], вызывает [`PortPolicy::step`] и выполняет возвращённый
-//! [`Step`]. Всё ожидание — сравнение дедлайна на следующих poll, поэтому отсчёт
-//! boot-меню не блокируется на USB2 PHY.
 
 // ─── Константы Link State, с которыми работает политика ─────────────────────
-//
-// Они повторяют кодировку полей PORTSC (xHCI 1.2, таблица 5-27). Здесь они нужны,
-// чтобы host-тесты описывали порты теми же терминами, что драйвер; MMIO-маски
-// драйвера отдельны и применяются до передачи наблюдения.
 
 /// Link state U0: включён и активен.
 pub const PLS_U0: u8 = 0;
@@ -53,18 +14,12 @@ pub const PLS_RXDETECT: u8 = 5;
 pub const PLS_POLLING: u8 = 7;
 
 // ─── Политика таймингов (микросекунды, если не указано иное) ─────────────────
-//
-// Каждая константа ниже взята из `hub.c`, с именем исходной константы: тайминги
-// не придумываются.
 
 /// `hub.c` HUB_DEBOUNCE_STEP: сэмплы debounce идут через 25 мс.
 pub const HUB_DEBOUNCE_STEP_US: u64 = 25_000;
 /// `hub.c` HUB_DEBOUNCE_STABLE: подключение должно быть неизменным столько
-/// времени, прежде чем порт считается подключённым. USB 2.0 §7.1.7.1 требует
-/// ≥100 мс.
 pub const HUB_DEBOUNCE_STABLE_US: u64 = 100_000;
 /// `hub.c` HUB_DEBOUNCE_TIMEOUT: если подключение не удерживается столько
-/// времени, debounce сдаётся (порт скачет, устройства нет).
 pub const HUB_DEBOUNCE_TIMEOUT_US: u64 = 2_000_000;
 /// `hub.c` HUB_SHORT_RESET_TIME: первые два опроса статуса reset — через 10 мс.
 pub const HUB_SHORT_RESET_TIME_US: u64 = 10_000;
@@ -76,34 +31,21 @@ pub const HUB_RESET_TIMEOUT_US: u64 = 800_000;
 pub const PORT_RESET_TRIES: u8 = 5;
 
 /// Power settle после поднятия PP. USB 2.0 §7.1.7.1 требует 100 мс между
-/// включением питания и первым reset; корневой hub дополнительно debounce-ит
-/// подключение на `HUB_DEBOUNCE_STABLE`. Политика держит 100 мс power settle и
-/// затем 100 мс stable-connect debounce — консервативная сумма обоих требований
-/// (`bPwrOn2PwrGood` задаёт лишь минимум питания и debounce не заменяет).
 pub const POWER_SETTLE_US: u64 = 100_000;
 
 /// Непрерывный интервал PED+U0, необходимый перед перечислением. Один сэмпл PED
-/// — не включение: PED+U0 может мелькнуть и потеряться. `hub.c` проверяет PED
-/// один раз; этот драйвер дополнительно доказывает устойчивость включения, чтобы
-/// мимолётный PED во время reset не привёл к перечислению.
 pub const STABLE_US: u64 = 200_000;
 
 /// Как часто перепроверяется пустой порт. Порт без устройства стоит одного
-/// чтения PORTSC за интервал; без reset и записей питания.
 pub const EMPTY_RETRY_US: u64 = 1_000_000;
 
 /// Сколько политика ждёт программного resume до U0.
 pub const RESUME_WAIT_US: u64 = 60_000;
 
 /// Пауза после неудачной попытки (потерян PED, таймаут reset, отказ
-/// перечисления). Кооперативному опрашиваемому драйверу нужен явный период
-/// тишины, чтобы мёртвый порт не превратился в цикл reset; ≥1 с требуется и для
-/// восстановления после потерянного PED.
 pub const RETRY_BACKOFF_US: u64 = 1_000_000;
 
 /// Задержка повтора после неудачной попытки. Остаётся функцией, потому что
-/// вызывающие логируют её, а host-тесты закрепляют нижнюю границу; она намеренно
-/// плоская: каждая попытка и так стоит полного debounce и до пяти reset.
 pub const fn backoff_us(_failures: u16) -> u64 {
     RETRY_BACKOFF_US
 }
@@ -111,15 +53,6 @@ pub const fn backoff_us(_failures: u16) -> u64 {
 // ─── Запись PORTSC: neutral-значение ─────────────────────────────────────────
 
 /// Биты PORTSC, которые являются read-only статусом или read/write-битами, где 0
-/// означает «не трогать» (`XHCI_PORT_RO` / `XHCI_PORT_RWS` из `xhci-hub.c`):
-///
-/// * RO: CCS (0), бит 3, speed id (10-13), бит 30;
-/// * RWS: PLS (5-8), PP (9), биты 14-15, биты 25-27.
-///
-/// Всё остальное — write-1-to-set / write-1-to-clear / reserved-zero и должно
-/// писаться нулём. В частности, **PED (бит 1) — write-1-to-disable**: сохранение
-/// прочитанного PED в записи PORTSC отключает порт. PR (бит 4), WPR (31), LWS (16)
-/// и change-биты (17-23) эта маска тоже обнуляет.
 pub fn port_state_to_neutral(raw: u32) -> u32 {
     const RO: u32 = (1 << 0) | (1 << 3) | (0xf << 10) | (1 << 30);
     const RWS: u32 = (0xf << 5) | (1 << 9) | (0x3 << 14) | (0x7 << 25);
@@ -127,10 +60,6 @@ pub fn port_state_to_neutral(raw: u32) -> u32 {
 }
 
 /// Одно чтение PORTSC, декодированное драйвером.
-///
-/// `raw` хранится, потому что диагностика показывает полное значение регистра:
-/// `pre`/`post`/`ped_sc` имеют смысл только со всеми битами (CCS, PED, PLS,
-/// speed, PR, PRC, CSC).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PortObservation {
     pub ccs: bool,
@@ -195,23 +124,18 @@ pub enum Step {
     /// На этом poll делать нечего. Политика ждёт времени или следующего PORTSC.
     Idle,
     /// Поднять PP (питание порта) и прочитать обратно. Затем политика ждёт
-    /// [`POWER_SETTLE_US`] перед debounce подключения.
     PowerOn,
     /// Записать PR (USB2) или WPR (USB3) на neutral-значении PORTSC. Затем политика
-    /// ждёт завершения reset (PR clear + CCS) и PED, до [`HUB_RESET_TIMEOUT_US`] на
-    /// запись и [`PORT_RESET_TRIES`] записей.
     Reset { warm: bool },
     /// Порт включён, но suspended: выполнить программный resume.
     Resume,
     /// Порт включён и стабилен: адресовать/перечислить его на `speed`.
     Enumerate { speed: u8 },
     /// Попытка не удалась; диагностика должна записать `reason` и повторить после
-    /// backoff политики (до этого шаги возвращают [`Step::Idle`]).
     Failed(FailReason),
 }
 
 /// Почему закончилась попытка порта. [`FailReason::stage`] — строка, которую
-/// печатают boot-меню и shell, и её же называет serial-лог.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailReason {
     /// Reset так и не включил порт за свои 800-мс окна.
@@ -245,15 +169,11 @@ impl FailReason {
 
     const fn needs_reset_before_retry(self) -> bool {
         // Отказ перечисления происходит на ВКЛЮЧЁННОМ порту: линк в порядке, но
-        // состояние устройства/эндпоинта — нет, поэтому следующая попытка начинается с
-        // reset. Потерянное включение — обратное: debounce и reset с нуля (hub workqueue
-        // делает так же после неудачного reset).
         matches!(self, FailReason::EnumFailed)
     }
 }
 
 /// Видимая фаза — для диагностики и host-тестов. (Поля таймингов приватны,
-/// поэтому единственный способ продвинуть машину — [`PortPolicy::step`].)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     /// Ещё не наблюдался (или появилось новое устройство).
@@ -263,10 +183,8 @@ pub enum Phase {
     /// Ничего не подключено; перечитывать раз в [`EMPTY_RETRY_US`].
     Empty,
     /// Сэмплировать CCS каждые [`HUB_DEBOUNCE_STEP_US`], пока подключение не станет
-    /// неизменным [`HUB_DEBOUNCE_STABLE_US`] (`hub_port_debounce`).
     Debounce,
     /// PR/WPR выдан: ждать PR clear + CCS, затем PED, до [`HUB_RESET_TIMEOUT_US`] на
-    /// запись (`hub_port_wait_reset`).
     ResetWait,
     /// PED+U0 виден: требовать [`STABLE_US`] непрерывного включения.
     Stabilize,
@@ -275,7 +193,6 @@ pub enum Phase {
     /// Идёт программный resume.
     ResumeWait,
     /// Порт включён, драйвер его перечисляет (драйвер сообщает обратно через
-    /// [`PortPolicy::enumerated`] или [`PortPolicy::enumeration_failed`]).
     Enumerating,
 }
 
@@ -294,31 +211,26 @@ pub struct PortPolicy {
     /// Неудачных попыток с момента загрузки (управляет backoff/диагностикой).
     failures: u16,
     /// Включение, которое перечисляется, получено НАШИМ reset (стадия `reset-ok`) или
-    /// порт был принят/resume-нут (`adopted`).
     attempt_had_reset: bool,
     /// Перед следующим перечислением нужен reset (отказ перечисления).
     need_reset: bool,
     /// Порт USB3 (Supported Protocol major revision 3): reset — WPR.
     usb3: bool,
     // ── состояние hub_port_debounce ─────────────────────────────────────────────
-    /// Начало текущего окна debounce (база реального времени для таймаута).
     debounce_started_us: u64,
     /// Когда пора делать следующий 25-мс сэмпл debounce.
     debounce_next_us: u64,
     /// Прошедшее время debounce (`total_time`), для лога.
     debounce_total_us: u64,
     /// Время неизменного подключения, накопленное шагами по 25 мс (`stable_time`),
-    /// для лога и решения.
     debounce_stable_us: u64,
     /// Установлен ли предыдущим сэмплом наблюдаемый статус подключения.
     debounce_have_conn: bool,
     /// Состояние подключения, которое считает таймер стабильности.
     debounce_conn: bool,
     /// CSC на предыдущем сэмпле, чтобы НОВЫЙ connect change сбрасывал таймер
-    /// стабильности, хотя sticky-бит до reset не очищается.
     debounce_last_csc: bool,
     // ── состояние hub_port_wait_reset ───────────────────────────────────────────
-    /// Reset-записи в текущей попытке (1..=[`PORT_RESET_TRIES`]).
     reset_tries: u8,
     /// Когда произошла текущая запись reset (база расписания опросов).
     reset_wait_started_us: u64,
@@ -335,7 +247,6 @@ pub struct PortPolicy {
     /// PED виден с PLS=U0 и валидной скоростью (настоящее включение).
     seen_ped_u0: bool,
     /// PORTSC на последнем PED+U0; до первого такого — на последнем кратковременном
-    /// PED. `seen_ped_u0` говорит, какое это значение.
     ped_sc: u32,
     pre: u32,
     post: u32,
@@ -441,9 +352,7 @@ impl PortPolicy {
     }
 
     /// Продвинуть машину одним наблюдением PORTSC в момент `now_us` (любые
-    /// монотонные микросекунды; драйвер использует калиброванный TSC). Возвращает
     /// единственный побочный эффект, который драйвер обязан выполнить; всё ожидание —
-    /// повторный вызов `step` позже, никогда не блокировка.
     pub fn step(&mut self, obs: PortObservation, now_us: u64) -> Step {
         self.observe(obs);
         match self.phase {
@@ -466,7 +375,6 @@ impl PortPolicy {
                     Step::Idle
                 } else {
                     // Устройство появилось, пока никто не смотрел: наблюдать его как первое
-                    // появление (никогда не сбрасывать сразу).
                     self.begin(obs, now_us)
                 }
             }
@@ -482,7 +390,6 @@ impl PortPolicy {
                     self.resume(now_us)
                 } else {
                     // Включение не удержалось. НЕ сбрасывать здесь: отступить на ≥1 с, затем
-                    // debounce и (только если всё ещё не включён) reset снова. Это путь потери PED.
                     self.fail(obs, now_us, FailReason::LostAfterReset)
                 }
             }
@@ -491,13 +398,11 @@ impl PortPolicy {
                     return Step::Idle;
                 }
                 // Никогда не делать power-cycle: перечитать и дать обычному пути поднять PP,
-                // только если он действительно потерян.
                 self.begin(obs, now_us)
             }
             Phase::ResumeWait => {
                 if obs.enabled() {
                     // Resume уже подождал свои 20 мс; включение всё равно должно выдержать то же
-                    // окно стабильности, что и любое другое.
                     self.stabilize(obs, now_us)
                 } else if now_us >= self.deadline_us {
                     self.fail(obs, now_us, FailReason::ResumeLost)
@@ -507,7 +412,6 @@ impl PortPolicy {
             }
             Phase::Enumerating => {
                 // Драйвер сообщает `enumerated`/`enumeration_failed`; до этого делать дважды
-                // одно и то же нечего.
                 Step::Idle
             }
         }
@@ -520,14 +424,11 @@ impl PortPolicy {
     }
 
     /// Перечисление ВКЛЮЧЁННОГО порта не удалось (путь дескрипторов/конфигурации).
-    /// Следующая попытка начнётся с reset после backoff.
     pub fn enumeration_failed(&mut self, obs: PortObservation, now_us: u64) -> Step {
         self.fail(obs, now_us, FailReason::EnumFailed)
     }
 
     /// Драйвер не смог выполнить побочный эффект (PP не поднялся, запись resume
-    /// не прошла, повторное чтение после reset потеряло порт). Отказ записывается и
-    /// планируется backoff точно так же, как для внутренне обнаруженного.
     pub fn fail(&mut self, obs: PortObservation, now_us: u64, reason: FailReason) -> Step {
         self.post = obs.raw;
         self.phase = Phase::Backoff;
@@ -554,25 +455,17 @@ impl PortPolicy {
             if obs.enabled() {
                 self.seen_ped_u0 = true;
                 // Последний снимок настоящего включения. По построению на порт: каждая
-                // PortPolicy — собственное состояние одного порта.
                 self.ped_sc = obs.raw;
             } else if !self.seen_ped_u0 {
                 // До первого U0 хранить ПОСЛЕДНИЙ кратковременный PED, а не первый: PED во
-                // время reset — не включение, и последнее значение полезнее.
                 self.ped_sc = obs.raw;
             }
         }
     }
 
     /// Первое решение после Idle/Empty/Backoff/PowerSettle: включить питание при
-    /// необходимости, принять, resume или начать debounce детектящегося порта.
-    /// НИКОГДА не сбрасывать порт до того, как его подключение стабильно
-    /// [`HUB_DEBOUNCE_STABLE_US`].
     fn begin(&mut self, obs: PortObservation, now_us: u64) -> Step {
         // Сначала питание порта, даже если ничего не подключено: корневой hub включает
-        // все порты при инициализации, а обесточенный порт не сообщает подключения
-        // вообще, поэтому клавиатура на порту, оставленном HCRST без питания, иначе
-        // осталась бы невидимой навсегда.
         if !obs.pp {
             self.phase = Phase::PowerSettle;
             self.deadline_us = now_us.saturating_add(POWER_SETTLE_US);
@@ -590,7 +483,6 @@ impl PortPolicy {
                 return self.start_reset(obs, now_us);
             }
             // Уже включён (прошивка оставила, или восстановился за backoff): принять только
-            // после того же непрерывного окна U0.
             return self.stabilize(obs, now_us);
         }
         if obs.suspended() {
@@ -600,7 +492,6 @@ impl PortPolicy {
             return Step::Resume;
         }
         // Подключён, но не включён: сначала `hub_port_debounce` (шаг 25 мс, 100 мс
-        // стабильности, бюджет 2 с), и только затем reset.
         self.start_debounce(obs, now_us);
         Step::Idle
     }
@@ -612,8 +503,6 @@ impl PortPolicy {
         self.debounce_total_us = 0;
         self.debounce_stable_us = 0;
         // Наблюдение, начавшее debounce, — первое чтение `usb_hub_port_status()`: оно
-        // устанавливает `connection`, поэтому ровный порт завершает
-        // HUB_DEBOUNCE_STABLE через 100 мс от этой точки, а не через 125.
         self.debounce_have_conn = true;
         self.debounce_conn = obs.ccs;
         self.debounce_last_csc = obs.csc;
@@ -621,9 +510,6 @@ impl PortPolicy {
     }
 
     /// `hub_port_debounce`: сэмпл каждые 25 мс; подключение должно быть неизменным
-    /// 100 мс. Новый CSC или изменение CCS перезапускают таймер. Когда подключение
-    /// стабильно, решить: принять включение, resume при suspend или (только теперь)
-    /// сбросить всё ещё выключенный порт.
     fn debounce_step(&mut self, obs: PortObservation, now_us: u64) -> Step {
         if now_us < self.debounce_next_us {
             return Step::Idle;
@@ -658,7 +544,6 @@ impl PortPolicy {
             }
             if obs.enabled() {
                 // Сам включился во время detect/training: принять без PR, но всё равно
-                // требовать окно стабильности (PED+U0 может мелькнуть и откатиться).
                 return self.stabilize(obs, now_us);
             }
             if obs.suspended() {
@@ -675,7 +560,6 @@ impl PortPolicy {
 
     fn start_reset(&mut self, obs: PortObservation, now_us: u64) -> Step {
         // Повтор внутри одной попытки (внешний проход `PORT_RESET_TRIES`) сохраняет
-        // часы попытки и снимок pre от первой записи.
         if self.phase != Phase::ResetWait || self.reset_tries == 0 {
             self.attempt_started_us = now_us;
             self.reset_tries = 0;
@@ -700,7 +584,6 @@ impl PortPolicy {
 
     /// `hub_port_wait_reset`: опрос через 10 мс дважды, затем каждые 200 мс, до
     /// 800 мс. Успех — PR clear И подключение; затем должен быть PED, иначе reset
-    /// повторяется (до пяти записей на попытку).
     fn reset_wait_step(&mut self, obs: PortObservation, now_us: u64) -> Step {
         if now_us < self.reset_wait_next_us {
             return Step::Idle;
@@ -718,7 +601,6 @@ impl PortPolicy {
                 return Step::Idle;
             }
             // PR clear + подключение, но пригодного включения нет: это -EBUSY, и reset
-            // пишется снова.
             return self.reset_retry_or_fail(obs, now_us, FailReason::ResetTimeout);
         }
 
@@ -761,7 +643,6 @@ impl PortPolicy {
         self.deadline_us = now_us.saturating_add(STABLE_US);
         self.post = obs.raw;
         // `stabilize` — путь adopt/resume, поэтому `attempt_had_reset` здесь уже false;
-        // путь reset входит в Stabilize напрямую и сохраняет признак reset-ok.
         Step::Idle
     }
 
@@ -828,7 +709,6 @@ mod tests {
     }
 
     /// Провести детектящийся порт через полный стабильный debounce (четыре
-    /// посчитанных сэмпла по 25 мс после первого установочного).
     fn stable_debounce(p: &mut PortPolicy, now: &mut u64, pls: u8) {
         assert_eq!(p.step(normal(pls), *now), Step::Idle);
         for _ in 0..5 {
@@ -886,7 +766,6 @@ mod tests {
             assert_eq!(p.resets(), 0);
         }
         // Четвёртый посчитанный сэмпл завершает 100 мс стабильного подключения, и
-        // только тогда пишется PR (`hub_port_debounce` → `hub_port_reset`).
         now += HUB_DEBOUNCE_STEP_US;
         assert_eq!(p.step(poll, now), Step::Reset { warm: false });
         assert_eq!(p.resets(), 1);
@@ -995,7 +874,6 @@ mod tests {
         stable_debounce(&mut p, &mut now, PLS_POLLING);
         assert_eq!(p.resets(), 1);
         // PR очищается, CCS остаётся, но PED не появляется: это -EBUSY и повторная
-        // запись reset, пока не кончится PORT_RESET_TRIES.
         let no_enable = obs(true, false, true, 0, PLS_POLLING, true, false, false);
         for expected in 2..=PORT_RESET_TRIES {
             now += HUB_SHORT_RESET_TIME_US;
@@ -1025,7 +903,6 @@ mod tests {
         let in_reset = obs(true, false, true, 0, PLS_POLLING, true, false, true);
         let reset_at = now;
         // 10 мс, 20 мс, затем интервал 200 мс; на 820 мс ожидание истекает, и reset
-        // пишется снова.
         let mut retries = 0;
         for _ in 0..120 {
             now += 10_000;
@@ -1113,8 +990,6 @@ mod tests {
     #[test]
     fn no_power_cycle_ever_after_many_failures() {
         // Провести постоянно падающий подключённый порт через множество попыток и
-        // проверить, что единственный шаг с питанием — PowerOn (никогда не выключение), и
-        // что ни одна попытка не делается без PP. (Шага PowerOff в enum больше нет.)
         let mut p = PortPolicy::new(false);
         let mut now = 0u64;
         let poll = normal(PLS_POLLING);

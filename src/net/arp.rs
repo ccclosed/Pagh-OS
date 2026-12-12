@@ -1,11 +1,4 @@
 //! Свой link-слой: Ethernet + ARP (RFC 826).
-//!
-//! [`ArpTable`] отвечает на «какой MAC принадлежит IPv4-адресу X?» для стека.
-//! Когда ответ неизвестен, исходящие кадры паркуются в ограниченной очереди
-//! ожидания, а ARP-запрос широковещательно рассылается (rate-limited до одного
-//! запроса на цель в секунду); ответы заполняют кэш и сливают ожидающие кадры в
-//! порядке прихода. Записи стареют; ожидающие кадры истекают.
-//!
 //! Всё выполняется под локом стека в thread-контексте (цикл опроса сети), так
 //! что внутренний локинг не нужен.
 
@@ -80,8 +73,6 @@ impl ArpTable {
             }
         }
         // Иначе: предпочесть свободный слот, затем истёкший, затем вытеснить
-        // наименее недавно (пере)изученную запись (LRU). Фолбэк на индекс 0
-        // недостижим, пока CACHE_SIZE > 0, но держит поиск тотальным.
         let victim = self
             .entries
             .iter()
@@ -108,7 +99,6 @@ impl ArpTable {
     }
 
     /// Поставить `payload` (пакет L3) в очередь на доставку `dst_ip`, как только
-    /// его MAC станет известен. Возвращает false, когда очередь полна (кадр отброшен).
     pub fn enqueue_pending(
         &mut self,
         dst_ip: Ipv4Addr,
@@ -129,7 +119,6 @@ impl ArpTable {
     }
 
     /// Широковещательный ARP-запрос для `ip` (rate-limited). `my_ip` может быть
-    /// не задан во время DHCP (sender protocol address 0.0.0.0).
     pub fn request(&mut self, my_mac: Mac, my_ip: Ipv4Addr, ip: Ipv4Addr, now: u64) {
         match self.inflight.iter_mut().find(|(t, _, _)| *t == ip) {
             Some((_, last, tries)) => {
@@ -151,12 +140,6 @@ impl ArpTable {
     }
 
     /// Обработать входящий ARP-пакет. На REQUEST для нашего адреса ответить нашим
-    /// MAC; на REPLY на одно из НАШИХ ожидающих разрешений изучить
-    /// sender_ip -> sender_mac и слить ожидающие кадры.
-    ///
-    /// Изучение намеренно ограничено (anti-spoofing): незапрошенные ответы и
-    /// запросы о третьих лицах никогда не трогают кэш — атакующий не может
-    /// переназначить произвольный IP широковещательным crafted-пакетом.
     pub fn input(&mut self, my_mac: Mac, my_ip: Option<Ipv4Addr>, pkt: &[u8], now: u64) {
         let Some(p) = wire::arp_parse(pkt) else {
             return;
@@ -165,9 +148,6 @@ impl ArpTable {
         match p.operation {
             wire::ARP_REQUEST => {
                 // Отвечать, только когда спрашивают про НАС. Такой запрос —
-                // легитимный первый контакт от запрашивающего, так что его
-                // sender-соответствие можно изучить (пара sender/target
-                // согласуется с запросом нашего адреса).
                 let wants_us = my_ip.map(|i| i == p.target_ip).unwrap_or(false);
                 if wants_us {
                     if !p.sender_ip.is_unspecified() {
@@ -187,8 +167,6 @@ impl ArpTable {
             }
             wire::ARP_REPLY => {
                 // Результат разрешения: принимается, только пока у НАС есть
-                // ожидающий запрос на этот адрес. Тогда прекратить запросы и
-                // слить припаркованные для него кадры.
                 let expected = self
                     .inflight
                     .iter()
@@ -259,8 +237,6 @@ mod tests {
 // ─── Таблица соседей IPv6 (NDP) ───────────────────────────────────────────────
 
 // Зеркалит ARP-таблицу: кэш + очередь ожидания + rate-limited solicitation'ы.
-// Обмен по проводу — Neighbor Solicitation / Advertisement вместо ARP, а запросы
-// идут на solicited-node multicast-адрес цели.
 
 /// Hop limit для всех обменов NDP (RFC 4861: должен быть 255).
 const ND_HOP_LIMIT: u8 = 255;
@@ -351,9 +327,6 @@ impl NdpTable {
     }
 
     /// Обработать входящий ICMPv6 NDP-пакет (уже проверенный по checksum).
-    /// `eth_src` — отправитель на Ethernet-уровне (используется для изучения,
-    /// когда пакет не несёт опции link-layer address). Solicitations на один из
-    /// НАШИХ адресов отвечаются Neighbor Advertisement.
     pub fn input(
         &mut self,
         st: &mut Stack,

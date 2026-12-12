@@ -1,19 +1,10 @@
 //! Аллокация ext2 по битмапам: выделение и освобождение блоков/inode по
-//! младшему свободному биту с синхронизацией счётчиков в групповом дескрипторе
-//! и суперблоке.
-//!
-//! Номера inode — с единицы (бит `k` битмапа inode == inode `k + 1`). Номера
-//! блоков отсчитываются от `s_first_data_block` (для блоков 4 KiB он равен 0,
-//! поэтому бит `k` битмапа блоков == блок `k`).
 
 #![allow(dead_code)]
 
 use super::structs::{Ext2GroupDesc, Ext2SuperBlock, BS};
 
 /// Находит и ставит младший свободный бит в `bitmap`, возвращая его индекс.
-///
-/// `None`, когда в адресуемом диапазоне выставлены все биты
-/// (`FsError::OutOfSpace` на стороне вызова).
 pub fn alloc_bit(bitmap: &mut [u8]) -> Option<u32> {
     let scan = core::cmp::min(bitmap.len(), BS);
     for byte_idx in 0..scan {
@@ -71,8 +62,6 @@ pub fn count_set_bits(bitmap: &[u8], span: u32) -> u32 {
 }
 
 /// Выделяет блок данных из `block_bitmap`, уменьшая счётчики свободного.
-///
-/// Возвращает **номер блока** (== индексу бита, так как `s_first_data_block == 0`).
 pub fn alloc_block(
     block_bitmap: &mut [u8],
     sb: &mut Ext2SuperBlock,
@@ -98,7 +87,6 @@ pub fn free_block(
     block: u32,
 ) {
     // Блок ниже s_first_data_block завернулся бы и освободил мусорный бит
-    // (тихая порча на мусорных указателях) — игнорируем его.
     let Some(bit) = block.checked_sub(sb.s_first_data_block) else {
         return;
     };
@@ -109,8 +97,6 @@ pub fn free_block(
 }
 
 /// Выделяет inode из `inode_bitmap`, уменьшая счётчики свободного.
-///
-/// Возвращает **номер inode с единицы** (`bit + 1`).
 pub fn alloc_inode(
     inode_bitmap: &mut [u8],
     sb: &mut Ext2SuperBlock,

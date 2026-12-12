@@ -1,47 +1,5 @@
 //! Boot-time harness self-test Linux-совместимости (cargo feature `lx_selftest`).
-//!
-//! Модуль — единый консолидированный on-target smoke/integration harness для слоя
-//! бинарной совместимости Linux. Он закрыт cargo-фичей `lx_selftest`, так что
-//! обычная загрузка/shell байт-в-байт не меняются при выключенной фиче: `src/lib.rs`
-//! объявляет `mod selftest_lx;` только под фичей, а `boot.rs` зовёт [`run`] только
-//! под `cfg!(feature = "lx_selftest")`.
-//!
-//! Он консолидирует on-target задачи из Testing Strategy спецификации
-//! (integration/smoke-список):
-//!   * 13.4 end-to-end load + run + exit isolation + load-failure-no-enqueue
-//!   * 12.2 `open`/`openat` отсутствующего пути -> `-ENOENT`
-//!   * 12.6 `arch_prctl(ARCH_SET_FS)` / `set_tid_address` / `uname`
-//!   * 12.8 сохранение регистров через syscall (R1.7)
-//!   * 12.4 OOM/over-limit откат для `brk`/`mmap` (состояние неизменно)
-//!   * 14.2 `fetch_deb` возвращает `NoNetwork`, когда адрес интерфейса не настроен
-//!   * 14.4 round trip установки ext2 `data.tar` (чтение обратно байт-в-байт)
-//!
-//! Каждая проверка печатает ровно одну строку `LXSELFTEST <name> PASS` или
-//! `LXSELFTEST <name> FAIL <detail>` через существующий serial-путь `info!`/`error!`
-//! ядра. Каждая проверка защитна: упавший шаг печатает строку `FAIL` и возвращается,
 //! а не паникует (ядро собрано с `panic = "abort"`, так что паника сделала бы
-//! triple-fault harness'у), и одна упавшая проверка никогда не мешает остальным.
-//!
-//! ## Когда это работает
-//!
-//! [`run`] вызывается из `boot::kernel_main` *после* монтирования ext2 и init сети,
-//! но *до* включения прерываний — в том же окне, где работает существующий
-//! `spawn_test_user_process`. Этот порядок важен:
-//!   * `Compat_Process` можно поставить в очередь ровно как нативный тестовый
-//!     процесс, и
-//!   * DHCP ещё не прошёл (сетевой поток обслуживает его только после включения
-//!     прерываний), так что адрес интерфейса не настроен и проверка
-//!     `fetch_no_network` наблюдает preflight-путь `NoNetwork` (R8.7).
-//!
-//! ## Проверки прямых обработчиков
-//!
-//! Несколько проверок вызывают эффектные обработчики напрямую в контексте ядра.
-//! Им нужен per-process [`CompatState`], зарегистрированный для работающего pid
-//! (boot/idle pid `0`), а для берущих указатели обработчиков — scratch-страница,
-//! замапленная на user-half виртуальный адрес, чтобы единственная горловина
-//! `check_user_ptr` её приняла. [`with_synth_compat`] и
-//! [`map_scratch`]/[`unmap_scratch`] дают это и сносят за собой, так что harness не
-//! оставляет постоянного compat-состояния на idle-задаче.
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -67,19 +25,12 @@ use crate::task::scheduler;
 use crate::vfs;
 
 /// User-half scratch virtual address for the pointer-taking handler checks.
-///
-/// 64 TiB: comfortably below `USER_ADDR_MAX` (so `check_user_range` accepts it) and
-/// far from anything the kernel PML4 maps (the kernel lives in the higher half and
-/// never maps this low-half address), so mapping a fresh frame here cannot collide.
-/// It is not a higher-half entry, so it is never shared into any user PML4 and can
-/// have no effect on real `Compat_Process` address spaces.
 const SCRATCH_VA: u64 = 0x0000_4000_0000_0000;
 
 /// `arch_prctl` subfunction code: set `FS.base`.
 const ARCH_SET_FS: u64 = 0x1002;
 
 /// Run the consolidated Linux-compat self-test. Prints one `LXSELFTEST <name>
-/// PASS|FAIL ...` line per check. Never panics.
 pub fn run() {
     crate::info!("LXSELFTEST harness start");
 
@@ -112,40 +63,13 @@ pub fn run() {
 }
 
 /// How long the post-network checks wait for `net::ip_config()` to become
-/// available (60 s at `TICK_HZ`). One shared constant so the local-mirror and
-/// HTTPS checks cannot drift into different ideas of "the network is up".
 const WAIT_IFACE_TICKS: u64 = crate::arch::x86_64::apic::TICK_HZ * 60;
 
 /// Post-network HTTPS smoke test entry point (cargo feature `lx_selftest`).
-///
-/// Spawned as a kernel thread from `boot::kernel_main` (NOT called from [`run`],
-/// which runs before interrupts/DHCP). It waits for the interface to acquire an
-/// address (DHCP lease or static fallback), then performs one real **HTTPS (TLS
-/// 1.3)** GET against a small file reachable through QEMU user-net NAT and reports:
-///
-///   * `LXSELFTEST https_get PASS ...` — the TLS handshake completed and an HTTP
-///     200 with a non-empty body was decrypted over the encrypted channel, or
-///   * `LXSELFTEST https_get FAIL <FetchError>` — what went wrong (a parsed but
-///     non-200 status still proves the handshake completed; it is reported as
-///     `Status(code)`).
-///
-/// SECURITY: [`crate::net::tls::https_get`] is **fail-closed server
-/// authentication**, so this check exercises the whole verify path against a live
-/// `deb.debian.org`: the handshake completes only if the server's chain reaches
-/// the committed CA bundle, the SAN authorizes the host, the clock gate passes
-/// and the `CertificateVerify` signature checks out. A `PASS` is therefore
-/// evidence of authenticated transport, and a `FAIL` is accompanied by the
-/// verifier's own `Package_Fetcher(tls): stage=verify cause=…` line naming the
-/// exact refused check (see `SECURITY.md` for what is still unverified:
-/// repository metadata signatures and package digests).
 pub fn run_net_smoke() {
     let name = "https_get";
 
     // Wait up to ~60 s for an interface address. The lease/fallback lands
-    // seconds after boot, but under TCG the ring-3 selftest checks that run
-    // before this thread can push that well past the old 15 s window — and a
-    // timeout here is reported as "no interface address", which reads like a
-    // network failure instead of "the harness gave up too early".
     let deadline = scheduler::ticks() + WAIT_IFACE_TICKS;
     while crate::net::ip_config().is_none() {
         if scheduler::ticks() >= deadline {
@@ -164,9 +88,6 @@ pub fn run_net_smoke() {
     );
 
     // A small, stable file on the default Debian mirror (served by Fastly over
-    // HTTPS). The Release index is a few hundred KiB of text — quick to download
-    // over NAT. Host/base come from the apt mirror constants (single source of
-    // truth for which mirror "the live one" is).
     let release_path = alloc::format!(
         "{}/dists/stable/Release",
         crate::pkg::apt::DEFAULT_MIRROR_BASE
@@ -189,11 +110,6 @@ pub fn run_net_smoke() {
 
 /// Path of the large-stream regression object: the compressed `main` index that
 /// the live update fetches first (~13 MB — exactly the size class where issue #19
-/// reported a deterministic stall, so this check fails if a stall ever comes
-/// back). Built from the shared apt mirror constants.
-/// The cfg mirrors the spawn site in `boot.rs` exactly: with a broader live
-/// harness also enabled this check is never spawned, and compiling it in anyway
-/// would only add dead code.
 #[cfg(all(
     feature = "lx_tlsbig",
     not(any(feature = "lx_selftest", feature = "lx_livetest"))
@@ -207,8 +123,6 @@ fn tls_big_path() -> alloc::string::String {
 
 /// Smallest body that makes the check meaningful. Anything below this does not
 /// exercise a multi-MB stream (the #19 stall point was ~12 MiB), so a mirror that
-/// shrinks the file would fail the check rather than silently weaken it. See
-/// [`tls_big_path`] for why the cfg mirrors the `boot.rs` spawn site.
 #[cfg(all(
     feature = "lx_tlsbig",
     not(any(feature = "lx_selftest", feature = "lx_livetest"))
@@ -216,18 +130,6 @@ fn tls_big_path() -> alloc::string::String {
 const TLS_BIG_MIN_BYTES: usize = 4 * 1024 * 1024;
 
 /// Large-stream HTTPS regression check (cargo feature `lx_tlsbig`, issue #19).
-///
-/// One **multi-MB authenticated** `https_get` against the live mirror's full
-/// `Packages.gz`. It is deliberately the same object `apt update` fetches first
-/// and deliberately stops before the decompress/parse phases: it isolates the
-/// TLS transport (record reader + stepped pump + TCP receive window) from the
-/// index pipeline, so a failure here names the transport and nothing else.
-///
-/// Prints exactly one line: `LXSELFTEST tls_big PASS (bytes=N)` or
-/// `LXSELFTEST tls_big FAIL <detail>`. `https_get` returns only once the whole
-/// `Content-Length` body has been decrypted, so a PASS on a body of ≥
-/// [`TLS_BIG_MIN_BYTES`] is proof that a multi-MB stream completed end to end.
-/// See [`tls_big_path`] for why the cfg mirrors the `boot.rs` spawn site.
 #[cfg(all(
     feature = "lx_tlsbig",
     not(any(feature = "lx_selftest", feature = "lx_livetest"))
@@ -276,80 +178,28 @@ pub fn run_tls_big_check() {
 }
 
 /// Run the post-network self-tests sequentially on one thread.
-///
-/// The local-mirror `apt` end-to-end test ([`run_apt_e2e`]) runs first — it talks
-/// only to the QEMU host gateway and completes quickly — then the external HTTPS
-/// smoke test ([`run_net_smoke`]). Sequencing them avoids two threads contending
-/// for the single network pump (a slow/unreachable external HTTPS handshake would
-/// otherwise starve the local apt fetch).
 pub fn run_post_net_checks() {
     // Issue #12 / t9 FIRST, and here rather than in `run()`: this check waits on
-    // ticks (`sleep_ticks`), which means unmasking interrupts, and `run()` executes
-    // on the BOOT thread while the ready queue is non-empty — the first tick would
-    // file the boot thread's stack under the idle task and it would never be
-    // scheduled again (see the `REENTRY_ALLOWED` note in `linux::mod`). A spawned
-    // kernel thread is schedulable, so waiting here is safe (and the same reason
-    // every other waiting check in this file lives in a spawned harness).
-    // Slice 6: the per-thread procfs view over a REAL threaded guest process.
     // First, because it needs no network and it spawns/kills a process that must
-    // not be alive while the apt install runs.
     check_thread_task_dir();
     check_thread_exit_task_dir();
     check_maps_metadata();
     check_tick_delivery();
     run_apt_e2e();
     // Give the scheduler a window to run the just-enqueued hello-pagh process so
-    // its "hello from apt" output lands on serial before the external HTTPS test
-    // (which may monopolize the network pump) begins.
     scheduler::sleep_ticks(200);
     run_net_smoke();
 }
 
 /// Live full-update integration check against the real official mirror
-/// (cargo feature `lx_livetest`; spec task 11.1).
-///
-/// Spawned as a kernel thread from `boot::kernel_main` under the **dedicated**
-/// `lx_livetest` feature so it never runs in the normal kernel or the regular
-/// `lx_selftest` harness. It points apt at the live mirror through the shared
-/// [`apt::DEFAULT_MIRROR_HOST`]/[`apt::DEFAULT_MIRROR_BASE`] constants — the
-/// same ones the default config uses — and **refuses to run over anything but
-/// the authenticated HTTPS transport**: the whole point of the harness is to
 /// prove the real `apt update` end to end over TLS (issue #19), so a downgraded
-/// transport is a FAIL, not a footnote. It drives the full live update + install
-/// pipeline:
-///
-///   1. wait for the interface to acquire an address (DHCP, then static fallback),
-///   2. `apt::update()` against the live mirror; on `Ok(count)` log
-///      `LIVE_APT_UPDATE: count=N` and assert `N >= 50_000` (R1.2). The
-///      `apt: decompressed K KiB, parsed P packages...` lines emitted underneath
-///      are the monotonic-progress evidence (R1.4/R3.2) and `apt: index loaded
-///      (N packages)` is the terminal no-hang outcome (R3.1). The index is
 ///      ~13 MB of TLS record stream — the size class issue #19 reported as a
-///      deterministic stall,
-///   3. report the Resident_Index_Footprint via [`apt::index_footprint`]
-///      (R2.4/R6.2),
-///   4. `apt::install("busybox-static")` then run it through the loader
-///      (R8.1–R8.3). The assertion is on `/mnt/usr/bin/busybox` — the only
-///      binary member the .deb actually ships (`./usr/bin/busybox`, 2 MB) —
-///      not on a `/mnt/bin` symlink, which the installer cannot materialize
-///      (symlink members are a separate gap; see `pkg/README.md`).
-///
-/// Prints `LXSELFTEST live_update PASS ...` on full success, or a single `FAIL`
-/// line naming the failing step (never hangs, never panics).
-///
-/// PER Q-A the timing is **soft and non-binding**: this is network-dependent and
-/// slow under QEMU/TCG. The harness script gates on serial evidence, not
-/// wall-clock; a still-progressing run at the script timeout reports its partial
-/// monotonic-progress evidence as an acceptable outcome.
 #[cfg(feature = "lx_livetest")]
 pub fn run_live_update_check() {
     let name = "live_update";
 
     // Wait up to ~60 s for an interface address (DHCP, then static fallback) —
-    // same shared window as the other post-network checks. A live update also
     // needs DNS + TLS, so it must not be cut short by a shorter wait than the
-    // local-mirror check uses. (The previous `ticks() + 3000` was 3 s, not the
-    // ~30 s the comment claimed: TICK_HZ is 1000.)
     let deadline = scheduler::ticks() + WAIT_IFACE_TICKS;
     while crate::net::ip_config().is_none() {
         if scheduler::ticks() >= deadline {
@@ -363,12 +213,7 @@ pub fn run_live_update_check() {
     }
 
     // Pin the live mirror explicitly, in the ONE place that names it
-    // ([`apt::DEFAULT_MIRROR_HOST`]/[`apt::DEFAULT_MIRROR_BASE`]) and WITHOUT a
-    // scheme prefix, so the transport stays whatever the default config says.
-    // The assertion right below turns "the live path silently ran cleartext"
-    // from a footnote into a FAIL: this harness exists to prove the
     // AUTHENTICATED path end to end (issue #19), so a downgraded transport must
-    // never report PASS.
     crate::pkg::apt::set_mirror(
         crate::pkg::apt::DEFAULT_MIRROR_HOST,
         Some(crate::pkg::apt::DEFAULT_MIRROR_BASE),
@@ -384,7 +229,6 @@ pub fn run_live_update_check() {
     }
 
     // Confirm the active mirror config and log it so the serial record is
-    // unambiguous (this run is a live HTTPS update).
     crate::info!(
         "LXSELFTEST live_update: interface up, updating over {} against {}://{}{} ({} {} {})",
         cfg.scheme(),
@@ -397,7 +241,6 @@ pub fn run_live_update_check() {
     );
 
     // 2. Live full update. The `apt:` progress + terminal lines are emitted by
-    //    `apt::update()` itself and are the R1.4/R3.2/R3.1 evidence.
     let count = match crate::pkg::apt::update() {
         Ok(n) => n,
         Err(e) => {
@@ -417,7 +260,6 @@ pub fn run_live_update_check() {
     }
 
     // Assert the real `main` index scale (R1.2). A short count means we did not
-    // actually swallow the full live index.
     if count < 50_000 {
         crate::error!(
             "LXSELFTEST live_update FAIL count {} < 50000 (did not load full index)",
@@ -438,13 +280,6 @@ pub fn run_live_update_check() {
     crate::info!("LXSELFTEST live_update: installed {:?}", installed);
 
     // The .deb's ONLY binary member is `./usr/bin/busybox` (2 024 544 bytes; the
-    // package ships no `/bin/busybox` and no symlink member), so that is the path
-    // the installer writes under `/mnt`. Checking a `/mnt/bin` symlink instead —
-    // what this harness used to do — can never succeed: symlink members are not
-    // materialized (a separate, documented installer gap), and the check would
-    // stay red for a reason that has nothing to do with the transport. A missing
-    // or empty binary is still a FAIL; the assertion is on the real member, not
-    // weakened to "maybe somewhere".
     let bin_path = "/mnt/usr/bin/busybox";
     match vfs::lookup_path(bin_path) {
         Ok(node) if !node.is_directory() && node.size() > 0 => {}
@@ -462,7 +297,6 @@ pub fn run_live_update_check() {
     }
 
     // Run busybox with no args (prints its usage banner) to prove the installed
-    // static Linux ELF loads and executes via the loader.
     match run_linux_binary(bin_path, &[b"busybox"], &[]) {
         Ok(pid) => {
             crate::info!(
@@ -483,55 +317,15 @@ pub fn run_live_update_check() {
 }
 
 /// End-to-end `apt` smoke test against the local mini-repo (cargo feature
-/// `lx_selftest`).
-///
-/// Spawned as a kernel thread from `boot::kernel_main` (NOT called from [`run`],
-/// which runs before interrupts/DHCP). It waits for the interface to acquire an
-/// address, then drives the full by-name install pipeline against a tiny
-/// Debian-style repository served on the QEMU user-net host gateway
-/// (`http://10.0.2.2:8000`, built by `tools/mini_repo.py`):
-///
-///   1. `set_mirror("http://10.0.2.2:8000", "/")` — cleartext HTTP on port 8000,
-///      mirror root (so `dists/...` and `pool/...` resolve directly).
-///   2. `apt::update()` — fetch + stream-parse the tiny `Packages.gz` index.
-///   3. `apt::install("hello-pagh")` — fetch the `.deb`, decompress `data.tar.gz`,
-///      and write `usr/bin/hello-pagh` onto ext2 under `/mnt`.
-///   4. `run_linux_binary("/mnt/usr/bin/hello-pagh")` — load + enqueue the
-///      installed static ELF, which prints `hello from apt` and `exit_group`s.
-///
-/// Prints `LXSELFTEST apt_e2e PASS ...` if the index loaded (>=1 package), the
-/// file was written, and the binary was enqueued; otherwise a single `FAIL` line
-/// naming the failing step (never hangs, never panics). The installed binary's
-/// `hello from apt` line appears separately on serial once the scheduler runs it.
 /// Trust-chain checks for the apt end-to-end harness (issue #32).
-///
-/// The local mirror (`tools/mini_repo.py`) serves five suites from one root, and
-/// this function walks them to prove the *positive* and the negative halves of
-/// the chain in one boot:
-///
-/// | suite            | served                                   | expected                |
-/// |------------------|------------------------------------------|-------------------------|
-/// | `stable`         | correct, signed by the anchored test key  | index loads             |
-/// | `tampered-index` | **valid signature**, tampered `Packages`  | `IndexMismatch`/Hash    |
-/// | `tampered-deb`   | correct metadata, tampered `.deb`         | install refused, nothing written |
-/// | `unsigned`       | no `InRelease`, no `Release.gpg`          | `Unsigned`              |
-/// | `untrusted`      | signed by a key that is not anchored      | `NoTrustedSignature`    |
-///
-/// The `tampered-index` case is the important one: the signature verifies, so
-/// only the SHA-256 binding from the signed `Release` to the `Packages` body can
 /// catch it. Every refusal must be an error — never a warning that still loads
 /// the index — and the tampered `.deb` must leave `/mnt` untouched.
-///
-/// Compiled unconditionally (like [`run_apt_e2e`], which is only *called* under
-/// the harness features), so no feature combination can end up calling a
-/// function that does not exist.
 fn run_apt_verify_checks() -> bool {
     use crate::pkg::apt::AptOpError;
 
     let mut ok = true;
 
     // (0) Positive control: a correctly signed suite must load. Without this the
-    // refusals below could all pass on a mirror that nothing can verify.
     crate::pkg::apt::set_mirror("http://10.0.2.2:8000", Some("/"));
     crate::pkg::apt::set_suite("stable");
     match crate::pkg::apt::update() {
@@ -556,7 +350,6 @@ fn run_apt_verify_checks() -> bool {
     match crate::pkg::apt::update() {
         Err(AptOpError::IndexMismatch { .. }) => {
             // A refusal must not leave the previous index behind: `apt install`
-            // would otherwise keep working on metadata that no longer verifies.
             if crate::pkg::apt::has_index() {
                 ok = false;
                 crate::error!(
@@ -656,16 +449,7 @@ fn run_apt_verify_checks() -> bool {
 
     // (4) Correct, signed metadata, but the `.deb` served is not the one the
     // signed index describes: the install must refuse it BEFORE writing anything.
-    //
     // "Nothing was written" must NOT be asserted as "the destination file is
-    // absent". `disk.img` is persistent and a previous run can legitimately have
-    // installed `hello-pagh` there, so an absence check passes only on a freshly
-    // formatted disk and reports a failure on the machine an E2E run actually
-    // uses. Whether the payload was written is not a question about the
-    // filesystem's history: it is a question about whether THESE bytes reached it.
-    // So the check compares the destination against itself — bit-for-bit before
-    // and after the refused install. A payload unpacked on top of it changes the
-    // body or the length; a refusal leaves both exactly as they were.
     crate::pkg::apt::set_suite("tampered-deb");
     match crate::pkg::apt::update() {
         Ok(n) if n > 0 => {
@@ -728,10 +512,6 @@ fn run_apt_verify_checks() -> bool {
     }
 
     // (5) Rollback to a complete, correctly signed OLDER triplet. Nothing in the
-    // chain can detect it: this suite carries no `Valid-Until`, and the `Date`
-    // check only rejects the future. It is a KNOWN GAP recorded in SECURITY.md,
-    // exercised here so the gap is demonstrated rather than assumed — hence a
-    // NOTE marker, not a PASS of a security property.
     let version_before = crate::pkg::apt::show("hello-pagh").map(|p| p.version);
     crate::pkg::apt::set_suite("stale");
     match crate::pkg::apt::update() {
@@ -776,7 +556,6 @@ pub fn run_apt_e2e() {
     let name = "apt_e2e";
 
     // Wait up to ~60 s for an interface address (DHCP, then static fallback) —
-    // same window as `run_net_smoke`; see the rationale there.
     let deadline = scheduler::ticks() + WAIT_IFACE_TICKS;
     while crate::net::ip_config().is_none() {
         if scheduler::ticks() >= deadline {
@@ -792,12 +571,9 @@ pub fn run_apt_e2e() {
     crate::info!("LXSELFTEST apt_e2e: interface up, pointing apt at http://10.0.2.2:8000 ...");
 
     // 1. Trust-chain checks first (issue #32): the negative cases run before the
-    // positive install so "nothing was written" is unambiguous, and the whole
-    // harness passes only if they all pass.
     let verify_ok = run_apt_verify_checks();
 
     // 2. Point apt at the local mirror (cleartext HTTP, port 8000, mirror root),
-    // signed suite (the checks above leave the session there).
     crate::pkg::apt::set_mirror("http://10.0.2.2:8000", Some("/"));
     crate::pkg::apt::set_suite("stable");
 
@@ -827,8 +603,6 @@ pub fn run_apt_e2e() {
 
     // 3b. The link fixture (issue #18): `apt install` of a package whose data.tar
     // carries a relative symlink, an absolute symlink and a hard link must create
-    // *links*, not copies. Verified through the VFS, i.e. exactly what `lstat`,
-    // `readlink` and `stat` report to the guest.
     match crate::pkg::apt::install("links-pagh") {
         Ok(v) => {
             crate::info!("LXSELFTEST apt_e2e: installed link fixture {:?}", v);
@@ -839,7 +613,6 @@ pub fn run_apt_e2e() {
         }
         Err(e) => {
             // A mirror without the fixture (an older mini_repo.py) must not fail
-            // the whole run; the tar-level check above still covers the semantics.
             crate::warn!(
                 "LXSELFTEST apt_e2e: link fixture not installed ({}); skipping the link assertions",
                 e.message()
@@ -889,16 +662,7 @@ pub fn run_apt_e2e() {
 // ───────────────────────── apt performance benchmark ─────────────────────────
 
 /// Measure the cost a **temp-file spool** alternative to the two-pass streaming
-/// install would pay, for the W1 design decision.
-///
-/// The alternative design is "decompress `data.tar` once into a temp file, then
 /// read it twice (plan + extract)". It saves one decompression pass but must write
-/// and re-read the whole decompressed tar on ext2. `bytes` are written
-/// sequentially in 256 KiB pieces and read back the same way (the data content is
-/// irrelevant to the throughput); the scratch file is removed afterwards.
-///
-/// Returns `(write_ms, read_ms)`, or `None` if the probe could not run (no space,
-/// VFS refusal) — a benchmark footnote, never a failure.
 #[cfg(feature = "lx_apt_bench")]
 fn bench_spool_probe(bytes: usize) -> Option<(u64, u64)> {
     const CHUNK: usize = 256 * 1024;
@@ -945,27 +709,7 @@ fn bench_spool_probe(bytes: usize) -> Option<(u64, u64)> {
 }
 
 /// In-guest apt performance benchmark (cargo feature `lx_apt_bench`).
-///
-/// Spawned as a kernel thread from `boot::kernel_main` (after interrupts/DHCP).
-/// It points apt at the signed benchmark repo on the QEMU host gateway
-/// (`tools/mini_repo.py bench OUT --serve 8000`, suite `bench`) and runs:
-///
-///   1. `apt update` **round 1** — fetches the signed Release + `Packages.gz`,
-///      stream-parses the whole index (`--stanzas`, 5k/50k in the harnesses);
 ///   2. `apt update` **round 2** — with the W3 persistent index cache this must
-///      NOT re-decompress/re-parse the index when the signed Release digest is
-///      unchanged; without the cache it simply repeats round 1 (still a useful
-///      "warm" number);
-///   3. `apt install bench-large` — a four-package transaction (`bench-large` +
-///      two deps + those deps' shared dep chain) that writes `--size-mib` MiB
-///      onto ext2 in one go, exercising the streaming `.deb` path and the
-///      once-per-transaction `sync`.
-///
-/// Every step is observed through the `apt: timings …` lines `apt` itself emits
-/// (phase ms + `heap_peak_kib`); this driver adds a correctness check (the
-/// installed payload's size and first bytes) and the terminal
-/// `LXSELFTEST apt_bench PASS` line the e2e harness gates on. It never panics and
-/// never hangs: a failed step logs exactly one FAIL line and returns.
 #[cfg(feature = "lx_apt_bench")]
 pub fn run_apt_bench() {
     let name = "apt_bench";
@@ -992,8 +736,6 @@ pub fn run_apt_bench() {
     );
 
     // The benchmark repo is served from the mirror ROOT (like the other local
-    // harnesses), suite `bench` (signed by the deterministic TEST key that only
-    // the harness builds anchor).
     crate::pkg::apt::set_mirror("http://10.0.2.2:8000", Some("/"));
     crate::pkg::apt::set_suite("bench");
     let cfg = crate::pkg::apt::config();
@@ -1009,7 +751,6 @@ pub fn run_apt_bench() {
 
     // 1+2. Two update rounds. Round 2 is the W3 cache-hit scenario: with an
     // unchanged signed Release it must skip the Packages download+parse (its
-    // `apt: timings` line then has no index_parse_ms) instead of failing.
     for round in 1..=2u32 {
         match crate::pkg::apt::update() {
             Ok(n) => {
@@ -1037,7 +778,6 @@ pub fn run_apt_bench() {
     }
 
     // 3. One multi-package transaction: the resolver pulls the dependency-first
-    // plan, and each `.deb` goes through the streaming install path.
     match crate::pkg::apt::install("bench-large") {
         Ok(installed) => {
             let ms = crate::pkg::apt::last_total_ms().unwrap_or(0);
@@ -1058,8 +798,6 @@ pub fn run_apt_bench() {
     }
 
     // W1 decision evidence: what the temp-file (spool) alternative would cost on
-    // this exact filesystem. 8 MiB is enough to measure sequential throughput and
-    // small enough that it cannot exhaust the 64 MiB disk after the install.
     if let Some((write_ms, read_ms)) = bench_spool_probe(8 * 1024 * 1024) {
         let per_mib = |ms: u64| -> u64 { (ms.saturating_mul(1024) / 8192) as u64 };
         crate::info!(
@@ -1075,9 +813,6 @@ pub fn run_apt_bench() {
     }
 
     // Correctness: the last package to write `file-0000` is `bench-large`
-    // (12 MiB / 128 files = 98304 bytes), whose payload starts with the
-    // benchmark pattern. A zero-filled or truncated file would fail here, so a
-    // PASS does not just mean "the install returned Ok".
     const BENCH_FILE: &str = "/mnt/usr/share/bench/file-0000";
     const BENCH_PREFIX: &[u8] = b"pagh-apt-benchma";
     match crate::vfs::lookup_path(BENCH_FILE) {
@@ -1118,31 +853,11 @@ pub fn run_apt_bench() {
 // ───────────────────────── Part B: bigindex parse-crash repro ─────────────────────────
 
 /// DIAGNOSTIC (Part B): reproduce the `apt update` parse-stage crash (#14 PF,
-/// RIP=0x1) over a LOCAL big index (cargo feature `lx_bigindex`).
-///
-/// Spawned as a kernel thread from `boot::kernel_main` (after interrupts/DHCP).
-/// It waits for an interface address, points apt at the local mini-repo big
-/// index served by `tools/mini_repo.py bigindex N 8000`, then drives one of two
-/// variants used to DISCRIMINATE the crash cause:
-///
-///   * default (`lx_bigindex`): [`bigindex_streaming`] — the REAL path,
-///     `apt::update()` fetching `Packages.gz` over the socket and stream-parsing
-///     concurrently with NET/scheduler activity (mirrors the live crash).
-///   * with `lx_bigindex_inram` also set: [`bigindex_inram`] ("Test A") — fetch
-///     the gz ONCE into RAM, then decompress+parse in a tight single-threaded
-///     loop with NO concurrent socket/NET work, isolating parse/heap from
-///     net/scheduler.
-///
-/// Both log heap headroom (`BIGINDEX heap: ...`) ~every 1 MiB so allocator
-/// exhaustion/corruption can be ruled in or out. The default kernel build does
-/// not compile or run any of this.
 #[cfg(feature = "lx_bigindex")]
 pub fn run_bigindex_check() {
     let name = "bigindex";
 
     // Wait up to ~60 s for an interface address (DHCP, then static fallback) —
-    // the shared window; see `WAIT_IFACE_TICKS`. (The previous
-    // `ticks() + 2000` was 2 s, not the ~20 s the comment claimed.)
     let deadline = scheduler::ticks() + WAIT_IFACE_TICKS;
     while crate::net::ip_config().is_none() {
         if scheduler::ticks() >= deadline {
@@ -1164,11 +879,6 @@ pub fn run_bigindex_check() {
     );
 
     // MIRROR BASE NOTE: the Part-B brief suggested base "/debian", but the local
-    // `tools/mini_repo.py` serves its tree from the mirror ROOT (the index lives
-    // at "/dists/stable/main/binary-amd64/Packages.gz"), so "/debian/dists/..."
-    // would 404 and never reach the parse stage we are trying to crash. We
-    // therefore point apt at the mirror root "/" — exactly as the working
-    // `run_apt_e2e` does — so the streaming fetch+parse path actually runs.
     crate::pkg::apt::set_mirror("http://10.0.2.2:8000", Some("/"));
 
     #[cfg(not(feature = "lx_bigindex_inram"))]
@@ -1178,8 +888,6 @@ pub fn run_bigindex_check() {
 }
 
 /// Variant 1 (default `lx_bigindex`): drive the REAL streaming path. `apt::update()`
-/// fetches the big `Packages.gz` over the TCP socket and stream-parses it while
-/// the NET thread/scheduler are live — the exact concurrency the live crash had.
 /// If the #14 PF reproduces, the QEMU exception dump appears before any PASS line.
 #[cfg(all(feature = "lx_bigindex", not(feature = "lx_bigindex_inram")))]
 fn bigindex_streaming(name: &str) {
@@ -1201,32 +909,11 @@ fn bigindex_streaming(name: &str) {
 }
 
 /// Variant 2 / "Test A" (`lx_bigindex` + `lx_bigindex_inram`): isolate parse/heap
-/// from net+scheduler ENTIRELY. Build the large `Packages` document IN-KERNEL
-/// from an in-RAM buffer (mirroring the host-tests `bigindex` generator and the
-/// `tools/mini_repo.py bigindex` field layout), then run `StanzaParser::push_view`
-/// into the builder in a tight single-threaded loop in fixed 8 KiB chunks — the
-/// exact kernel parse path `apt::update` uses on decompressed output — with NO
-/// socket/NET work at all.
-///
-/// WHY IN-KERNEL (not "fetch once"): the brief's Test A suggested fetching the gz
-/// once then parsing. In THIS environment the cleartext fetch over QEMU user-net
-/// under TCG does not complete in bounded time (it busy-progresses glacially and
-/// never delivers even ~300 KiB), so a fetch-first Test A never reaches the parse
-/// stage. Generating the buffer in-kernel achieves the SAME — actually stronger —
-/// isolation (zero net, zero scheduler contention from a socket pump) and lets the
-/// parse/heap path run at full crash scale. If this STILL faults at ~the same
-/// package count → the bug is the parse/heap path itself (kernel allocator at
-/// scale or stack), NOT net/scheduler. If it completes → the parse/heap path is
-/// clean in-kernel and the live crash is the net/scheduler interaction during
-/// fetch+parse. Heap headroom is logged ~every 1 MiB pushed.
 #[cfg(all(feature = "lx_bigindex", feature = "lx_bigindex_inram"))]
 fn bigindex_inram(name: &str) {
     use crate::pkg::apt_index::{PackageIndex, PackageIndexBuilder, StanzaParser};
 
     /// Stanza count. Past the live-crash point (~5459 pkgs / 4 MiB decompressed):
-    /// 12000 stanzas decompress to ~4.5 MiB and exceed the crash package count,
-    /// while keeping the in-kernel doc build tractable under QEMU/TCG (60k is the
-    /// host-test scale but takes many minutes to *generate* in-kernel under TCG).
     const N_STANZAS: usize = 12_000;
     /// Chunk size feeding `push_view`, matching `deb::decompress_stream`'s 8 KiB.
     const CHUNK: usize = 8 * 1024;
@@ -1237,7 +924,6 @@ fn bigindex_inram(name: &str) {
     );
 
     // 1. Build the big Packages document in-kernel (in-RAM buffer). Mirrors
-    //    host-tests bigindex::build_big_packages field-for-field.
     let doc = build_big_packages_kernel(N_STANZAS);
     let bytes = doc.as_bytes();
     let (size, used, free) = crate::memory::heap::stats();
@@ -1250,7 +936,6 @@ fn bigindex_inram(name: &str) {
     );
 
     // 2. Parse in a tight loop in 8 KiB chunks — the exact kernel push_view path,
-    //    with NO concurrent socket/NET work.
     let mut parser = StanzaParser::new();
     let mut builder = PackageIndexBuilder::new();
     let mut pushed: usize = 0;
@@ -1286,9 +971,6 @@ fn bigindex_inram(name: &str) {
 }
 
 /// Build a large, realistic `Packages` document with `n` stanzas, IN-KERNEL.
-/// Field-for-field mirror of host-tests `bigindex::build_big_packages` and
-/// `tools/mini_repo.py build_big_index`, so the in-kernel parse stresses the
-/// same dependency-group / provides side-table arithmetic at scale.
 #[cfg(all(feature = "lx_bigindex", feature = "lx_bigindex_inram"))]
 fn build_big_packages_kernel(n: usize) -> alloc::string::String {
     use alloc::string::String;
@@ -1352,7 +1034,6 @@ fn build_big_packages_kernel(n: usize) -> alloc::string::String {
 }
 
 // ───────────────────────────── reporting helpers ─────────────────────────────
-/// Emit the single `PASS` line for a check.
 fn pass(name: &str) {
     crate::info!("LXSELFTEST {} PASS", name);
 }
@@ -1365,11 +1046,6 @@ fn fail(name: &str, detail: &str) {
 // ───────────────────────── synthesized-state helpers ─────────────────────────
 
 /// Run `f` with a freshly-synthesized [`CompatState`] registered for the running
-/// pid, then remove it. The state carries a standard-streams [`FdTable`], a
-/// [`VmRegionSet`] seeded from `initial_brk` (and the canonical `USER_MMAP_BASE`
-/// hint), and the given `tid`. This lets the effectful handlers (which look the
-/// running process's state up by `scheduler::current_pid`) operate in a kernel
-/// context without a real ring-3 process.
 fn with_synth_compat<R>(initial_brk: u64, tid: u64, f: impl FnOnce() -> R) -> R {
     let pid = scheduler::current_pid();
     let state = CompatState::new(
@@ -1383,14 +1059,11 @@ fn with_synth_compat<R>(initial_brk: u64, tid: u64, f: impl FnOnce() -> R) -> R 
     compat::install_compat(pid, state);
     let r = f();
     // Always drop the synthesized state so the idle/boot task is not left looking
-    // like a Compat_Process to the dispatcher.
     compat::remove_compat(pid);
     r
 }
 
 /// Map a fresh, zeroed, user-accessible scratch page at [`SCRATCH_VA`] in the
-/// current (kernel) address space so the syscall pointer-validation choke point
-/// (`virt_to_phys` page-presence walk) accepts a buffer there. Returns `true` on
 /// success; the caller must pair a `true` with [`unmap_scratch`].
 fn map_scratch() -> bool {
     if vmm::virt_to_phys(SCRATCH_VA).is_some() {
@@ -1421,7 +1094,6 @@ fn unmap_scratch() {
 }
 
 /// Read a file in full through the VFS, or `None` if it does not exist / cannot
-/// be read. Used to compare a destination file's bytes before and after an
 /// operation that must not touch it (see the `tampered-deb` check).
 fn read_file_bytes(path: &str) -> Option<Vec<u8>> {
     let node = vfs::lookup_path(path).ok()?;
@@ -1448,7 +1120,6 @@ fn scratch_write(bytes: &[u8]) {
 }
 
 /// Copy `bytes` into the scratch page at `off`. PRECONDITION: scratch mapped and
-/// `off + bytes.len() <= 4096`.
 fn scratch_write_at(off: usize, bytes: &[u8]) {
     // SAFETY: the scratch page is mapped writable; the caller keeps the write
     // inside the 4 KiB page.
@@ -1485,8 +1156,6 @@ fn scratch_read(len: usize) -> Vec<u8> {
 // ─────────────────────────────── VFS helpers ─────────────────────────────────
 
 /// Create (replacing any existing file) `/<mnt>/<name>` and write `content`,
-/// returning a short error detail on failure. Removes any pre-existing file first
-/// so the stored size equals `content.len()` (ext2 `write` only grows `i_size`).
 fn write_mnt_file(name: &str, content: &[u8]) -> Result<(), &'static str> {
     let dir = vfs::lookup_path("/mnt").map_err(|_| "/mnt lookup failed")?;
     let _ = dir.remove(name);
@@ -1527,35 +1196,12 @@ fn verify_file(path: &str, expected: &[u8]) -> Result<(), &'static str> {
 // ───────────────────────── hand-assembled Linux ELF ──────────────────────────
 
 /// Build, in memory, a minimal statically-linked `ET_EXEC` x86_64 Linux ELF whose
-/// `_start` issues `write(1, msg, len)` then `exit_group(0)` using the Linux ABI
-/// (`write` = 1, `exit_group` = 231; number in `rax`, args in `rdi/rsi/rdx`) via the
-/// `syscall`-instruction entry. Mirrors `process::build_test_elf` but with Linux
-/// syscall numbers and an `exit_group`, so a `Compat_Process` running it exercises
-/// the Linux write handler (serial output) and the exit diagnostic end-to-end.
-///
-/// The entry instruction is `syscall` (`0F 05`), NOT `int 0x80`, and that is
 /// load-bearing: AGENTS.md invariant 2 — a Compat_Process must enter syscalls
-/// through `syscall_entry`, where the CPU saves the user RIP in `rcx`, the user
-/// RFLAGS in `r11` and the per-task user-RSP slot at `SavedRegs + 120` holds the
-/// user RSP. On the `int 0x80` path the CPU-pushed frame makes that `+120` word
-/// the user RIP instead, so signal delivery would build the `rt_sigframe` "below"
-/// a text address and overwrite the user's code. `linux_dispatch` records every
-/// `int 0x80` entry (`linux::INT80_ENTRY`) and the signal path refuses frame
 /// delivery for such a process — but the test binary must not rely on that safety
-/// net: it is a Compat_Process and therefore has to take the compat path. Both
-/// instructions are two bytes, so `CODE_LEN` and the ELF layout are unchanged.
 /// Issue #12 (t9): a compat process that installs a `SIGUSR1` handler and then
-/// parks itself in a CPU-bound loop with NO syscalls must still be interrupted —
-/// the timer tick is the only return path such a process ever takes.
-///
-/// POSITIVE proof, not "the process vanished": the handler writes `/mnt/tick.done`
-/// (4 bytes) and then exits. A default-action kill (the process never got the
-/// signal, or the handler was not installed) leaves no file, and a signal that is
-/// never delivered leaves the process spinning forever — both fail this check.
 fn check_tick_delivery() {
     let name = "tick_signal_cpu_bound";
     // Clear a previous run's marker through the VFS (the handler writes it with
-    // plain Linux syscalls).
     if let Ok(dir) = vfs::lookup_path("/mnt") {
         let _ = dir.remove("tick.done");
     }
@@ -1590,7 +1236,6 @@ fn check_tick_delivery() {
         return;
     }
     // The tick path must deliver it to the CPU-bound loop; the handler then writes
-    // the marker. 200 ticks is a very generous bound (the tick rate is 1 kHz).
     for _ in 0..200 {
         if verify_file("/mnt/tick.done", b"TICK").is_ok() {
             pass(name);
@@ -1605,27 +1250,6 @@ fn check_tick_delivery() {
 }
 
 /// Hand-assembled `ET_EXEC` x86_64 ELF for [`check_tick_delivery`]:
-///
-/// ```text
-///   _start:   rt_sigaction(SIGUSR1, &act, NULL, 8)
-///   1:        jmp 1b          ; CPU-bound: no syscall, so only a tick can
-///                             ; interrupt this process
-///   handler:  open("/mnt/tick.done", O_WRONLY|O_CREAT|O_TRUNC, 0644)
-///             write(fd, "TICK", 4)
-///             exit_group(0)
-///   restorer: rt_sigreturn    ; the delivered frame's pretcode
-///   act:      { handler, SA_RESTORER, restorer, 0 }
-///   path:     "/mnt/tick.done\0"
-///   msg:      "TICK"
-/// ```
-///
-/// The builder is TWO-PASS on purpose: the instructions are emitted with zero
-/// placeholders for the data addresses, the real addresses are derived from the
-/// FINAL code length, and the placeholders are patched afterwards. A
-/// hand-maintained length constant is a silent way to point the handler at the
-/// middle of an instruction (the first version of this file did exactly that, and
-/// release builds do not run `debug_assert!`) — deriving the addresses from the
-/// emitted bytes cannot drift.
 fn build_tick_test_elf() -> Vec<u8> {
     const VBASE: u64 = 0x40_0000;
     const EHSIZE: usize = 64;
@@ -1809,18 +1433,13 @@ fn build_linux_test_elf() -> Vec<u8> {
 /// Virtual base shared by the hand-built guest fixtures in this file.
 const FIXTURE_VBASE: u64 = 0x40_0000;
 /// Total span of a fixture image: the loader zero-fills `[p_filesz, p_memsz)`,
-/// which is where the clone fixtures put their child stacks.
 const FIXTURE_MEMSZ: u64 = 0x4000;
 /// Top (16-byte aligned) of the clone fixtures' child stack, inside the image.
 const FIXTURE_STACK_TOP: u64 = FIXTURE_VBASE + FIXTURE_MEMSZ - 0x10;
 /// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
-/// CLONE_SYSVSEM | SIGCHLD` — the thread-clone shape `sys_clone` supports.
 const FIXTURE_CLONE_FLAGS: u32 = 0x0005_0F11;
 
 /// A one-segment RWX static ELF, assembled in the kernel: `code` first (the
-/// entry point), `data` right after it, one `PT_LOAD` spanning `memsz` bytes.
-/// The same shape as [`build_linux_test_elf`], but reusable for the fixtures
-/// below, whose behaviour is a few hand-encoded instructions each.
 struct StaticElf {
     bytes: Vec<u8>,
     /// Guest virtual address of the first byte of `data`.
@@ -1881,11 +1500,6 @@ fn build_rwx_static_elf(code: &[u8], data: &[u8], memsz: u64) -> StaticElf {
 }
 
 /// Static guest ELF for [`check_thread_task_dir`]: a thread clone, both threads
-/// then park forever in a `pause; jmp` loop, so the harness observes a live
-/// two-task thread group and ends it through the real `SIGKILL` path (never by
-/// yanking the scheduler). That is what makes the check evidence that
-/// `/proc/<pid>/task` lists REAL `clone(CLONE_THREAD)` tasks, not registry
-/// entries the test wrote itself.
 fn build_thread_test_elf() -> Vec<u8> {
     let mut code: Vec<u8> = Vec::with_capacity(29);
     code.push(0xBF); // mov edi, CLONE_FLAGS
@@ -1904,22 +1518,7 @@ fn build_thread_test_elf() -> Vec<u8> {
 }
 
 /// Static guest ELF for [`check_thread_exit_task_dir`]: the parent thread parks,
-/// the cloned thread runs for ~2 s and then exits with syscall 60 — which, in
-/// this kernel, terminates ONLY that task (`sys_exit`, R7.2). The harness
-/// therefore sees `/proc/<pid>/task` shrink from two entries to one while the
-/// process is still alive: that is the live-namespace claim of the slice, not a
-/// one-shot listing.
-///
-/// The delay is a **user-space busy wait** on `clock_gettime(CLOCK_MONOTONIC)`,
 /// deliberately not `nanosleep`: this fixture must not depend on any another
-/// blocking syscall being correct for a cloned task, and a non-blocking syscall
-/// loop gives an exact, profile-independent 2 s window (the first version slept
-/// in the child and observed neither the wake-up nor the exit, which says
-/// nothing about `/proc`).
-///
-/// Both paths write a one-byte stage marker to fd 1 (`P` = parent parked,
-/// `A` = cloned thread running, `B` = cloned thread done waiting) so a serial
-/// log can tell "the child never resumed" from "the child never exited".
 fn build_thread_exit_test_elf() -> Vec<u8> {
     const ENTRY: u64 = FIXTURE_VBASE + 64 + 56;
     /// `CLOCK_MONOTONIC`.
@@ -1955,10 +1554,6 @@ fn build_thread_exit_test_elf() -> Vec<u8> {
     };
 
     // Two-pass build: the code embeds absolute guest addresses of its own data,
-    // and the data offset depends on the code length. The first pass is only a
-    // length probe (placeholder addresses), so a later edit that changes the
-    // instruction count cannot silently shift the data — the exact class of bug
-    // that made an earlier version of this fixture sleep on a garbage timespec.
     let build = |start_slot: u64,
                  now_slot: u64,
                  marker_a: u64,
@@ -1982,9 +1577,6 @@ fn build_thread_exit_test_elf() -> Vec<u8> {
         write_marker(&mut code, marker_p);
         code.extend_from_slice(&[0xF3, 0x90, 0xEB, 0xFC]);
         // Child: mark A, sample the monotonic clock, mark C once the syscall
-        // returned, then poll it until WAIT_SECS have elapsed; mark B and
-        // exit(0). A negative clock_gettime result exits with status 7 so a
-        // serial log names the failure instead of hiding it in a spin loop.
         write_marker(&mut code, marker_a);
         clock_gettime(&mut code, start_slot);
         code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
@@ -1994,8 +1586,6 @@ fn build_thread_exit_test_elf() -> Vec<u8> {
         let loop_start = code.len();
         clock_gettime(&mut code, now_slot);
         // rax = now.tv_sec - start.tv_sec (load now FIRST: `sub rax, rcx`
-        // computes rax - rcx, and the earlier build subtracted them the other
-        // way round, so the busy loop spun forever).
         code.extend_from_slice(&[0x48, 0xA1]); // mov rax, [now_slot]
         code.extend_from_slice(&now_slot.to_le_bytes());
         code.extend_from_slice(&[0x48, 0x8B, 0x0C, 0x25]); // mov rcx, [start_slot]
@@ -2034,18 +1624,6 @@ fn build_thread_exit_test_elf() -> Vec<u8> {
 }
 
 /// Static guest ELF for [`check_maps_metadata`]: a real user process that opens
-/// `/proc/self/maps` itself, copies it to `/mnt/lxm.out`, and exits.
-///
-/// Before dumping the map, the process `mmap`s its own image file read-only —
-/// so the dump exercises all three map sources at once: the PT_LOAD segment of
-/// the running image, a file-backed `mmap`, and the anonymous `[stack]`. The
-/// caller compares the dumped columns against the real VFS inode of
-/// `/mnt/lxm` (`docs/procfs.md` §14).
-///
-/// Hand-assembled with the shared segmented builder: the paths live in the
-/// image's zero-filled tail (`data`), the read buffer at
-/// `FIXTURE_VBASE + 0x2000`, and fd 12/13 hold the two open files across
-/// syscalls.
 fn build_maps_test_elf() -> Vec<u8> {
     const ENTRY: u64 = FIXTURE_VBASE + 64 + 56;
     const BUF: u64 = FIXTURE_VBASE + 0x2000;
@@ -2186,7 +1764,6 @@ fn proc_field(text: &str, key: &str) -> Option<alloc::string::String> {
 }
 
 /// The entries of a (procfs) directory as names, in the kernel's readdir order.
-/// An unresolvable directory reads as empty — callers check the length.
 fn dir_names(dir: &str) -> Vec<alloc::string::String> {
     match vfs::lookup_path(dir) {
         Ok(node) => node
@@ -2203,14 +1780,7 @@ fn dir_names(dir: &str) -> Vec<alloc::string::String> {
 }
 
 /// Slice 6 (`docs/procfs.md` §13): `/proc/<pid>/task` over a REAL thread clone.
-///
-/// Runs in the post-network harness because it waits on ticks (a spawned kernel
 /// thread; `run()` executes on the boot thread and must not sleep — see
-/// [`run_post_net_checks`]). Steps: build + write a static ELF that clones a
-/// thread and parks both threads, spawn it, wait until `/proc/<pid>/task` lists
-/// exactly two live tasks, verify the per-thread files (`stat` pid/comm/field 20,
-/// `status` Tgid/Pid/Threads, inherited `cmdline`, inode identity), then terminate
-/// the group with the real `SIGKILL` path and confirm the directory disappears.
 fn check_thread_task_dir() {
     let name = "thread_task_dir";
 
@@ -2228,7 +1798,6 @@ fn check_thread_task_dir() {
         Err(RunError::AccessDenied) => return fail(name, "run was denied search permission"),
     };
     // The harness is not a wait4 parent of this test image: a zombie record for
-    // pid 1's "child" would outlive the check for no reason.
     compat::with_pid_compat(pid, |cs| cs.waitable = false);
 
     // ── Wait for the clone to land: two live tasks in the group ─────────────
@@ -2247,7 +1816,6 @@ fn check_thread_task_dir() {
                 })
                 .unwrap_or_default(),
             // The process may not have been scheduled yet (compat entry exists,
-            // so this is unexpected) — retry until the deadline.
             Err(_) => Vec::new(),
         };
         if listed.len() >= 2 {
@@ -2336,7 +1904,6 @@ fn check_thread_task_dir() {
         scheduler::sleep_ticks(1);
     }
     // Drop the test image from `/mnt` so the rest of the harness sees a clean
-    // filesystem (the apt e2e runs right after this check).
     if let Ok(dir) = vfs::lookup_path("/mnt") {
         let _ = dir.remove("lxthread");
     }
@@ -2375,15 +1942,6 @@ fn check_thread_task_dir() {
 }
 
 /// Slice 6, liveness half (`docs/procfs.md` §13.2/§13.4): a thread that EXITS
-/// leaves its task directory.
-///
-/// `/proc/<pid>/task` is documented as "one directory per LIVE thread", not as a
-/// one-shot group listing. The fixture ([`build_thread_exit_test_elf`]) clones a
-/// thread whose user code sleeps 2 s and then calls `exit` (syscall 60, which
-/// terminates only that task in this kernel), while the parent parks. The check
-/// first observes two entries, then requires the directory to shrink to the
-/// leader, the exited tid's path to be `ENOENT` and the process's `Threads:` to
-/// be 1 — with the leader still alive throughout.
 fn check_thread_exit_task_dir() {
     let name = "thread_exit_task";
 
@@ -2402,14 +1960,6 @@ fn check_thread_exit_task_dir() {
     };
     compat::with_pid_compat(pid, |cs| cs.waitable = false);
     // A thread exit in this kernel notifies the creating task with SIGCHLD
-    // (Linux does not send SIGCHLD for a thread exit at all). For a parent
-    // spinning in USER mode that pending SIGCHLD hits a pre-existing tick
-    // delivery gap: `tick_action` handles `SIG_DFL|Term`, `SIG_DFL|Stop` and
-    // `SIG_IGN`, but not `SIG_DFL|Ignore`, so a default-ignore signal (SIGCHLD)
-    // falls through to handler delivery with handler = 0 and the task faults at
-    // RIP 0. Ignoring SIGCHLD explicitly — normal for a multi-threaded program
-    // and exactly what the process would do in userland — keeps this check about
-    // `/proc`, not about that signal-path gap (reported separately).
     {
         use crate::arch::x86_64::linux::signal_frame::{SignalAction, SIGCHLD, SIG_IGN};
         compat::with_pid_compat(pid, |cs| {
@@ -2499,15 +2049,8 @@ fn check_thread_exit_task_dir() {
 }
 
 /// Slice 7 (`docs/procfs.md` §14): `/proc/<pid>/maps` carries the real file
-/// identity of file-backed regions, observed from a REAL guest process.
-///
-/// [`build_maps_test_elf`] runs as a normal static executable, maps its own
-/// image file read-only, reads `/proc/self/maps` and copies it to
-/// `/mnt/lxm.out`. The harness then checks the dump against the VFS:
 /// `08:00 <ino>/mnt/lxm` must appear for both the executable segment and the
 /// `mmap`, `[stack]` must keep the honest `00:00 0`, and every line must have
-/// the Linux field shape. Before slice 7 the same dump said `00:00 0` with no
-/// pathname for both file-backed lines (DEVIATION-7).
 fn check_maps_metadata() {
     let name = "maps_metadata";
 
@@ -2537,7 +2080,6 @@ fn check_maps_metadata() {
     compat::with_pid_compat(pid, |cs| cs.waitable = false);
 
     // Wait for the process to exit (its own `exit(0)` removes the registry
-    // entry) — the dump file is complete before that.
     let deadline = scheduler::ticks() + 5 * crate::arch::x86_64::apic::TICK_HZ;
     while scheduler::ticks() < deadline && crate::task::compat::compat_exists(pid) {
         scheduler::sleep_ticks(1);
@@ -2613,8 +2155,6 @@ fn check_maps_metadata() {
 // ─────────────────────────────────── checks ──────────────────────────────────
 
 /// 13.4 — end-to-end load and run: write a valid static Linux ELF onto ext2, run
-/// it (it `write`s a message then `exit_group`s), and confirm a load failure on a
-/// non-ELF file does NOT enqueue a process.
 fn check_end_to_end_run() {
     let name = "end_to_end_run";
 
@@ -2638,8 +2178,6 @@ fn check_end_to_end_run() {
     }
 
     // Valid static binary: load + build stack + enqueue. The message and the exit
-    // diagnostic appear on serial once the scheduler runs the process (after
-    // interrupts are enabled).
     match run_linux_binary("/mnt/lxbin", &[b"lxbin"], &[]) {
         Ok(pid) => {
             crate::info!(
@@ -2659,18 +2197,11 @@ fn check_end_to_end_run() {
 }
 
 /// 13.4 / R7.2 — exit isolation: reaching this check means `run_linux_binary`
-/// returned control to the harness (it did not terminate the caller), and the
-/// kernel keeps running the remaining checks. The spawned `Compat_Process`'s
-/// `exit_group` later terminates only that task — observable on serial as the
-/// "Compat_Process pid=N exited with code 0" line followed by a still-interactive
-/// shell.
 fn check_exit_isolation() {
     pass("exit_isolation");
 }
 
 /// 12.2 — `open` of a known-absent ext2 path returns `-ENOENT`. Driven through the
-/// real `sys_open` handler: the absent path string is placed in the scratch user
-/// page and the handler reads it via the pointer choke point before resolving it.
 fn check_open_absent() {
     let name = "open_absent";
     if !map_scratch() {
@@ -2699,11 +2230,7 @@ fn check_open_absent() {
 
 /// F-r4-arch-1 — an output buffer that the user mapped read-only must be rejected
 /// with `EFAULT` by the writability-aware choke point, and the process/kernel must
-/// stay alive. This is the in-guest half of the `lockpf`/`ro_sigmask` PoC: the
-/// exact `rt_sigprocmask`/`sigaltstack` paths that used to store into the page
-/// under `with_current_compat` and spin the CPU on the non-reentrant registry
 /// lock now fail before touching the page. `sys_uname` covers the `copy_out`
-/// choke point (all io_sys copies) rather than the two hand-written closures.
 fn check_out_writable() {
     let name = "out_writable";
     if !map_scratch() {
@@ -2712,7 +2239,6 @@ fn check_out_writable() {
     }
     // Write the input mask and a guest path while the page is still writable
     // (the kernel stores through the same PTE, so this must happen before the
-    // RO switch).
     scratch_write_at(0, &(1u64 << (10 - 1)).to_le_bytes());
     scratch_write_at(64, b"/mnt\0");
     // Drop WRITABLE but keep the page present and USER_ACCESSIBLE.
@@ -2763,10 +2289,6 @@ fn check_out_writable() {
 }
 
 /// F-r4-life-3 — `FD_TABLE_LIMIT` is enforced on every allocation path, not just
-/// `fcntl(F_DUPFD)`: a full table reports `EMFILE` for `eventfd`/`pipe`, `dup2`
-/// with `newfd >= 1024` reports `EBADF`, and `pipe()` frees its first end when
-/// the second does not fit. Runs against the real handlers with a synthesized
-/// compat state.
 fn check_fd_table_limit() {
     let name = "fd_table_limit";
     const LIMIT: u64 = 1024;
@@ -2801,7 +2323,6 @@ fn check_fd_table_limit() {
                 _ => return Err("dup2(newfd >= LIMIT) did not return EBADF"),
             }
             // One slot free: pipe cannot place both ends, so it must fail with
-            // EMFILE and release the end it did allocate.
             if io_sys::sys_close(last) != Ok(0) {
                 return Err("close of the last descriptor failed");
             }
@@ -2823,9 +2344,6 @@ fn check_fd_table_limit() {
 }
 
 /// 12.6 — `arch_prctl(ARCH_SET_FS)` records `FS.base`; `set_tid_address` returns the
-/// tid; `uname` fills the fixed identifying strings. Driven through the real
-/// handlers with a synthesized compat state; the live `FS.base` MSR is saved and
-/// restored around the check so the kernel's register state is untouched.
 fn check_arch_prctl_uname_tid() {
     let name = "arch_prctl_uname_tid";
     const TID: u64 = 0xABCD;
@@ -2850,7 +2368,6 @@ fn check_arch_prctl_uname_tid() {
         }
 
         // uname fills the fixed strings (R2.11). Utsname layout: sysname @ 0,
-        // machine @ 4*65 = 260 (each field is 65 bytes).
         if !map_scratch() {
             return Err("scratch map failed");
         }
@@ -2879,8 +2396,6 @@ fn check_arch_prctl_uname_tid() {
 }
 
 /// 12.8 / R1.7 — register preservation: a syscall preserves every GPR other than
-/// `rax`. Drives `linux_dispatch` directly with a `SavedRegs` frame full of distinct
-/// sentinels and `rax = 39` (`getpid`). `linux_dispatch` delivers its result as the
 /// return value (the entry stub is what writes `rax`), so the saved frame must come
 /// back byte-for-byte identical and the return value must equal the current pid.
 fn check_register_preservation() {
@@ -2907,8 +2422,6 @@ fn check_register_preservation() {
 
     // 0 = NOT a real syscall: this direct call runs on the boot thread, which is
     // not a schedulable task, so the dispatcher must leave IF exactly as it found
-    // it (see `linux_dispatch`). Unmasking here would park the boot thread for
-    // good on the first timer tick.
     let ret = linux_dispatch(&mut regs as *mut SavedRegs, 0);
     let expected = scheduler::current_pid();
 
@@ -2926,10 +2439,6 @@ fn check_register_preservation() {
 }
 
 /// 12.4 / R3.4, R4.4 — OOM / over-limit rollback: `brk` and `mmap` leave the
-/// process VM state unchanged when a request cannot be satisfied. Uses deterministic
-/// over-`USER_ADDR_MAX` requests (no real PMM exhaustion needed): an over-max `brk`
-/// reports the unchanged break, and an impossible-size `mmap` returns `-ENOMEM`
-/// without allocating or recording any region.
 fn check_oom_rollback() {
     let name = "oom_rollback";
     const INITIAL_BRK: u64 = 0x40_0000;
@@ -2977,8 +2486,6 @@ fn check_oom_rollback() {
 }
 
 /// 14.2 / R8.7 — `fetch_deb` returns `NoNetwork` without attempting a connection
-/// when no interface address is configured. This check runs before DHCP/networking
-/// is up (interrupts are still disabled), so the interface has no address yet.
 fn check_fetch_no_network() {
     let name = "fetch_no_network";
     match fetch_deb("10.0.2.2", 80, "/pool/main/test.deb") {
@@ -2992,8 +2499,6 @@ fn check_fetch_no_network() {
 }
 
 /// 14.4 / R10 — ext2 install round trip: build a small `data.tar` with
-/// `write_tar`, parse it with `read_tar`, install it onto real ext2 under `/mnt`,
-/// and read the installed files back byte-for-byte. Also confirms a parent
 /// directory is created and an unsafe `..`-escaping entry is skipped.
 fn check_ext2_install_roundtrip() {
     let name = "ext2_install_roundtrip";
@@ -3060,31 +2565,14 @@ fn check_ext2_install_roundtrip() {
 }
 
 /// F-x86n-1 — a package cannot redirect its own members outside the install root
-/// with a symlink, and the installer still follows pre-existing *relative* in-root
-/// links.
-///
-/// The 2026-11-13 audit package (`data.tar` members in order `./y -> /etc`, then
-/// `./y/autorun`) contains no `..`, so archive-path normalization accepted it;
-/// parent resolution then followed the package's own link and the file landed at
-/// `/mnt/etc/autorun`, which the shell executes as root at the next boot.
-/// `./x -> /` + `./x/pwned_root` wrote `/mnt/pwned_root` the same way. The
 /// installer must refuse the whole package **atomically** (`UnsafePath`, no
 /// partial tree) and its confined resolver must not follow absolute link targets.
-///
-/// Controls in the same routine:
-///   * an arbitrary pre-existing relative in-root link is refused atomically
-///     (F-r4-vfs-1 cross-package policy); only the documented
-///     `/lib64 -> usr/lib64` provisioning pair is still followed;
-///   * a pre-existing absolute link target is refused (`UnsafePath`);
-///   * a pre-existing link whose relative target escapes the root is refused;
-///   * a normal archive still installs and reads back byte-for-byte.
 fn check_install_symlink_confinement() {
     let name = "install_symlink_confinement";
     const MARK: &[u8] = b"PWN-PKG-SYMLINK-ESCAPE\n";
     const PAYLOAD: &[u8] = b"positive-control\n";
 
     // Scratch paths this check owns; leftovers from an earlier boot are removed
-    // first so the routine is repeatable on the persistent data disk.
     let scratch: [&str; 17] = [
         "/mnt/pkgesc/y/autorun",
         "/mnt/pkgesc/y/pwned",
@@ -3109,7 +2597,6 @@ fn check_install_symlink_confinement() {
     }
 
     // 1) The attack's own archive: `./y -> /etc` then `./y/autorun` and
-    //    `./y/pwned`. Refused as a whole, before any inode is written.
     let attack = [
         TarMember::Symlink {
             path: "pkgesc/y",
@@ -3145,8 +2632,6 @@ fn check_install_symlink_confinement() {
 
     // 2) F-r4-vfs-1: an arbitrary pre-existing relative in-root link is a
     //    cross-package redirector and must be REFUSED as a whole package (it is
-    //    not one of the documented provisioned pairs); nothing may be written
-    //    through it either.
     let mnt = match vfs::lookup_path("/mnt") {
         Ok(n) => n,
         Err(_) => {
@@ -3192,14 +2677,12 @@ fn check_install_symlink_confinement() {
         }
     }
     // 2b) The documented `/lib64 -> usr/lib64` provisioning pair IS followed:
-    //     this is the only pre-existing link the installer may traverse.
     if let Err(d) = check_provisioned_lib64_install("r4-c1") {
         fail(name, d);
         return;
     }
 
     // 3) A pre-existing *absolute* link target must be refused: the guest
-    //    namespace would remap `/etc` to `/mnt/etc`, i.e. the attack path.
     let under_abs = [TarMember::File {
         path: "pkgpre/abs/leaf",
         content: MARK,
@@ -3240,39 +2723,12 @@ fn check_install_symlink_confinement() {
 
 /// F-r2-vfs-1 — a hard link to an archive symlink is a second name for the link
 /// inode and must never become an unmarked redirector for later members.
-///
-/// Round-2 audit construct (verified on stock 2.22.3):
-///
-/// ```text
-/// ./d/pwn         regular payload (a shell command)
-/// ./d/y -> ../etc
-/// ./d/h           HARDLINK -> ./d/y      second name for the *symlink* inode
-/// ./d/h/autorun   HARDLINK -> ./d/pwn    parent path is the alias
-/// ```
-///
-/// The old planner only registered `d/y` as a link, so `d/h` was accepted; the
-/// effectful resolver followed the alias and created `/mnt/etc/autorun`, which
-/// the shell executes as root at the next boot. Covered here:
-///
-///   * the audit's four members are refused atomically (no partial tree, the
-///     boot-time `/mnt/etc/autorun` is untouched);
-///   * the same refusal for an alias chain `h1 -> y`, `h2 -> h1` with a member
-///     below `h2`;
-///   * a **normal** hard link to a regular file still installs (both names, one
-///     inode, `nlink == 2`);
-///   * an arbitrary pre-existing relative in-root symlink with a single name is
-///     refused atomically (F-r4-vfs-1); only the documented provisioning pair
-///     (`lib64 -> usr/lib64`) is followed;
-///   * a pre-existing hard-link alias of a symlink is not traversed even though
-///     the alias path was created by an earlier install and is absent from this
-///     install's `own_links` (the `nlink > 1` backstop).
 fn check_install_hardlink_alias_confinement() {
     let name = "install_hardlink_alias_confinement";
     const MARK: &[u8] = b"PWN-R2-HARDLINK-ALIAS-AUTORUN\n";
     const PAYLOAD: &[u8] = b"r2-vfs-positive-control\n";
 
     // Scratch paths this check owns; leftovers from an earlier boot are removed
-    // first so the routine is repeatable on the persistent data disk.
     let scratch: [&str; 25] = [
         "/mnt/pkgha/y/autorun",
         "/mnt/pkgha/h/autorun",
@@ -3375,7 +2831,6 @@ fn check_install_hardlink_alias_confinement() {
     }
 
     // 3) Positive control: a normal hard link to a regular file still installs,
-    //    producing one inode with two names.
     let normal = [
         TarMember::File {
             path: "pkghb/usr/bin/real",
@@ -3406,8 +2861,6 @@ fn check_install_hardlink_alias_confinement() {
     }
 
     // 4) F-r4-vfs-1: a pre-existing relative, single-name in-root link that is
-    //    NOT the documented `/lib64 -> usr/lib64` pair is refused atomically (a
-    //    later package could have planted it as a cross-package redirector).
     let mnt = match vfs::lookup_path("/mnt") {
         Ok(n) => n,
         Err(_) => {
@@ -3452,9 +2905,6 @@ fn check_install_hardlink_alias_confinement() {
 
     // 5) An alias created by an earlier install (or a planner regression) is not
     //    in this install's `own_links`; the `nlink > 1` backstop must still refuse
-    //    to traverse it. The alias creation itself targets a *pre-existing* link,
-    //    which the planner cannot know about, so it is allowed — as a second name
-    //    for the pre-existing link inode, with no member written through it here.
     let pd = match mnt.create_dir("pkgpd") {
         Ok(n) => n,
         Err(_) => {
@@ -3498,28 +2948,6 @@ fn check_install_hardlink_alias_confinement() {
 }
 
 /// F-r3-vfs-1 — a package cannot write a member through a symlink it created
-/// when a **pre-existing** redirector desynchronises the archive and resolved
-/// spellings.
-///
-/// Round-3 audit construct (verified on 2.22.5, the shipped tree has
-/// `/usr/share/doc/libgcc-s1 -> gcc-14-base`):
-///
-/// ```text
-/// ./usr/share/doc/libgcc-s1/evil         symlink -> ../../../../etc
-/// ./usr/share/doc/gcc-14-base/evil/autorun   regular payload
-/// ```
-///
-/// The link is created at the *resolved* path (`gcc-14-base/evil`) while the
-/// planner's `own_links` held only the archive spelling, so the second member
-/// walked through the link and wrote `/mnt/etc/autorun`. Covered here:
-///
-///   * the audit's single package is refused atomically (no link created, no
-///     `/mnt/etc/autorun` payload) — the F-r3-vfs-1 preflight;
-///   * the fully self-contained variant works across two packages: package 1
-///     plants `lib -> usr/lib`, package 2 is refused whole;
-///   * the documented placement rule still works: a *regular* member under a
-///     pre-existing relative in-root link installs at the resolved path;
-///   * a normal archive with a symlink member and normal files still installs.
 fn check_install_spelling_split_confinement() {
     let name = "install_spelling_split_confinement";
     const MARK: &[u8] = b"PWN-R3-SPELLING-AUTORUN\n";
@@ -3551,7 +2979,6 @@ fn check_install_spelling_split_confinement() {
     }
 
     // A pre-existing relative, single-name, in-root redirector — the shipped
-    // base disk's `libgcc-s1 -> gcc-14-base` in miniature.
     let mnt = match vfs::lookup_path("/mnt") {
         Ok(n) => n,
         Err(_) => {
@@ -3643,8 +3070,6 @@ fn check_install_spelling_split_confinement() {
     }
 
     // 3) F-r4-vfs-1: a regular member under an arbitrary pre-existing
-    //    relative in-root link is now REFUSED atomically — such a link is a
-    //    cross-package redirector unless it is the documented provisioning pair.
     let under_rel = [TarMember::File {
         path: "pkgsd/redirect/plain",
         content: PAYLOAD,
@@ -3705,8 +3130,6 @@ fn check_install_spelling_split_confinement() {
 }
 
 /// Does `/mnt/etc/autorun` currently contain exactly `mark`? Used by the
-/// installer-confinement checks to prove a hostile package did not plant the
-/// boot-time payload.
 fn autorun_holds(mark: &[u8]) -> bool {
     let Ok(node) = vfs::lookup_path("/mnt/etc/autorun") else {
         return false;
@@ -3721,8 +3144,6 @@ fn autorun_holds(mark: &[u8]) -> bool {
 }
 
 /// Install an in-memory tar through the real [`install_data_tar`] and require
-/// exactly `expected` created entries — or, when `expected == 0`, exactly an
-/// [`InstallError::UnsafePath`] refusal (F-x86n-1 test helper).
 fn install_archive(
     root: &str,
     members: &[TarMember<'_>],
@@ -3739,11 +3160,6 @@ fn install_archive(
 }
 
 /// F-r4-vfs-1 positive control: make the documented `/lib64 -> usr/lib64`
-/// provisioned link available. Returns:
-///
-///   * `Ok(Some(true))`  — this call created the link; remove it afterwards;
-///   * `Ok(Some(false))` — the documented link already exists;
-///   * `Ok(None)`        — `/lib64` exists but is not that link (skip the control).
 fn documented_lib64_ready() -> Result<Option<bool>, &'static str> {
     let mnt = match vfs::lookup_path("/mnt") {
         Ok(n) => n,
@@ -3766,8 +3182,6 @@ fn documented_lib64_ready() -> Result<Option<bool>, &'static str> {
 }
 
 /// Install one member under the documented `/lib64 -> usr/lib64` pair and verify
-/// it materialized inside the *target* directory, then clean up. This is the
-/// positive half of the F-r4-vfs-1 cross-package policy.
 fn check_provisioned_lib64_install(member_leaf: &'static str) -> Result<(), &'static str> {
     let created_link = match documented_lib64_ready()? {
         Some(v) => v,
@@ -3789,7 +3203,6 @@ fn check_provisioned_lib64_install(member_leaf: &'static str) -> Result<(), &'st
 }
 
 /// Remove `path`'s final component through its parent directory (test cleanup;
-/// ignores every error, e.g. an absent path).
 fn remove_leaf(path: &str) {
     if let Ok((parent, leaf)) = split_parent(path) {
         if let Ok(dir) = vfs::lookup_path(parent) {
@@ -3801,23 +3214,6 @@ fn remove_leaf(path: &str) {
 // ───────── new directory / fd / time syscall checks (linux-binary-compat) ─────────
 
 /// `getcwd` names the guest root for a fresh `Compat_Process`, NUL-terminates the
-/// result, reports the length *including* the NUL byte, and its output is usable
-/// as-is (`chdir(getcwd())` succeeds). Driven through the real handler with the
-/// buffer on the scratch user page.
-///
-/// Deliberately not an assertion on one exact spelling (git history, all three
-/// steps verified against the source and a live guest):
-///   * 891e2c9 added this check together with `cwd: "/"` — the two agreed;
-///   * acbd956 moved the default to `/mnt` ("'/' has no create_dir, git clone died
-///     with EIO creating the work tree at VFS root") and left this check behind, so
-///     it asserted an unreachable value for the whole 2.x series;
-///   * 6399523 made `resolve_path` remap guest paths under `/mnt`, which is why the
-///     two spellings now name the *same* directory — a live probe of a fresh
-///     process shows `access("/<n>") == access("/mnt/<n>") == 0`.
-/// The portable contract is therefore "the fresh cwd is the guest root and its
-/// spelling round-trips": `/mnt` is today's stored value (`docs/procfs.md` §1.2,
-/// DEVIATION-8) and `/` is what a program sees after `chdir("/")`.
-/// [`check_cwd_relative_create`] pins what actually depends on the default.
 fn check_getcwd() {
     let name = "getcwd";
     if !map_scratch() {
@@ -3858,9 +3254,6 @@ fn check_getcwd() {
 }
 
 /// `getcwd` with a buffer too small for the path plus its NUL must fail with
-/// `ERANGE` — never a truncated or unterminated path. One byte is too small for
-/// either candidate spelling (`/mnt` and `/`), so this holds if the guest root
-/// spelling is ever normalised.
 fn check_getcwd_erange() {
     let name = "getcwd_erange";
     if !map_scratch() {
@@ -3884,21 +3277,9 @@ fn check_getcwd_erange() {
 }
 
 /// A relative create from *both* candidate cwds lands at the guest root, and the
-/// guest→kernel mapping a `chdir` target goes through is pinned.
-///
-/// This is the regression test the `/mnt` default never got: acbd956 fixed a real
-/// field failure ("git clone died with EIO creating the work tree at VFS root") and
-/// left no test behind, so nothing recorded that 6399523's guest mapping had made
-/// the workaround unnecessary. Coverage, in order:
-///   (a) fresh process (`CompatState::new` cwd `/mnt`): `mkdir("lx_cwd_rel_a")`
 ///       must create `/mnt/lx_cwd_rel_a`;
 ///   (b) after `chdir("/")`: `mkdir("lx_cwd_rel_b")` must create `/mnt/lx_cwd_rel_b`
-///       — the case that used to fail with EIO; it works only because `resolve_path`
-///       remaps the relative path through the guest mapping;
 ///   (c) `chdir("/lx_cwd_rel_b")` must store the *kernel* path `/mnt/lx_cwd_rel_b`,
-///       which is where the `/mnt` prefix `getcwd` reports comes from.
-/// Every directory created here is removed again, pass or fail (AGENTS.md
-/// invariant 8).
 fn check_cwd_relative_create() {
     let name = "cwd_relative_create";
     let dir = match vfs::lookup_path("/mnt") {
@@ -3969,7 +3350,6 @@ fn check_cwd_relative_create() {
 }
 
 /// `chdir` to an existing directory (`/mnt`) updates the process cwd. Driven
-/// through the real handler with the path placed in the scratch user page.
 fn check_chdir() {
     let name = "chdir";
     if !map_scratch() {
@@ -4015,7 +3395,6 @@ fn check_dup() {
 }
 
 /// `gettimeofday` and `time` return a positive wall-clock value once the CMOS RTC
-/// is wired (the RTC reports the present date, well after the 1970 epoch).
 fn check_walltime() {
     let name = "walltime";
     if !map_scratch() {
@@ -4047,8 +3426,6 @@ fn check_walltime() {
 }
 
 /// Verify the `links-pagh` fixture installed by `apt`: the symlinks are symlinks
-/// with verbatim targets, `stat` follows them to the payload, and the hard link
-/// shares the inode of the file it names (`st_nlink == 2`).
 fn verify_apt_links() -> Result<(), &'static str> {
     const REAL: &str = "/mnt/usr/share/links-pagh/real";
     let real = vfs::lookup_path(REAL).map_err(|_| "links fixture: real file missing")?;
@@ -4100,22 +3477,10 @@ fn verify_apt_links() -> Result<(), &'static str> {
 }
 
 /// 18.6 / issue #18 — a `data.tar` that carries links installs **links**.
-///
-/// Builds an archive in memory (both the GNU long-name and the ustar `prefix`
-/// encodings), installs it with the real [`install_data_tar`] onto the mounted
-/// ext2 and checks the result through the VFS: a symlink is a link whose target is
-/// stored verbatim (absolute *and* relative), a hard link shares the inode of its
-/// target with `st_nlink == 2`, the content is reachable through the link, and a
-/// path longer than the 100-byte `name` field is installed under its full name —
-/// the silent truncation that used to rename such members.
-///
-/// Everything it creates lives under `/mnt/lxtar` and is removed again.
 fn check_tar_links() {
     let name = "tar_links";
     // These checks run at boot, before the kernel self-test suite: leaking a
-    // single frame here would starve the routines that come later, so the PMM
     // free count must come back exactly (the installer allocates inodes/blocks
-    // and removes them again).
     let frames_before = crate::memory::pmm::free_frames();
     // Longer than the 100-byte `name` field, so it needs an extension header.
     let mut long_rel = alloc::string::String::from("lxtar/");
@@ -4228,7 +3593,6 @@ fn check_tar_links() {
             }
         }
         // Remove the now-empty scratch directory itself (`ROOT` is a leaf under
-        // `/mnt`, so its parent is `/mnt`).
         if let Ok(mnt) = vfs::lookup_path("/mnt") {
             let _ = mnt.remove("lxtar");
         }
@@ -4286,36 +3650,16 @@ fn split_parent(path: &str) -> Result<(&str, &str), &'static str> {
 }
 
 /// 18.5 / issue #18 — symbolic links end to end through the real syscall layer.
-///
-/// Builds links on the mounted ext2 under `/mnt` and then drives `readlink(2)`,
-/// `newfstatat` (`stat` vs `lstat`), `open`, `getdents64` and the `/proc/self/exe`
-/// path. Pins the contract (`docs/EXT2-LINKS.md` §4):
-///
-///   * `readlink` returns the stored target verbatim (fast *and* slow layout),
-///     truncates to `bufsiz` without a NUL, and answers `EINVAL` for a
-///     non-link or a zero `bufsiz`, `ENOENT` for an absent path;
-///   * `lstat` describes the link itself (`S_IFLNK`, `st_size` = target length,
-///     the link's own inode) while `stat` follows it (`S_IFREG`, target size,
-///     target inode) — and two hard links report the same `st_ino` with
-///     `st_nlink == 2`;
-///   * `open` follows a link and reads the target's bytes;
-///   * `getdents64` reports `DT_LNK` for the link and the real inode numbers;
-///   * a dangling link is `ENOENT` for `stat`/`open` but fine for `lstat`, and a
-///     **cycle** is `ELOOP` (never a hang, never a wrong file).
-///
-/// Everything it creates is removed again, so the mounted tree is left as found.
 fn check_links() {
     let name = "ext2_links";
     // Same boot-time invariant as `check_tar_links`: the scratch page is unmapped
     // again and every scratch entry removed, so the PMM must be back where it
-    // started (a leak here would starve the kernel self-test suite).
     let frames_before = crate::memory::pmm::free_frames();
     const PATH_OFF: usize = 0; // C-string path for the handlers
     const OUT_OFF: usize = 256; // targets / file payloads
     const STAT_OFF: usize = 512; // struct stat (144 bytes)
     const DIR_OFF: usize = 1024; // getdents64 output
     /// Bytes of scratch page left for the dirent buffer: the handler validates
-    /// the whole range, so a count reaching past the mapped page fails.
     const DIR_LEN: u64 = (4096 - DIR_OFF) as u64;
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const S_IFMT: u32 = 0o170000;
@@ -4381,8 +3725,6 @@ fn check_links() {
     let result: Result<(), &'static str> =
         with_synth_compat(0x40_0000, scheduler::current_pid(), || {
             // ── readlink: relative target, verbatim ──────────────────────
-            // The expected lengths come from the literals themselves: a magic
-            // number here silently drifts from the string it describes.
             let rel_target: &[u8] = b"lx_target";
             let abs_target: &[u8] = b"/mnt/lx_target";
             scratch_write_at(PATH_OFF, b"/mnt/lx_rel\0");
@@ -4425,7 +3767,6 @@ fn check_links() {
                 io_sys::sys_readlink(SCRATCH_VA + PATH_OFF as u64, SCRATCH_VA + OUT_OFF as u64, 4)
                     .map_err(|_| "readlink(truncating) failed")?;
             // Truncation returns the *prefix* of the stored target (which starts
-            // with `/mnt/`), not a NUL-terminated or re-encoded string.
             if n != 4 || scratch_read_at(OUT_OFF, 4) != b"/mnt" {
                 return Err("readlink must truncate to bufsiz without a NUL");
             }
@@ -4511,9 +3852,6 @@ fn check_links() {
             }
 
             // ── stat(2) nr 4: the old number musl std still calls ───────
-            // Runtime `Command::spawn` and `Path::exists()` in static musl
-            // binaries reach this handler, not `newfstatat`; pin file/dir/
-            // symlink-follow semantics and the error set here.
             scratch_write_at(PATH_OFF, b"/mnt/lx_target\0");
             io_sys::sys_stat(SCRATCH_VA + PATH_OFF as u64, SCRATCH_VA + STAT_OFF as u64)
                 .map_err(|_| "stat(file) failed")?;
@@ -4543,7 +3881,6 @@ fn check_links() {
                 return Err("stat(symlink).st_size must be the target size");
             }
             // Absent path, non-directory component and both pointer forms are
-            // rejected before any VFS lookup / store.
             scratch_write_at(PATH_OFF, b"/mnt/lx_absent\0");
             if io_sys::sys_stat(SCRATCH_VA + PATH_OFF as u64, SCRATCH_VA + STAT_OFF as u64)
                 != Err(Errno::ENOENT)
@@ -4745,7 +4082,6 @@ fn cleanup_links(mnt: &Arc<dyn crate::vfs::VfsNode>) {
 }
 
 /// `getdents64` over a known directory (`/mnt`, which holds files written by the
-/// earlier checks plus a probe file created here) returns at least one entry.
 fn check_getdents() {
     let name = "getdents64";
     if let Err(d) = write_mnt_file("dentsprobe", b"x") {

@@ -1,17 +1,6 @@
 //! E2E *test* trust anchor для OpenPGP-верификатора (issue #32).
-//!
-//! СГЕНЕРИРОВАННЫЙ ФАЙЛ — не редактировать вручную; перегенерировать через
-//! `python3 tools/gen_openpgp_testkey.py` (детерминированные seed'ы живут в этом
-//! скрипте, так что anchor и каждый дайджест `tools/mini_repo/` воспроизводимы).
-//!
-//! ТОЛЬКО TEST ANCHOR. Модуль компилируется только для harness-сборок, гоняющих
 //! `ppkg update` против ЛОКАЛЬНОГО тестового зеркала — `lx_selftest` и `lx_bigindex`
-//! (см. `src/pkg/mod.rs`), — и `pkg::apt::trusted_keyring` выбирает его только там,
-//! так что обычная, release или live-test сборка не может доверять ключу ниже. Он
 //! существует, чтобы локальный harness мог работать против *подписанного*
-//! репозитория: положительная половина E2E-доказательства плюс отрицательная
-//! (tampered Packages, tampered .deb, unsigned mirror, unpinned signer), ведомая
-//! `tools/mini_repo.py`.
 
 #![allow(dead_code)]
 
@@ -52,25 +41,16 @@ pub const TEST_KEY_PRIMARY: PinnedKey = PinnedKey {
 };
 
 /// The trust anchor table the harness builds verify against: every committed
-/// Debian archive key plus the test key above. Selected under
-/// `#[cfg(any(feature = "lx_selftest", feature = "lx_bigindex", feature = "lx_bigindex_inram"))]`;
-/// every other build trusts `DEBIAN_KEYRING` only, so the test key does not exist
-/// there at all. Nothing can REMOVE an anchor from this table — only add.
 pub static TEST_TRUST_ANCHORS: &[PinnedKey] =
     &[DEBIAN_KEY_0, DEBIAN_KEY_1, DEBIAN_KEY_2, TEST_KEY_PRIMARY];
 
 /// The *untrusted* E2E key (a second deterministic seed, never added to any trust
-/// anchor): `tools/mini_repo.py` signs one suite with it so the harness can prove a
-/// valid signature by an unpinned key is still refused.
 pub const TEST_KEY_UNTRUSTED_FINGERPRINT: [u8; 20] = [
     0xa4, 0xf2, 0x75, 0xb1, 0xac, 0x6e, 0x52, 0xfa, 0xc2, 0xfb, 0x90, 0xfa, 0x29, 0xd7, 0xcc, 0x60,
     0x14, 0xe6, 0xb5, 0x6b,
 ];
 
 /// TEST-ONLY lifecycle key whose validity window closed one hour after creation.
-/// Deliberately NOT in `TEST_TRUST_ANCHORS`: it exists so the tool can express an
-/// expired pinned key (host property P53 proves the verifier refuses it), and
-/// wiring it into the E2E run is a separate, deliberate act.
 pub const TEST_KEY_EXPIRED: PinnedKey = PinnedKey {
     label: "pagh E2E expired key (ed25519) <pagh-test@example.invalid>",
     fingerprint: [
@@ -104,8 +84,6 @@ pub const TEST_KEY_EXPIRED: PinnedKey = PinnedKey {
 };
 
 /// TEST-ONLY lifecycle key created ten years in the future (`created > now`): same
-/// rationale as `TEST_KEY_EXPIRED` — generated and validated by P53, not anchored,
-/// not part of the E2E run.
 pub const TEST_KEY_NOT_YET_VALID: PinnedKey = PinnedKey {
     label: "pagh E2E not-yet-valid key (ed25519) <pagh-test@example.invalid>",
     fingerprint: [

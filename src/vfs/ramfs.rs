@@ -1,15 +1,4 @@
 //! Минимальная in-memory ФС для `/tmp`.
-//!
-//! Кроме неё `create_dir` в дереве никто не реализует (корень ext2 в основном
-//! read-only, а создание каталога там — настоящая on-disk аллокация), но
-//! Linux-userspace рассчитывает на записываемый `/tmp`: `vim_mktempdir` в nvim
-//! (mkdir /tmp/nvim.XXXXXX), mkstemp, пути unix-сокетов. Крошечная ramfs даёт
-//! всю эту POSIX-поверхность, не трогая драйвер ext2.
-//!
-//! Устройство: каталоги держат `BTreeMap<name, Arc<dyn VfsNode>>` под спинлоком;
-//! файлы — `Spinlock<Vec<u8>>`. Каждый узел получает уникальный `fs_ino` из
-//! глобального счётчика, чтобы идентичность `(st_dev, st_ino)` оставалась
-//! корректной (glibc дедуплицирует по этой паре).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -21,7 +10,6 @@ use super::{VfsError, VfsNode, VfsResult};
 use crate::sync::spinlock::Spinlock;
 
 /// Номера inode ram-узлов начинаются высоко над диапазоном ext2, чтобы пары
-/// никогда не совпали с настоящими on-disk inode.
 static NEXT_INO: AtomicU64 = AtomicU64::new(0x0054_0000);
 
 fn next_ino() -> u64 {
@@ -34,11 +22,8 @@ pub struct RamDir {
     name: String,
     ino: u64,
     /// Биты прав плюс setuid/setgid/sticky (`chmod(2)`); по умолчанию `0755`.
-    /// Раньше ramfs не хранил метаданных, поэтому `/tmp` нельзя было сделать
-    /// sticky, а не-root не мог писать в него вовсе.
     mode: AtomicU32,
     /// `(uid, gid)` владельца: созданный не-root процессом узел принадлежит ему,
-    /// иначе sticky-правило `/tmp` не смогло бы отличить свой файл от чужого.
     owner: Spinlock<(u32, u32)>,
     children: Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>,
 }
@@ -50,7 +35,6 @@ impl RamDir {
 
     /// Каталог с явными битами прав: `S_ISVTX` (`0o1000`) на `/tmp` — это
     /// POSIX-контракт общего временного каталога, который проверяет
-    /// `Creds::may_delete_child` на границе unlink/rename.
     pub fn new_with_mode(name: &str, mode: u32) -> Self {
         RamDir {
             name: String::from(name),
@@ -138,7 +122,6 @@ impl VfsNode for RamDir {
                     if let Ok(list) = node.readdir() {
                         if !list.is_empty() {
                             // Linux сказал бы ENOTEMPTY; NotSupported сохраняет
-                            // прежнее отображение errno для вызывающего.
                             return Err(VfsError::NotSupported);
                         }
                     }
@@ -222,9 +205,6 @@ impl VfsNode for RamFile {
         let old_len = data.len();
         if old_len < end {
             // Дыра sparse-записи (off > len) заливается нулями через resize, как
-            // требует POSIX для записи за EOF. Сначала try_reserve, чтобы
-            // огромный пользовательский offset не исчерпал фиксированную кучу
-            // ядра (ошибка аллокации — аборт ядра, а не возврат ошибки).
             data.try_reserve(end - old_len)
                 .map_err(|_| VfsError::IoError)?;
             data.resize(end, 0);

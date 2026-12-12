@@ -1,14 +1,5 @@
 //! Свой UDP-слой: таблица сокетов, демультиплексирование датаграмм и DHCP-клиент.
-//!
-//! UDP-сокеты идентифицируются индексом таблицы (`SocketHandle`, который держат
 //! потребители). Demux сопоставляет только локальный порт — каждый сокет
-//! привязан к отдельному эфемерному или well-known порту, чего этому стеку
-//! достаточно (DNS-запросы на эфемерных портах, DHCP на 68, UDP echo-сервис).
-//!
-//! DHCP-клиент (RFC 2131) — небольшая state machine, ведомая
-//! [`DhcpClient::drive`], вызываемой раз за poll. Она говорит broadcast DISCOVER →
-//! OFFER → REQUEST → ACK, применяет lease (address/prefix/router/DNS/lease time),
-//! продлевает на T1 и перезапускает discovery, когда фаза застревает.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -72,7 +63,6 @@ impl UdpTable {
     }
 
     /// Поставить входящую датаграмму в очередь сокета, привязанного к `dst_port`.
-    /// Возвращает false, когда листенера нет или очередь полна.
     pub(crate) fn demux(&mut self, src: IpEndpoint, dst_port: u16, payload: &[u8]) -> bool {
         for slot in self.socks.iter_mut().flatten() {
             if slot.port == dst_port {
@@ -138,7 +128,6 @@ pub(crate) fn input(st: &mut Stack, src_ip: IpAddr, dst_ip: IpAddr, dgram: &[u8]
         return;
     };
     // DHCP-сокет получает первый отказ, чтобы boot-фазовые пакеты доходили, даже
-    // когда есть другие сокеты.
     if dst_ep.port == DhcpClient::local_port() {
         st.dhcp.on_datagram(src_ep, payload);
         return;
@@ -225,7 +214,6 @@ impl DhcpClient {
     }
 
     /// Продвинуть state machine на шаг. Возвращает `Some(lease)` ровно один раз
-    /// на каждый только что полученный lease.
     pub fn drive(&mut self, st: &mut Stack, now: u64) -> Option<DhcpLease> {
         match self.phase {
             Phase::Init => {
@@ -234,8 +222,6 @@ impl DhcpClient {
                     self.socket_opened = true;
                 }
                 // Свежий случайный xid на каждую попытку discovery (константный
-                // дефолт предсказуем и переживает повторы, позволяя spoofed
-                // OFFER/ACK совпасть с устаревшим обменом).
                 self.xid = super::random_u32();
                 let mac = st.mac;
                 let pkt = dhcp_packet(
@@ -310,8 +296,6 @@ impl DhcpClient {
             }
             Phase::Bound => {
                 // Renewal на T1: unicast REQUEST лизингодателю с заполненным
-                // ciaddr. Если сеть пропала совсем, fallback-логика poll-цикла
-                // занимается деконфигурацией.
                 if let Some(t1) = self.t1_deadline {
                     if now >= t1 {
                         let addr = st.cidr.map(|c| c.addr).unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -355,7 +339,6 @@ fn dhcp_packet(
     p.extend_from_slice(&xid.to_be_bytes());
     p.extend_from_slice(&[0, 0]); // secs
                                   // Broadcast-флаг выставлен: DHCP-сервер QEMU отвечает
-                                  // на broadcast нормально даже до появления адреса.
     p.extend_from_slice(&[0x80, 0x00]);
     p.extend_from_slice(&ciaddr.0); // ciaddr
     p.extend_from_slice(&[0; 4]); // yiaddr
@@ -386,7 +369,6 @@ struct ParsedReply {
 }
 
 /// Разобрать DHCP-ответ (BOOTREPLY), требуя `want_type` в option 53 и
-/// совпадающий xid.
 fn parse_reply(pkt: &[u8], xid: u32, want_type: u8) -> Option<ParsedReply> {
     // Фиксированный заголовок — 236 байт + 4-байтовый cookie.
     if pkt.len() < 240 || pkt[0] != 2 {

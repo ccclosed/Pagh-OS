@@ -1,31 +1,11 @@
 //! Закреплённые ключи Debian-архива для OpenPGP-верификатора (issue #32).
-//!
-//! СГЕНЕРИРОВАННЫЙ ФАЙЛ — не редактировать вручную; перегенерировать через
-//! `python3 tools/gen_debian_keyring.py` (добавьте `--deb FILE`, чтобы использовать
 //! локальную копию закреплённого пакета `debian-archive-keyring` — так делают
-//! офлайн-прогоны) и закоммитить результат. Генератор выбирает каждый ключ ПО ЕГО v4
-//! ФИНГЕРПРИНТУ, сверяет label/алгоритм/размер/создание/expiry/subkeys со своей
-//! таблицей `SELECTION` и падает fail-closed при любом отклонении.
-//!
-//! Источник: https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
-//! sha256: 9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
-//!
-//! Каждый `block` — точный байтовый диапазон keyring'а для одного первичного ключа
-//! (primary + user IDs + certifications + subkeys + binding signatures), так что его
-//! можно посмотреть через `gpg --list-packets`. Runtime заново выводит фингерпринты
-//! и окно валидности из этих байтов и отказывает при любом расхождении (host-
-//! property P53); доверие никогда не опирается на значение, разобранное только из
-//! блока.
 
 #![allow(dead_code)] // consumed by the apt trust chain in the next PR of the series.
 
 use super::openpgp::PinnedKey;
 
 /// Pinned Debian key #0: Debian Stable Release Key (13/trixie) <debian-release@lists.debian.org>
-///
-/// One entry of [`DEBIAN_KEYRING`], exported separately so that a build which
-/// adds its own anchors (the `lx_selftest` E2E build) can list the Debian keys
-/// and the extra anchor in ONE table without duplicating the key bytes.
 pub const DEBIAN_KEY_0: PinnedKey = PinnedKey {
     label: "Debian Stable Release Key (13/trixie) <debian-release@lists.debian.org>",
     fingerprint: [
@@ -107,10 +87,6 @@ pub const DEBIAN_KEY_0: PinnedKey = PinnedKey {
 };
 
 /// Pinned Debian key #1: Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>
-///
-/// One entry of [`DEBIAN_KEYRING`], exported separately so that a build which
-/// adds its own anchors (the `lx_selftest` E2E build) can list the Debian keys
-/// and the extra anchor in ONE table without duplicating the key bytes.
 pub const DEBIAN_KEY_1: PinnedKey = PinnedKey {
     label: "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>",
     fingerprint: [
@@ -710,10 +686,6 @@ pub const DEBIAN_KEY_1: PinnedKey = PinnedKey {
 };
 
 /// Pinned Debian key #2: Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>
-///
-/// One entry of [`DEBIAN_KEYRING`], exported separately so that a build which
-/// adds its own anchors (the `lx_selftest` E2E build) can list the Debian keys
-/// and the extra anchor in ONE table without duplicating the key bytes.
 pub const DEBIAN_KEY_2: PinnedKey = PinnedKey {
     label: "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
     fingerprint: [
@@ -1313,8 +1285,4 @@ pub const DEBIAN_KEY_2: PinnedKey = PinnedKey {
 };
 
 /// The Debian archive keys pagh trusts for repository metadata.
-///
-/// Adding or refreshing a key is a deliberate act: run
-/// `tools/gen_debian_keyring.py`, review the diff and commit it. The kernel
-/// never fetches or updates keys at runtime.
 pub static DEBIAN_KEYRING: &[PinnedKey] = &[DEBIAN_KEY_0, DEBIAN_KEY_1, DEBIAN_KEY_2];

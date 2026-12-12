@@ -1,32 +1,9 @@
 //! Чистый переводчик VT-байтов (`/dev/vtinput`) в PS/2 set-1 скан-коды.
-//!
-//! Зачем не «просто отдать байты в stdin»: kernel-shell читает ввод только из
-//! PS/2-кольца, и его line editor/хоткеи — это декодер скан-кодов. Терминал
-//! (pagh-terminal) присылает нажатия как VT-байты (`keys.rs`): printable ASCII,
-//! `\r`, `\x7f`, CSI-последовательности стрелок. Перевод в set-1 даёт shell
-//! ровно тот же ввод, что и физическая клавиатура, не заводя второй путь
-//! ввода и не ломая `^C`/историю/редактор.
-//!
-//! Модуль `core`-only и без состояния ядра: host-тесты гоняют тот же парсер.
-//! UTF-8 > ASCII в v1 отбрасывается: kernel-VT хранит `u8`, а shell-line-editor
-//! принимает ASCII; это задокументированное сужение ABI v1 (см.
-//! `docs/desktop-b.md`).
-//!
-//! ## Последовательности
-//!
-//! * `\x1b[A/B/C/D` и `\x1bOA..OD` — стрелки; `H/F`, `1~..8~` — Home/End/
-//!   Insert/Delete/PageUp/PageDown;
-//! * одиночный `\x1b` в конце write — Esc; разорванная CSI-последовательность
-//!   между write'ами сохраняется до финального байта;
-//! * `Ctrl+A..Z` (0x01..0x1A) — Ctrl make + буква, как физическая клавиатура;
-//! * printable ASCII — make+break, с Shift make/break для заглавных и символов
-//!   верхнего регистра (US-раскладка, как у PS/2 set-1).
 
 /// Максимум байт ESC-последовательности, которые держим между write'ами.
 const PEND_MAX: usize = 8;
 
 /// Государственный автомат: неполная ESC-последовательность переживает
-/// границу `write(2)`.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyParser {
     pending: [u8; PEND_MAX],
@@ -57,7 +34,6 @@ impl KeyParser {
             self.push(b, sink);
         }
         // Одиночный Esc в конце write — это нажатие Esc, а не начало CSI:
-        // разорванную `ESC [` ждём (следующий write принесёт финальный байт).
         if self.len == 1 && self.pending[0] == 0x1B {
             self.emit_key(0x01, false, sink);
             self.len = 0;
@@ -82,7 +58,6 @@ impl KeyParser {
                 return;
             }
             // Alt+<byte>/ESC<byte>: Esc как отдельная клавиша, затем символ.
-            // Shell не использует Alt-модификатор, поэтому не теряем символ.
             self.emit_key(0x01, false, sink);
             self.len = 0;
             Self::process_byte(b, sink);
@@ -210,14 +185,12 @@ impl KeyParser {
 }
 
 /// set-1 коды букв `a..z` в алфавитном порядке: QWERTY-раскладка физических
-/// клавиш не совпадает с порядком букв (a=0x1E, но q=0x10, z=0x2C).
 const LETTER_SCANCODES: [u8; 26] = [
     0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19,
     0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
 ];
 
 /// US set-1: ASCII-байт → `(скан-код, требует Shift)`. `None` — символа нет на
-/// клавиатуре (например, `\x00`).
 pub fn ascii_scancode(ch: u8) -> Option<(u8, bool)> {
     let unshifted = |code: u8| Some((code, false));
     let shifted = |code: u8| Some((code, true));
