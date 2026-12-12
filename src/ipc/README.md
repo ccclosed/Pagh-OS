@@ -1,12 +1,13 @@
 # `ipc/` — гибридный IPC (kernel ↔ userspace-схемы)
 
-Этапы **S2–S4**: ABI и чистая валидация из S1 подключены к диспетчеру
-сисколлов безопасными заглушками (`-ENOSYS`), обход чужого PML4 получил
-публичный `memory::vmm::page_flags_in`, `CompatState` публикует PML4 клиента
-(`task::space`, `compat::compat_pml4`), а `capture::capture_user` пинит и
-временно мапит диапазон клиента в адресное пространство сервера. Реестра схем
-и каналов ещё нет — они приходят следующими шагами
-`docs/hybrid-integration-plan.md`.
+Этапы **S2–S5a**: ABI и чистая валидация из S1 подключены к диспетчеру
+сисколлов, обход чужого PML4 получил `memory::vmm::page_flags_in`,
+`CompatState` публикует PML4 клиента (`task::space`, `compat::compat_pml4`),
+`capture::capture_user` пинит и временно мапит диапазон клиента в адресное
+пространство сервера, а `scheme.rs` добавил объект схемы, реестр
+`SchemeId → Weak<Scheme>`, `OpenObject::Scheme` и реальный
+`SYS_SCHEME_CREATE`. Каналы, `SYS_CALL` и ожидание CQE — следующие шаги
+(S5b) `docs/hybrid-integration-plan.md`.
 
 ## Что лежит
 
@@ -17,6 +18,7 @@
 | `pin.rs` | `core`-only план страниц/head/tail и политика прав листа (S4) |
 | `window.rs` | first-fit аллокатор VA IPC-окна сервера (S4) |
 | `capture.rs` | ядерный `capture_user`/`CapturedRange`: populate, пиннинг, bounce, release (S4) |
+| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE и `SYS_SCHEME_CREATE` (S5a) |
 
 `abi.rs` — `core`-only модуль без аллокаций и без разыменования пользовательских
 указателей. Он общий с крейтом `host-tests` (подключается через `#[path]`), поэтому
@@ -92,6 +94,16 @@
 ровно один раз до конца обработки вызова, клиент жив; владение вызовом возьмёт на
 себя `CallState` следующего этапа.
 
+## Схемы (S5a)
+
+`scheme::create(owner)` регистрирует схему по `SchemeId` и возвращает
+`Arc<Scheme>`; реестр держит `Weak`, поэтому время жизни определяет
+capability-fd (`OpenObject::Scheme`), а не глобальная таблица.
+`SYS_SCHEME_CREATE(flags, out_scheme_id)` создаёт схему текущего процесса,
+кладёт fd в `FdTable` и пишет id в пользовательский `out` (0 — не писать).
+Ненулевые `flags` и невалидный `out` отвергаются; при ошибке записи fd
+откатывается. `SYS_CALL` остаётся заглушкой до S5b.
+
 ## Проверка
 
 * Host-свойство `host-tests/src/properties/p69.rs`: round-trip SQE/CQE и
@@ -113,6 +125,9 @@
   двойном освобождении и отсутствие утечки.
 * Host-свойство `host-tests/src/properties/p74.rs`: учёт пиннинга — освобождение
   откладывается, пока есть пинны, и происходит ровно один раз.
+* In-QEMU рутина `ipc: scheme registry and SYS_SCHEME_CREATE (S5a)`: fd
+  является capability схемы, реестр находит id, закрытие fd уничтожает схему,
+  а неизвестные флаги и плохой `out`-указатель отвергаются с откатом fd.
 * In-QEMU `selftest`: рутина `ipc: CompatState publishes the client PML4 (S3)`
   проверяет публикацию, отказ на невыровненном/ядерном адресе и наследование
   fork/clone; рутина `ipc: capture_user pins, maps and releases a client range

@@ -532,7 +532,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::EXIT => misc::sys_exit(a[0]),
         sysno::EXIT_GROUP => misc::sys_exit_group(a[0]),
         // ── гибридный IPC (этап S2): объявленные, но пока безопасные заглушки ──
-        sysno::SYS_SCHEME_CREATE => Err(Errno::ENOSYS),
+        sysno::SYS_SCHEME_CREATE => crate::ipc::scheme::sys_scheme_create(a[0], a[1]),
         sysno::SYS_OPENAT => Err(Errno::ENOSYS),
         sysno::SYS_CALL => Err(Errno::ENOSYS),
         sysno::SYS_FMAP => Err(Errno::ENOSYS),

@@ -184,6 +184,9 @@ fn resolve_fd(fd: u32) -> Option<Resolved> {
             OpenObject::UnixListener(_) => Resolved::Epoll,
             OpenObject::UnixSocketUnbound { .. } => Resolved::Epoll,
             OpenObject::Epoll { .. } => Resolved::Epoll,
+            // S5a: схема — non-byte-stream, как epoll; доступ к ней идёт через
+            // SYS_CALL, а не read/write.
+            OpenObject::Scheme(_) => Resolved::Epoll,
         })
     })
     .flatten()
