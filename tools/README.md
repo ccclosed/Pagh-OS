@@ -154,8 +154,7 @@
   (если заданы и файл существует — берутся они; иначе `OVMF.fd` из корня репо; иначе системный
   `OVMF_CODE.fd`, напр. `/usr/share/edk2/ovmf/`), `PAGH_DISK` (дефолт `disk.img`),
   `PAGH_QEMU_CPU` (дефолт `max` — **только для `build.py`**: три `e2e_*.ps1` жёстко передают
-  `-cpu max`, `run.sh` читает другое имя `PAGH_CPU`, а `run.cmd` `-cpu` не передаёт вообще,
-  поэтому на Windows-пути живой HTTPS-чек упадёт в `stage=entropy`).
+  `-cpu max`, а `run.sh` читает другое имя `PAGH_CPU`).
 
 ## mkimage.py — загрузочный носитель для реального ПК
 
@@ -388,7 +387,7 @@ python3 tools/worktrees.py --self-test          # доказать класси�
 - `build.py` даёт диск 64 MiB и `-m 1024M`, а `run.sh` — 1 GiB диск и `-m 1024M` (куче нужно
   ≥1 GiB RAM; см. `src/memory/README.md`; на машинах с меньшей RAM ядро само капит кучу
   с `[WARN]` вместо паники).
-- NIC расходится: e1000 (`build.py`, `run.sh`) против virtio-net-pci (`run.cmd`, bg-скрипты).
+- NIC: e1000 в `build.py` и `run.sh`.
 
 ## Грабли: «не тот cargo»
 
