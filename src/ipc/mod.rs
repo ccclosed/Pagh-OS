@@ -7,5 +7,8 @@
 //! Дизайн и границы — в `README.md` этой папки и `docs/ipc-spec.md`.
 
 pub mod abi;
+pub mod capture;
+pub mod pin;
+pub mod window;
 
 pub use abi::*;

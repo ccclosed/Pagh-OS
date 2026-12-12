@@ -371,6 +371,21 @@ storage (S1 и UX-спека) — открытые ветки, в `dev` его �
 host-свойство P71 (`host-tests/src/properties/p71.rs`); in-QEMU рутина
 `ipc: CompatState publishes the client PML4 (S3)`.
 
+**`dev` 2.25.0 — гибридный IPC, этап S4** (`feat/hybrid-ipc-s4`): `ipc::capture::capture_user`
+захватывает диапазон клиента для сервера. По pid находится PML4 (`compat_pml4`), отсутствующие
+ленивые страницы `brk`/анонимных `mmap` подпираются временным переключением CR3 на PML4 клиента,
+права листа проверяет чистая политика `ipc::pin`, RAM-кадры пиннятся `memory::pin`
+(`memory/pin_table.rs`): `pmm::free_frame` откладывает возврат кадра в битмап до последнего
+`unpin_frame`, поэтому `munmap`/exit клиента во время вызова не освобождают память под сервером.
+Страницы временно мапятся в окно сервера (`CompatState.ipc_window`, `IPC_WINDOW_BASE..IPC_WINDOW_END`,
+аллокатор `ipc/window.rs`) с маркером `vmm::IPC_BIT`; невыровненные голова/хвост идут через
+bounce-страницу и копируются обратно для записи. `CapturedRange::release` снимает отображения,
+отпускает пинны и возвращает VA. `IPC_BIT` не наследуется fork/exec-клонированием, а снос
+адресного пространства сервера отпускает пинн, но не освобождает кадр клиента сам. Host-свойства
+P72–P74 (`host-tests/src/properties/p72.rs`–`p74.rs`); in-QEMU рутина
+`ipc: capture_user pins, maps and releases a client range (S4)`. Проверка ветки:
+`python3 tools/host_tests.py` — 940 passed / 0 failed.
+
 Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
 нумерованные свойства `p01`–`p67`.
 Предыдущая версия `dev`:
