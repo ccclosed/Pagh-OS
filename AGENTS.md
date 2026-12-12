@@ -394,6 +394,15 @@ P72–P74 (`host-tests/src/properties/p72.rs`–`p74.rs`); in-QEMU рутина
 `SYS_CALL`, каналы и ожидание CQE остаются на S5b. In-QEMU рутина
 `ipc: scheme registry and SYS_SCHEME_CREATE (S5a)`.
 
+**`dev` 2.25.0 — гибридный IPC, этап S5b** (`feat/hybrid-ipc-s5b`): `SYS_CALL` стал
+реальным. `scheme::submit` назначает tag/`caller`, захватывает CQE-слот клиента и ставит
+SQE в очередь; `flags == 0` забирает SQE серверу, захватывает payload клиента в его
+адресное пространство и переписывает `args[1]` на серверный указатель;
+`CALL_FLAG_RESPOND` пишет CQE в слот клиента и освобождает оба захвата. `READ` даёт
+серверу запись с копией обратно при release, `WRITE` — чтение; пустая очередь `EAGAIN`,
+неизвестный tag `EINVAL`. In-QEMU рутина
+`ipc: SQE/CQE round trip through a scheme (S5b)`.
+
 Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
 нумерованные свойства `p01`–`p67`.
 Предыдущая версия `dev`:

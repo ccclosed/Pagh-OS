@@ -51,6 +51,11 @@ pub const CQE_OP_SEND_EVENT: u16 = 4;
 /// На этапе S1 у `Cqe.flags` нет определённых битов; любой ненулевой — `EINVAL`.
 pub const CQE_FLAGS_KNOWN: u16 = 0;
 
+/// `SYS_CALL.flags`: сервер отвечает по вызову (входной буфер — `Cqe`).
+pub const CALL_FLAG_RESPOND: u64 = 1 << 0;
+/// Маска определённых битов `SYS_CALL.flags`.
+pub const CALL_FLAGS_KNOWN: u64 = CALL_FLAG_RESPOND;
+
 /// `MapReq.prot`: страница читаема.
 pub const PROT_READ: u32 = 1 << 0;
 /// `MapReq.prot`: страница записываема.

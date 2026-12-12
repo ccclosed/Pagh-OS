@@ -534,7 +534,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         // ── гибридный IPC (этап S2): объявленные, но пока безопасные заглушки ──
         sysno::SYS_SCHEME_CREATE => crate::ipc::scheme::sys_scheme_create(a[0], a[1]),
         sysno::SYS_OPENAT => Err(Errno::ENOSYS),
-        sysno::SYS_CALL => Err(Errno::ENOSYS),
+        sysno::SYS_CALL => crate::ipc::scheme::sys_call(a[0], a[1], a[2], a[3], a[4]),
         sysno::SYS_FMAP => Err(Errno::ENOSYS),
         sysno::SYS_FUNMAP => Err(Errno::ENOSYS),
         sysno::SYS_DMA_ALLOC => Err(Errno::ENOSYS),
