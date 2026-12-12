@@ -1,13 +1,14 @@
 # `ipc/` — гибридный IPC (kernel ↔ userspace-схемы)
 
-Этапы **S2–S5a**: ABI и чистая валидация из S1 подключены к диспетчеру
+Этапы **S2–S5b**: ABI и чистая валидация из S1 подключены к диспетчеру
 сисколлов, обход чужого PML4 получил `memory::vmm::page_flags_in`,
 `CompatState` публикует PML4 клиента (`task::space`, `compat::compat_pml4`),
 `capture::capture_user` пинит и временно мапит диапазон клиента в адресное
-пространство сервера, а `scheme.rs` добавил объект схемы, реестр
-`SchemeId → Weak<Scheme>`, `OpenObject::Scheme` и реальный
-`SYS_SCHEME_CREATE`. Каналы, `SYS_CALL` и ожидание CQE — следующие шаги
-(S5b) `docs/hybrid-integration-plan.md`.
+пространство сервера, `scheme.rs` добавил объект схемы, реестр
+`SchemeId → Weak<Scheme>`, `OpenObject::Scheme`, реальные `SYS_SCHEME_CREATE`
+и `SYS_CALL` (доставка SQE серверу, захват payload, ответ CQE клиенту).
+Блокирующее ожидание CQE и namespace-хук — следующие шаги
+`docs/hybrid-integration-plan.md`.
 
 ## Что лежит
 
@@ -18,7 +19,7 @@
 | `pin.rs` | `core`-only план страниц/head/tail и политика прав листа (S4) |
 | `window.rs` | first-fit аллокатор VA IPC-окна сервера (S4) |
 | `capture.rs` | ядерный `capture_user`/`CapturedRange`: populate, пиннинг, bounce, release (S4) |
-| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE и `SYS_SCHEME_CREATE` (S5a) |
+| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE, `SYS_SCHEME_CREATE` и `SYS_CALL` (S5a–S5b) |
 
 `abi.rs` — `core`-only модуль без аллокаций и без разыменования пользовательских
 указателей. Он общий с крейтом `host-tests` (подключается через `#[path]`), поэтому
@@ -102,7 +103,18 @@ capability-fd (`OpenObject::Scheme`), а не глобальная таблиц�
 `SYS_SCHEME_CREATE(flags, out_scheme_id)` создаёт схему текущего процесса,
 кладёт fd в `FdTable` и пишет id в пользовательский `out` (0 — не писать).
 Ненулевые `flags` и невалидный `out` отвергаются; при ошибке записи fd
-откатывается. `SYS_CALL` остаётся заглушкой до S5b.
+откатывается.
+
+## Вызовы (S5b)
+
+`scheme::submit` (kernel-side клиентская половина) назначает tag и `caller`,
+захватывает CQE-слот клиента на запись и ставит SQE в очередь. `SYS_CALL(fd, sqe*, cqe*, flags, meta*)`:
+при `flags == 0` сервер забирает SQE, захватывает payload клиента в своё
+адресное пространство и получает в `args[1]` серверный указатель; с
+`CALL_FLAG_RESPOND` ядро берёт CQE, пишет его в захваченный слот клиента и
+освобождает оба захвата. Направление задаёт опкод: `READ` — сервер пишет
+клиенту (release копирует обратно), `WRITE` — сервер читает. Пустая очередь —
+`EAGAIN`, неизвестный tag — `EINVAL`.
 
 ## Проверка
 
@@ -128,6 +140,10 @@ capability-fd (`OpenObject::Scheme`), а не глобальная таблиц�
 * In-QEMU рутина `ipc: scheme registry and SYS_SCHEME_CREATE (S5a)`: fd
   является capability схемы, реестр находит id, закрытие fd уничтожает схему,
   а неизвестные флаги и плохой `out`-указатель отвергаются с откатом fd.
+* In-QEMU рутина `ipc: SQE/CQE round trip through a scheme (S5b)`: `SYS_CALL`
+  доставляет SQE серверу, payload захватывается в серверное окно, CQE
+  попадает в слот клиента, а `READ` копирует серверную запись обратно клиенту;
+  пинны отпускаются.
 * In-QEMU `selftest`: рутина `ipc: CompatState publishes the client PML4 (S3)`
   проверяет публикацию, отказ на невыровненном/ядерном адресе и наследование
   fork/clone; рутина `ipc: capture_user pins, maps and releases a client range
