@@ -357,6 +357,20 @@ storage (S1 и UX-спека) — открытые ветки, в `dev` его �
 `AND`-семантику флагов. Проверка состояния ветки: `python3 tools/host_tests.py` —
 926 passed / 0 failed, нумерованные свойства `p01`–`p70`.
 
+**`dev` 2.25.0 — гибридный IPC, этап S3** (`feat/hybrid-ipc-s3`): `CompatState`
+публикует физический PML4 процесса в поле `pml4` (0 = не опубликовано), а
+`compat::compat_pml4(pid)` — единственный способ найти адресное пространство
+клиента по pid: `Tcb.cr3` живёт только в ready/stopped/pending-reap задачах и
+пересобирается из RSP ядра на каждом тике. Слот заполняют ровно четыре перехода:
+`run_linux_binary` (свежий PML4), `fork_current_compat` (свежий PML4 ребёнка),
+`clone_current_compat` (общий PML4 потока, сверенный с активным CR3) и
+`exec_linux_image` (PML4 нового образа). Публикуется только ненулевой
+выровненный неядерный адрес; невыровненный или ядерный PML4 `compat_pml4`
+отвергает, чтобы `capture_user` не пошёл по физическому нулю, а fork не оставил
+ребёнку чужое пространство. Чистая политика — `core`-only `src/task/space.rs`,
+host-свойство P71 (`host-tests/src/properties/p71.rs`); in-QEMU рутина
+`ipc: CompatState publishes the client PML4 (S3)`.
+
 Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
 нумерованные свойства `p01`–`p67`.
 Предыдущая версия `dev`:

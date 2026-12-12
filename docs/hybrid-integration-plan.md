@@ -1,4 +1,6 @@
 Прочитал docs/ipc-spec.md и сверил его с текущим деревом (src/arch/x86_64/linux/{abi,mod,mem_sys,validate}.rs, src/task/{compat,fd,fd_alloc,process,scheduler}.rs, src/memory/{vmm,pmm,layout}.rs, src/memory/README.md). Ниже — план интеграции без кода и без worktree.
+
+Статус: этапы S1–S3 реализованы (`src/ipc/abi.rs`, номера сисколлов + `page_flags_in`, публикация PML4 в `CompatState` через `src/task/space.rs`); следующие шаги — с п. 4.
 0. Что именно требует спека (в двух словах)
 Ядро хранит только SchemeId → слабая ссылка на процесс-владелец и у каждого fd — (scheme, number). Всё остальное — в userspace-сервере. Ключевые примитивы: SYS_SCHEME_CREATE, SYS_OPENAT, SYS_CALL, SYS_FMAP/FUNMAP, SYS_DMA_ALLOC, SYS_IRQ_SUBSCRIBE/ACK; ABI — плоские #[repr(C)] Sqe/Cqe/MapReq/DmaReq/IrqReq; zero-copy — через capture_user (пиннинг страниц клиента и временный маппинг в адресное пространство сервера), а долгоживущий shared-маппинг — через двухфазный fmap.
 Главное отличие от вашего дерева: у вас нет долгоживущего объекта «процесс», нет адресного пространства как объекта, и нет схем/каналов — есть Linux-compat CompatState + FdTable + VFS.

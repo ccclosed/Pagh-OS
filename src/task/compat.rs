@@ -36,6 +36,22 @@ pub struct CompatState {
     pub fds: FdTable,
     /// Program break + учёт регионов анонимных `mmap`.
     pub vm: Arc<Spinlock<VmRegionSet>>,
+    /// Физический адрес PML4, на котором исполняется процесс (`0` — слот не
+    /// опубликован: синтетическое состояние тестов, нативная задача или
+    /// состояние до запуска образа).
+    ///
+    /// Это ЕДИНСТВЕННЫЙ способ найти адресное пространство клиента по pid для
+    /// гибридного IPC (S3): `Tcb.cr3` живёт только в готовых, остановленных и
+    /// ожидающих reaping задачах и пересобирается из RSP ядра на каждом тике, а
+    /// `CompatState` переживает тик и доступен обработчику сисколла. Слот
+    /// заполняют ровно четыре перехода жизненного цикла: `run_linux_binary`
+    /// (свежий PML4), [`fork_current_compat`] (свежий PML4 ребёнка),
+    /// [`clone_current_compat`] (общий PML4 потока) и
+    /// [`crate::task::process::exec_linux_image`] (PML4 нового образа).
+    /// Публикуется только ненулевой выровненный неядерный адрес
+    /// ([`super::space`]); [`compat_pml4`] — читатель, который отказывает, а не
+    /// угадывает.
+    pub pml4: u64,
     /// `FS.base`, задаётся через `arch_prctl(ARCH_SET_FS)` (R2.9).
     pub fs_base: u64,
     /// Thread id, сообщённый `set_tid_address` (R2.10).
@@ -186,6 +202,7 @@ impl CompatState {
         Self {
             fds,
             vm,
+            pml4: 0,
             fs_base: 0,
             tid,
             ppid,
@@ -296,6 +313,32 @@ pub fn compat_is_raw(pid: u64) -> bool {
 
 pub fn remove_compat(pid: u64) -> Option<CompatState> {
     COMPAT_STATES.lock().remove(&pid)
+}
+
+/// Опубликованное адресное пространство compat-процесса `pid` (гибридный IPC, S3).
+///
+/// `None` — у pid нет compat-состояния, слот не опубликован (0), значение не
+/// выровнено или совпадает с PML4 ядра. Все четыре случая для IPC означают
+/// «адресного пространства клиента нет»: `capture_user`/`page_flags_in` обязаны
+/// ответить отказом, а не ходить по физическому адресу, который не является
+/// таблицей клиента. Решение принимает чистая политика
+/// [`super::space::published`], чтобы host-свойство P71 исполняло ровно тот код,
+/// который исполняет ядро.
+///
+/// Лок реестра держится только на чтение поля: обход чужого PML4 и любой
+/// пиннинг страниц идут уже без него (инвариант 4 AGENTS.md).
+///
+/// Это поиск, а не пиннинг: между возвратом и обращением к таблицам цель может
+/// выйти, и `drop_user_space` освободит кадры. Потребитель (S4+) обязан
+/// использовать адрес в окне, где выход цели невозможен (без уступки CPU), либо
+/// ввести учёт внешней ссылки рядом с `as_refs`.
+pub fn compat_pml4(pid: u64) -> Option<u64> {
+    let raw = COMPAT_STATES.lock().get(&pid)?.pml4;
+    let pml4 = super::space::published(raw)?;
+    if pml4 == crate::memory::vmm::kernel_pml4_phys() {
+        return None;
+    }
+    Some(pml4)
 }
 /// Существует ли ещё compat-процесс/поток с этим pid (используется foreground-
 /// ожиданием шелла после `lxrun`).
@@ -581,13 +624,31 @@ pub fn pending_of(pid: u64) -> u64 {
 /// разделяется по `Arc` (Linux `CLONE_SIGHAND`), а fd-таблица и адресное
 /// пространство наследуются по семантике clone. Новый поток не наследует
 /// очередь сигналов: pending-набор начинается пустым.
-pub fn clone_current_compat(child: u64, tls: Option<u64>, clear_child_tid: u64) -> bool {
+///
+/// `active_pml4` — PML4, на котором `spawn_linux_thread` поставил поток в
+/// очередь. `CLONE_VM` обязывает его совпасть с уже опубликованным слотом
+/// родителя ([`super::space::thread_shared`]); расхождение — отказ, а не
+/// «поверим активному CR3»: поток, попавший в чужое пространство, позже
+/// запинил бы чужие страницы.
+pub fn clone_current_compat(
+    child: u64,
+    tls: Option<u64>,
+    clear_child_tid: u64,
+    active_pml4: u64,
+) -> bool {
     let parent = super::scheduler::current_pid();
     let mut states = COMPAT_STATES.lock();
     let Some(mut child_state) = states.get(&parent).cloned() else {
         return false;
     };
+    let Some(child_space) = super::space::thread_shared(child_state.pml4, active_pml4) else {
+        return false;
+    };
+    // Общий PML4 потока: тот же адрес, что у родителя, и (когда родитель
+    // опубликован) тот самый CR3, с которым ребёнок уже стоит в очереди.
+    child_state.pml4 = child_space;
     child_state.tid = child;
+
     child_state.ppid = parent;
     child_state.waitable = false;
     child_state.clear_child_tid = clear_child_tid;
@@ -610,14 +671,24 @@ pub fn clone_current_compat(child: u64, tls: Option<u64>, clear_child_tid: u64) 
 /// ребёнка), waitable (будущий зомби wait4 для родителя) и наследует fd-таблицу
 /// (Arc-разделяемые концы pipe/сокетов — семантика Linux dup), cwd, fs_base,
 /// raw_mode, регистрацию robust-списка и exe_path.
-pub fn fork_current_compat(child: u64, clear_child_tid: u64) -> bool {
+///
+/// `child_pml4` — свежий PML4, который `fork_linux_process` построил и на котором
+/// поставит ребёнка в очередь. Слот ребёнка обязан смениться на него
+/// ([`super::space::forked`]): унаследованный родительский адрес означал бы, что
+/// IPC-пиннинг по pid ребёнка работает с чужим пространством.
+pub fn fork_current_compat(child: u64, clear_child_tid: u64, child_pml4: u64) -> bool {
     let parent = super::scheduler::current_pid();
     let mut states = COMPAT_STATES.lock();
     let Some(parent_state) = states.get(&parent) else {
         return false;
     };
     let parent_tgid = parent_state.tgid;
+    let Some(child_space) = super::space::forked(parent_state.pml4, child_pml4) else {
+        return false;
+    };
     let mut child_state = parent_state.clone();
+    child_state.pml4 = child_space;
+
     // Fork: ребёнок владеет приватным адресным пространством (глубоко
     // скопированным `clone_user_space`), поэтому получает приватную копию учёта
     // mmap/brk, а не общий VmRegionSet родителя.

@@ -8156,6 +8156,8 @@ mod security_tests {
     pub fn group_inheritance() {
         const CHILD: u64 = 0x7E00_00C1;
         const THREAD: u64 = 0x7E00_00C2;
+        const PARENT_PML4: u64 = 0x7F00_1000;
+        const CHILD_PML4: u64 = 0x7F00_2000;
         let me = scheduler::current_pid();
         let saved = compat::remove_compat(me);
         let mut state = CompatState::new(
@@ -8168,10 +8170,14 @@ mod security_tests {
         state.creds = Creds::new(1000, 1000, 1000, 1000, 1000, 1000)
             .with_groups(&[gid::TTY, gid::VIDEO, gid::INPUT])
             .expect("three groups fit");
+        state.pml4 = PARENT_PML4;
         compat::install_compat(me, state);
 
         let want = Some(alloc::vec![gid::TTY, gid::VIDEO, gid::INPUT]);
-        assert_kernel!(compat::fork_current_compat(CHILD, 0), "fork compat clone");
+        assert_kernel!(
+            compat::fork_current_compat(CHILD, 0, CHILD_PML4),
+            "fork compat clone"
+        );
         assert_eq_kernel!(
             compat::creds_of(CHILD).map(|c| c.groups().to_vec()),
             want,
@@ -8182,8 +8188,18 @@ mod security_tests {
             Some(1000),
             "fork inherits ids"
         );
+        assert_eq_kernel!(
+            compat::compat_pml4(CHILD),
+            Some(CHILD_PML4),
+            "fork publishes the child's own PML4"
+        );
+        assert_eq_kernel!(
+            compat::compat_pml4(me),
+            Some(PARENT_PML4),
+            "fork leaves the parent's PML4 in place"
+        );
         assert_kernel!(
-            compat::clone_current_compat(THREAD, None, 0),
+            compat::clone_current_compat(THREAD, None, 0, PARENT_PML4),
             "thread compat clone"
         );
         assert_eq_kernel!(
@@ -8191,9 +8207,102 @@ mod security_tests {
             want,
             "clone inherits supplementary groups"
         );
+        assert_eq_kernel!(
+            compat::compat_pml4(THREAD),
+            Some(PARENT_PML4),
+            "CLONE_VM shares the parent's PML4"
+        );
 
         compat::remove_compat(CHILD);
         compat::remove_compat(THREAD);
+        compat::remove_compat(me);
+        if let Some(previous) = saved {
+            compat::install_compat(me, previous);
+        }
+    }
+
+    /// Гибридный IPC, этап S3: `CompatState.pml4` — единственный способ найти
+    /// адресное пространство клиента по pid. Рутина фиксирует политику на
+    /// синтетических состояниях (настоящий PML4 не нужен): неопубликованный,
+    /// невыровненный и ядерный адреса отвергаются, fork публикует собственный
+    /// PML4, `CLONE_VM`-поток делит родительский, а чужой активный PML4 — отказ.
+    pub fn compat_space_publication() {
+        const ME_PML4: u64 = 0x7F00_3000;
+        const CHILD_PML4: u64 = 0x7F00_4000;
+        const CHILD: u64 = 0x7E00_00D1;
+        const THREAD: u64 = 0x7E00_00D2;
+        const THREAD_FOREIGN: u64 = 0x7E00_00D3;
+        let me = scheduler::current_pid();
+        let saved = compat::remove_compat(me);
+
+        let mut state = CompatState::new(
+            FdTable::with_standard_streams(),
+            Arc::new(crate::sync::spinlock::Spinlock::new(
+                crate::arch::x86_64::linux::mem::VmRegionSet::new(0, 0),
+            )),
+            me,
+        );
+        state.pml4 = ME_PML4;
+        compat::install_compat(me, state);
+        assert_eq_kernel!(
+            compat::compat_pml4(me),
+            Some(ME_PML4),
+            "compat_pml4 publishes the bound PML4"
+        );
+
+        let _ = compat::with_pid_compat(me, |st| st.pml4 = 0);
+        assert_eq_kernel!(
+            compat::compat_pml4(me),
+            None,
+            "unbound CompatState is not resolvable"
+        );
+
+        let _ = compat::with_pid_compat(me, |st| st.pml4 = ME_PML4 + 1);
+        assert_eq_kernel!(
+            compat::compat_pml4(me),
+            None,
+            "misaligned PML4 is refused before any page-table walk"
+        );
+
+        let _ = compat::with_pid_compat(me, |st| st.pml4 = crate::memory::vmm::kernel_pml4_phys());
+        assert_eq_kernel!(
+            compat::compat_pml4(me),
+            None,
+            "the kernel PML4 is never a client address space"
+        );
+
+        let _ = compat::with_pid_compat(me, |st| st.pml4 = ME_PML4);
+        assert_kernel!(
+            compat::fork_current_compat(CHILD, 0, CHILD_PML4),
+            "fork publishes a fresh PML4"
+        );
+        assert_eq_kernel!(
+            compat::compat_pml4(CHILD),
+            Some(CHILD_PML4),
+            "the forked child never inherits the parent PML4"
+        );
+        assert_eq_kernel!(
+            compat::compat_pml4(me),
+            Some(ME_PML4),
+            "the parent keeps its own PML4 after fork"
+        );
+
+        assert_kernel!(
+            compat::clone_current_compat(THREAD, None, 0, ME_PML4),
+            "CLONE_VM thread shares the active PML4"
+        );
+        assert_eq_kernel!(
+            compat::compat_pml4(THREAD),
+            Some(ME_PML4),
+            "the thread's PML4 equals its creator's"
+        );
+        assert_kernel!(
+            !compat::clone_current_compat(THREAD_FOREIGN, None, 0, CHILD_PML4),
+            "CLONE_VM thread rejects a foreign active PML4"
+        );
+
+        compat::remove_compat(THREAD);
+        compat::remove_compat(CHILD);
         compat::remove_compat(me);
         if let Some(previous) = saved {
             compat::install_compat(me, previous);
@@ -12373,6 +12482,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "security::fork/clone inherit supplementary groups",
             security_tests::group_inheritance
+        ),
+        (
+            "ipc: CompatState publishes the client PML4 (S3)",
+            security_tests::compat_space_publication
         ),
         ("usb: HID key make/break", usb_hid_tests::key_make_break),
         ("usb: HID Ctrl+C ordering", usb_hid_tests::ctrl_c_order),

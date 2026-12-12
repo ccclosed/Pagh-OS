@@ -469,6 +469,13 @@ pub mod ext2_bounds;
 #[path = "../../src/task/as_refs.rs"]
 pub mod as_refs;
 
+// Гибридный IPC, этап S3: чистая политика адресного пространства
+// `Compat_Process` (`src/task/space.rs`) — публикация физического PML4 и
+// переходы launch/fork/clone/exec. `core`-only и самодостаточна, поэтому
+// host-свойство P71 исполняет точный исходник, который компилирует ядро.
+#[path = "../../src/task/space.rs"]
+pub mod space;
+
 // Политика boot/report USB HID и разбор configuration descriptor. Оба модуля
 // только `core`+`alloc` и самодостаточны, поэтому host-тесты исполняют точный
 // исходник ядра: размер буфера из `wMaxPacketSize` (4-байтный буфер против
@@ -985,6 +992,12 @@ mod properties {
     // листа 4 КиБ/2 МиБ/1 ГиБ, границы страницы и `AND`-семантика флагов вдоль
     // пути. Номер P70 — следующий свободный после P69.
     mod p70;
+
+    // Политика адресного пространства `Compat_Process` (этап S3,
+    // `src/task/space.rs`): публикуется только ненулевой выровненный PML4,
+    // fork/exec заменяют слот свежим адресом, а `CLONE_VM`-поток делит ровно
+    // активный PML4 создателя. Номер P71 — следующий свободный после P70.
+    mod p71;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the
