@@ -11737,6 +11737,239 @@ mod ipc_call_tests {
     }
 }
 
+/// S5c: блокирующий клиентский путь `submit_and_wait` с сервером-потоком.
+mod ipc_call_block_tests {
+    use alloc::sync::Arc;
+
+    use x86_64::structures::paging::PageTableFlags;
+
+    use crate::arch::x86_64::linux::mem::VmRegionSet;
+    use crate::ipc::abi::{self, Cqe, Sqe, CQE_SIZE};
+    use crate::ipc::scheme::{self, Scheme};
+    use crate::memory::{pmm, vmm};
+    use crate::sync::spinlock::Spinlock;
+    use crate::task::compat::{self, CompatState};
+    use crate::task::fd::{FdTable, OpenObject};
+    use crate::task::scheduler;
+
+    const CLIENT: u64 = 0x7E00_3001;
+    const PAYLOAD_VA: u64 = 0x4000_3000;
+    const CQE_VA: u64 = 0x4000_4000;
+
+    static SERVER_SCHEME: Spinlock<Option<Arc<Scheme>>> = Spinlock::new(None);
+
+    fn user_flags() -> PageTableFlags {
+        PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE
+    }
+
+    fn with_cr3<R>(pml4: u64, f: impl FnOnce() -> R) -> R {
+        let kernel = vmm::current_pml4_phys();
+        crate::arch::cpu::without_interrupts(|| {
+            // SAFETY: pml4 is a valid user PML4 with the kernel half cloned;
+            // the original CR3 is restored before returning.
+            unsafe {
+                vmm::load_cr3(pml4);
+            }
+            let r = f();
+            // SAFETY: restore the kernel PML4 we came from.
+            unsafe {
+                vmm::load_cr3(kernel);
+            }
+            r
+        })
+    }
+
+    fn read_u8(va: u64) -> u8 {
+        // SAFETY: va is inside a mapping in the active space.
+        unsafe { core::ptr::read_volatile(va as *const u8) }
+    }
+
+    /// Сервер: принять один вызов, записать payload и ответить.
+    fn server_entry() {
+        let scheme = match SERVER_SCHEME.lock().clone() {
+            Some(s) => s,
+            None => return,
+        };
+        loop {
+            let mut sqe = Sqe::default();
+            match scheme::recv(&scheme, &mut sqe) {
+                Ok(_) => {
+                    for i in 0..8u64 {
+                        // SAFETY: READ capture maps the client payload writable
+                        // at sqe.args[1] in this server's window.
+                        unsafe {
+                            core::ptr::write_volatile((sqe.args[1] + i) as *mut u8, 0xCC);
+                        }
+                    }
+                    let cqe = Cqe {
+                        tag: sqe.tag,
+                        opcode: abi::CQE_OP_REGULAR,
+                        flags: 0,
+                        result: 8,
+                        extra: [0, 0],
+                    };
+                    let _ = scheme::respond(&scheme, &cqe);
+                    return;
+                }
+                Err(_) => scheduler::sleep_ticks(1),
+            }
+        }
+    }
+
+    pub fn submit_blocks_until_response() {
+        let me = scheduler::current_pid();
+        let saved = compat::remove_compat(me);
+
+        let mut ready = true;
+        let server_pml4 = match vmm::new_user_pml4() {
+            Ok(p) => p,
+            Err(_) => {
+                skip_kernel!("vmm", "S5c: no server PML4 frame");
+                ready = false;
+                0
+            }
+        };
+        let mut server = CompatState::new(
+            FdTable::with_standard_streams(),
+            Arc::new(Spinlock::new(VmRegionSet::new(0, 0))),
+            me,
+        );
+        server.pml4 = server_pml4;
+        compat::install_compat(me, server);
+
+        let client_pml4 = match vmm::new_user_pml4() {
+            Ok(p) => p,
+            Err(_) => {
+                skip_kernel!("vmm", "S5c: no client PML4 frame");
+                ready = false;
+                0
+            }
+        };
+        let mut client_frames = alloc::vec::Vec::new();
+        if ready {
+            for i in 0..2u64 {
+                match pmm::alloc_frame() {
+                    Some(frame) => {
+                        for off in 0..4096u64 {
+                            // SAFETY: freshly allocated 4 KiB frame via HHDM.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    (vmm::phys_to_virt(frame) + off) as *mut u8,
+                                    if i == 0 { 0x11 } else { 0 },
+                                );
+                            }
+                        }
+                        let va = if i == 0 { PAYLOAD_VA } else { CQE_VA };
+                        with_cr3(client_pml4, || {
+                            assert_kernel!(
+                                vmm::map(frame, va, user_flags()).is_ok(),
+                                "S5c: map client page"
+                            );
+                        });
+                        client_frames.push(frame);
+                    }
+                    None => {
+                        skip_kernel!("pmm", "S5c: no client frame");
+                        ready = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if ready {
+            let mut client = CompatState::new(
+                FdTable::with_standard_streams(),
+                Arc::new(Spinlock::new(VmRegionSet::new(PAYLOAD_VA, PAYLOAD_VA))),
+                CLIENT,
+            );
+            client.pml4 = client_pml4;
+            compat::install_compat(CLIENT, client);
+
+            let scheme = scheme::create(me);
+            let fd = match compat::with_current_compat(|cs| {
+                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+            }) {
+                Some(Ok(fd)) => fd,
+                _ => {
+                    assert_kernel!(false, "S5c: scheme fd install");
+                    0
+                }
+            };
+            *SERVER_SCHEME.lock() = Some(Arc::clone(&scheme));
+
+            let window = compat::with_current_compat(|cs| Arc::clone(&cs.ipc_window))
+                .expect("S5c: server window");
+            with_cr3(server_pml4, || {
+                let server_pid = scheduler::kernel_thread_spawn(server_entry);
+                // Поток-сервер должен видеть то же IPC-окно, что и «процесс
+                // сервера»: capture_user берёт окно из CompatState текущего.
+                let mut server_task = CompatState::new(
+                    FdTable::with_standard_streams(),
+                    Arc::new(Spinlock::new(VmRegionSet::new(0, 0))),
+                    server_pid,
+                );
+                server_task.pml4 = server_pml4;
+                server_task.ipc_window = Arc::clone(&window);
+                compat::install_compat(server_pid, server_task);
+
+                let mut sqe = Sqe::default();
+                sqe.opcode = abi::SQE_OP_READ;
+                sqe.args[1] = PAYLOAD_VA;
+                sqe.args[2] = 8;
+                let result = scheme::submit_and_wait(&scheme, CLIENT, &mut sqe, CQE_VA);
+                compat::remove_compat(server_pid);
+                match result {
+                    Ok(tag) => {
+                        with_cr3(client_pml4, || {
+                            for i in 0..8u64 {
+                                assert_eq_kernel!(
+                                    read_u8(PAYLOAD_VA + i),
+                                    0xCC,
+                                    "S5c: server write reached the client"
+                                );
+                            }
+                            let mut bytes = [0u8; CQE_SIZE];
+                            for (i, b) in bytes.iter_mut().enumerate() {
+                                *b = read_u8(CQE_VA + i as u64);
+                            }
+                            assert_eq_kernel!(
+                                abi::decode_cqe(&bytes).map(|c| (c.tag, c.result)),
+                                Ok((tag, 8)),
+                                "S5c: CQE is in the client slot"
+                            );
+                        });
+                    }
+                    Err(_) => assert_kernel!(false, "S5c: submit_and_wait failed"),
+                }
+            });
+            *SERVER_SCHEME.lock() = None;
+            for frame in &client_frames {
+                assert_eq_kernel!(
+                    crate::memory::pin::pin_refs(*frame),
+                    0,
+                    "S5c: release drops every pin"
+                );
+            }
+            // fd закрываем: серверная схема и её очередь уходят вместе с ним.
+            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+        }
+
+        compat::remove_compat(CLIENT);
+        if client_pml4 != 0 {
+            vmm::drop_user_space(client_pml4);
+        }
+        // server_pml4 принадлежит Tcb серверного потока: его освободит reaper.
+        compat::remove_compat(me);
+        if let Some(previous) = saved {
+            compat::install_compat(me, previous);
+        }
+    }
+}
+
 pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
     alloc::vec![
         (
@@ -12074,6 +12307,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "ipc: SQE/CQE round trip through a scheme (S5b)",
             ipc_call_tests::call_roundtrip
+        ),
+        (
+            "ipc: client SYS_CALL waits for the server response (S5c)",
+            ipc_call_block_tests::submit_blocks_until_response
         ),
         ("usb: HID key make/break", usb_hid_tests::key_make_break),
         ("usb: HID Ctrl+C ordering", usb_hid_tests::ctrl_c_order),

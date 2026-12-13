@@ -1,14 +1,14 @@
 # `ipc/` — гибридный IPC (kernel ↔ userspace-схемы)
 
-Этапы **S2–S5b**: ABI и чистая валидация из S1 подключены к диспетчеру
+Этапы **S2–S5c**: ABI и чистая валидация из S1 подключены к диспетчеру
 сисколлов, обход чужого PML4 получил `memory::vmm::page_flags_in`,
 `CompatState` публикует PML4 клиента (`task::space`, `compat::compat_pml4`),
 `capture::capture_user` пинит и временно мапит диапазон клиента в адресное
 пространство сервера, `scheme.rs` добавил объект схемы, реестр
 `SchemeId → Weak<Scheme>`, `OpenObject::Scheme`, реальные `SYS_SCHEME_CREATE`
-и `SYS_CALL` (доставка SQE серверу, захват payload, ответ CQE клиенту).
-Блокирующее ожидание CQE и namespace-хук — следующие шаги
-`docs/hybrid-integration-plan.md`.
+и `SYS_CALL` (доставка SQE серверу, захват payload, ответ CQE клиенту,
+блокирующий клиентский submit). Namespace-хук и `Channel`-объект — следующие
+шаги `docs/hybrid-integration-plan.md`.
 
 ## Что лежит
 
@@ -105,16 +105,24 @@ capability-fd (`OpenObject::Scheme`), а не глобальная таблиц�
 Ненулевые `flags` и невалидный `out` отвергаются; при ошибке записи fd
 откатывается.
 
-## Вызовы (S5b)
+## Вызовы (S5b–S5c)
 
-`scheme::submit` (kernel-side клиентская половина) назначает tag и `caller`,
-захватывает CQE-слот клиента на запись и ставит SQE в очередь. `SYS_CALL(fd, sqe*, cqe*, flags, meta*)`:
-при `flags == 0` сервер забирает SQE, захватывает payload клиента в своё
-адресное пространство и получает в `args[1]` серверный указатель; с
-`CALL_FLAG_RESPOND` ядро берёт CQE, пишет его в захваченный слот клиента и
-освобождает оба захвата. Направление задаёт опкод: `READ` — сервер пишет
-клиенту (release копирует обратно), `WRITE` — сервер читает. Пустая очередь —
-`EAGAIN`, неизвестный tag — `EINVAL`.
+`scheme::submit` назначает tag и `caller` и ставит SQE в очередь.
+`SYS_CALL(fd, sqe*, cqe*, flags, meta*)`:
+
+* `flags == 0` — сервер забирает SQE: `recv` захватывает payload и CQE-слот
+  клиента в адресное пространство сервера, `args[1]` становится серверным
+  указателем;
+* `CALL_FLAG_RESPOND` — `respond` пишет CQE в захваченный слот, освобождает
+  оба захвата и отмечает tag готовым;
+* `CALL_FLAG_SUBMIT` — клиент отправляет SQE (`sqe*` входной) и блокируется в
+  `submit_and_wait`, пока tag не станет готовым; слот CQE захватывается
+  сервером в `recv`, потому что маппинг обязан жить в его адресном
+  пространстве.
+
+Направление задаёт опкод: `READ` — сервер пишет клиенту (release копирует
+обратно), `WRITE` — сервер читает. Пустая очередь — `EAGAIN`, неизвестный tag
+— `EINVAL`.
 
 ## Проверка
 
@@ -144,6 +152,10 @@ capability-fd (`OpenObject::Scheme`), а не глобальная таблиц�
   доставляет SQE серверу, payload захватывается в серверное окно, CQE
   попадает в слот клиента, а `READ` копирует серверную запись обратно клиенту;
   пинны отпускаются.
+* In-QEMU рутина `ipc: client SYS_CALL waits for the server response (S5c)`:
+  клиентский `submit_and_wait` блокируется, поток-сервер в другом адресном
+  пространстве принимает вызов, пишет payload и отвечает; клиент видит запись
+  и CQE в своём слоте.
 * In-QEMU `selftest`: рутина `ipc: CompatState publishes the client PML4 (S3)`
   проверяет публикацию, отказ на невыровненном/ядерном адресе и наследование
   fork/clone; рутина `ipc: capture_user pins, maps and releases a client range
