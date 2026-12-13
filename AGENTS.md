@@ -70,21 +70,15 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
 - `host-tests/` — proptest-крейт, **excluded from the kernel workspace** (bare-metal vs host
   targets). Чистые исходники ядра подключаются напрямую через `#[path]` — тесты исполняют
   те же файлы, которые компилирует ядро.
-- `vendor/` — все зависимости vendored; `third_party/x86_64` подключён через
-  `[patch.crates-io]`. Крейты сжатия/TLS запинены точно (`miniz_oxide`, `ruzstd`,
-  `xz4rust`, `embedded-tls`) с `default-features = false` — не «обновляйте» и не включайте
-  фичи обратно; no_std-сборка сломается. `vendor/**` — это `-text` в `.gitattributes`
-  (контрольные суммы чувствительны к байтам); никогда не пересохраняйте vendored-файлы
-  (`never re-save vendored files`) с конвертированными окончаниями строк.
-  - **Один намеренный локальный патч (`One deliberate local patch`):
-    `vendor/embedded-tls/src/connection.rs`.** В upstream крейт доходил до `ApplicationData`, даже когда сервер не присылал
-    `Certificate`/`CertificateVerify`, поэтому пир (или активный MITM, сам завершающий
-    обмен ключами) мог полностью пропустить верификатор. `Handshake` теперь несёт
-    `certificate_received`/`certificate_verified`, и `Finished` отвергается, если оба не
-    выставлены (PSK-рукопожатия — исключение). Если когда-либо обновите этот крейт,
-    повторно примените патч и обновите запись для `src/connection.rs` в
-    `vendor/embedded-tls/.cargo-checksum.json` — иначе cargo уронит сборку.
-    `src/net/tls.rs::VERIFIED_HANDSHAKES` — ядерная страховка к этим подтяжкам.
+- Зависимости идут с crates.io (vendored-копии в дереве нет). Крейты сжатия/TLS запинены
+  точно (`miniz_oxide`, `ruzstd`, `xz4rust`, `embedded-tls`) с `default-features = false`
+  — не «обновляйте» и не включайте фичи обратно; no_std-сборка сломается.
+  `sha2`/`aes`/`polyval` собираются soft-бэкендами (`.cargo/config.toml`): ядро
+  soft-float и не сохраняет XMM, поэтому x86 SIMD в ядре недопустим (и target с
+  выключенным SSE его не кодирует).
+  - Рукопожатие без `Certificate`/`CertificateVerify` отклоняется и без локального патча
+    `embedded-tls`: `https_get` требует, чтобы `VERIFIED_HANDSHAKES` (`src/net/tls.rs`)
+    сдвинулся за время handshake.
 
 ## Жёсткие инварианты (их нарушение выглядит как «аппаратный» баг)
 
@@ -279,7 +273,7 @@ critical/high verified security finding или регрессией, блоки�
   2.3.0 → 2.4.0 → 2.4.1 → 2.4.2 → 2.5.0, each with a GitHub release); `Cargo.toml` —
   источник истины, и фича в полёте несёт свой MINOR bump в PR, который её выпускает —
   2.4.0 пришёл с format-guard PR, а ещё не смерженная ветка не должна здесь отражаться.
-- **PATCH** — фиксы, диагностика, доки, тулинг, обновления vendored-зависимостей без
+- **PATCH** — фиксы, диагностика, доки, тулинг, обновления зависимостей без
   изменения поведения. Docs-only коммиты (этот файл, README'шки) версию не бампают.
 
 **Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — MINOR-bump первого коммита

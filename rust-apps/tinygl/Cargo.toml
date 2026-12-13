@@ -11,7 +11,7 @@ build = "build.rs"
 [workspace]
 
 [build-dependencies]
-# `cc` уже vendored в корне репозитория (`vendor/cc-1.2.0`); C-компилятор нужен
+# `cc` есть в графе зависимостей; C-компилятор нужен
 # ТОЛЬКО этому крейту — системная сборка (`tools/build-rust-app.sh`) не меняется.
 cc = "1.2.0"
 

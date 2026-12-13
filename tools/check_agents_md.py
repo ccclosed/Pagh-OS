@@ -69,8 +69,7 @@ WHAT IT CHECKS (an explicit list — see `CHECKS` — not a heuristic):
  12. folder-docs    every `src/<subsystem>/` that holds `.rs` files has a `README.md`
                     ("each folder documents itself"); nested folders documented by their
                     subsystem README are reported as NOTE
- 13. pattern-claims "this file contains this": the vendored embedded-tls patch symbols,
-                    `vendor/** -text`, `[workspace] exclude = ["host-tests"]`,
+ 13. pattern-claims "this file contains this": `[workspace] exclude = ["host-tests"]`,
                     `crate-type = ["staticlib"]` — each with its own probe
 
 WHAT IT DELIBERATELY DOES NOT CHECK (judgment, not facts): wording quality, whether a
@@ -124,11 +123,8 @@ ENTRY_LINE = re.compile(r"^\s*([a-z0-9-]+)\s*(?:->|→)\s*(\S+)\s*(.*)$")
 LEGACY_WORDS = ("legacy", "deprecated", "windows-only", "windows only")
 
 #: Doc shorthands that stand for a path elsewhere in the tree: the gate checks that the
-#: target exists, so a shorthand cannot silently dangle (the vendored-crate mention below
-#: is written relative to the crate, not to the repository root).
-PATH_ALIASES: dict[str, str] = {
-    "src/connection.rs": "vendor/embedded-tls/src/connection.rs",
-}
+#: target exists, so a shorthand cannot silently dangle.
+PATH_ALIASES: dict[str, str] = {}
 
 #: Paths the doc may name before they are part of the repository. Add only with a reason
 #: AND the condition that removes it: the entry itself becomes a finding the moment the
@@ -149,7 +145,7 @@ ALLOWED_MISSING: dict[str, str] = {
     # `docs/procfs.md` and could never fire once the list was empty).
 }
 
-PATH_PREFIXES = ("src/", "tools/", "docs/", "host-tests/", "vendor/", "third_party/",
+PATH_PREFIXES = ("src/", "tools/", "docs/", "host-tests/",
                  "assets/", "tests/", "rust-apps/", "prebuilt/", "iso_root/", "boot/",
                  ".github/")
 BARE_PATHS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "linker.ld",
@@ -213,21 +209,6 @@ FOLDER_DOC_CLAIM = re.compile(r"each folder documents itself", re.I)
 #: Declarative claims of the form "this file contains this". `quote` is the sentence in the
 #: guide that makes the claim; `probe` is the (old, new) pair that breaks it for `--probe`.
 PATTERN_CLAIMS: list[dict] = [
-    {
-        "what": "the vendored embedded-tls patch carries `certificate_received` and "
-                "`certificate_verified`",
-        "quote": "One deliberate local patch",
-        "path": "vendor/embedded-tls/src/connection.rs",
-        "patterns": (r"certificate_received", r"certificate_verified"),
-        "probe": ("certificate_received", "certificate_was_received"),
-    },
-    {
-        "what": "`vendor/**` is `-text` in `.gitattributes` (checksums are byte-sensitive)",
-        "quote": "never re-save vendored files",
-        "path": ".gitattributes",
-        "patterns": (r"^vendor/\*\*\s+-text\s*$",),
-        "probe": ("-text", "text"),
-    },
     {
         "what": "`[workspace] exclude` keeps `host-tests` out of the kernel workspace",
         "quote": "excluded from the kernel workspace",
@@ -1165,9 +1146,8 @@ def apply_probe(root: str, name: str) -> None:
 def _sub(path: str, pattern: re.Pattern, repl, count: int = 1) -> None:
     """Apply a probe edit; `count=0` replaces every match.
 
-    A pattern probe must remove ALL occurrences of what it breaks: the vendored patch uses
-    `certificate_received` in several places, and replacing one left the claim true — a
-    probe that cannot fail (`src-pattern-0` was caught doing exactly that).
+    A pattern probe must remove ALL occurrences of what it breaks: replacing one
+    occurrence can leave the claim true — a probe that cannot fail.
     """
     text = _read(path)
     new, n = pattern.subn(repl, text, count=count)
@@ -1258,10 +1238,10 @@ def _touch(root: str, rel: str) -> None:
         fh.write("// probe: pretend the feature landed\n")
 
 
-#: Tracked content no check reads, copied as empty placeholders: `vendor/` alone is 140 MB
-#: of the 145 MB tree and would make every probe a large copy. Existence — the only thing
-#: the path checks ask about — stays exact.
-PLACEHOLDER_DIRS = ("vendor/", "prebuilt/")
+#: Tracked content no check reads, copied as empty placeholders: `prebuilt/` would make
+#: every probe a large copy. Existence — the only thing the path checks ask about —
+#: stays exact.
+PLACEHOLDER_DIRS = ("prebuilt/",)
 
 
 def copy_tree(root: str, dest: str) -> None:
