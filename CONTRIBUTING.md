@@ -37,14 +37,13 @@
 
 ## 2. Сборка и запуск
 
-На Windows весь путь сборка/линковка/запуск идёт через `run.cmd`; на Linux — через
-`./build.sh`/`./run.sh`, и оба пути поверх одного драйвера `tools/build.py` (он же
-`make build|run|test|fmt`):
+Сборка/линковка/запуск идут через `tools/build.py` на любой ОС (на Linux его
+оборачивают `./build.sh`/`./run.sh`; `make build|run|test|fmt` вызывает то же):
 
-```bat
-run.cmd build           :: cargo build + линковка PAGH.elf
-run.cmd run             :: build + линковка + загрузка в QEMU (по умолчанию)
-run.cmd run release     :: release-сборка
+```sh
+python tools/build.py build            # cargo build + линковка PAGH.elf
+python tools/build.py run              # build + линковка + загрузка в QEMU
+python tools/build.py run --release    # release-сборка
 ```
 
 Только статическая библиотека:
@@ -153,7 +152,7 @@ cargo build --release  # release
 
 ### Чек-лист перед открытием PR
 
-- [ ] `run.cmd build` (debug) проходит без ошибок (warnings сейчас есть — не добавляйте новых).
+- [ ] `python tools/build.py build` (debug) проходит без ошибок (warnings сейчас есть — не добавляйте новых).
 - [ ] `cargo fmt --all` и `cargo clippy` — чисто.
 - [ ] `cd host-tests && cargo test` — зелёный (если затронута переносимая логика).
 - [ ] `selftest` в QEMU проходит без `FAIL` (если затронут код ядра).

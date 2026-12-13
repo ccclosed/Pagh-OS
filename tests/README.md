@@ -18,7 +18,7 @@ x86_64-linux-musl-gcc -static -O2 tests/fixtures/pipe_poll.c -o pipe-poll
 
 (нужен `musl-tools`). Бинарь кладётся в ext2-образ и запускается: `lxrun /mnt/pipe-poll`.
 Код возврата — результат теста. Makefile-таргета, который собирает фикстуры, нет —
-см. `PIPE-POLL.md` в корне.
+см. `docs/PIPE-POLL.md` в корне.
 
 ## Грабли
 

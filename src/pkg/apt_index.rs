@@ -1,21 +1,5 @@
 //! Чистый парсер индекса `Packages` бинарного Debian-репозитория и lookup-индекс
-//! (сторона чтения фичи `apt install <name>`).
-//!
-//! Бинарный Debian-репозиторий отдаёт текстовый файл `Packages`: одна *станза* на
-//! пакет в RFC822-подобном формате — строки `Key: value`, *continuation*-строка
-//! начинается с пробела (или таба) и продолжает значение предыдущего поля, а
-//! пустая строка разделяет станзы. Модуль превращает этот байтовый буфер в
-//! запрашиваемый [`PackageIndex`].
-//!
-//! Всё здесь — только `core` + `alloc`, без железа, глобалов и сети, так что один
-//! и тот же исходник собирается и в ядро (`crate::pkg::apt_index`), и в `host-tests`
-//! через `#[path]`-include, позволяя unit/property-тестам P30 гонять его на хосте
-//! (R11.6).
-//!
 //! Парсер намеренно **устойчив и panic-free**: терпит CRLF или LF, continuation-
-//! строки, отсутствующие необязательные поля (`Depends`/`Provides` пусты, `Size` 0)
-//! и неизвестные ключи (игнорируются). Вход декодируется UTF-8-lossy, так что
-//! битые байты никогда не паникуют. Станза без ключа `Package` пропускается.
 #![allow(dead_code)]
 
 use alloc::string::{String, ToString};
@@ -23,20 +7,8 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 
 /// A range into a byte arena. Resolving it yields `&arena[off..off+len]`, which
-/// is always valid UTF-8 because only valid UTF-8 is ever interned (the
-/// `Packages` parser decodes its input UTF-8-lossily upstream, so every string
-/// handed to [`Arena::intern`] is already well-formed).
-///
 /// # Invariants
-///
-/// - **`u32` offsets are sufficient.** The full Debian `main`/`amd64` arena is on
-///   the order of tens of MiB — far below the `u32::MAX` (4 GiB) addressable
-///   range, and well under the project's 128 MiB index-footprint ceiling. The
-///   streaming pipeline caps the decompressed index long before an arena could
 ///   approach 4 GiB, so `off`/`len` never overflow in practice.
-/// - **Only valid UTF-8 is ever interned**, so [`Arena::resolve`] is total: it
-///   decodes defensively with `from_utf8(...).unwrap_or("")` and therefore never
-///   panics, even on the impossible malformed case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StrRef {
     /// Byte offset of the string's first byte within the arena.
@@ -47,21 +19,10 @@ pub struct StrRef {
 
 impl StrRef {
     /// The canonical empty string: an absent/optional field. Independent of arena
-    /// contents — `{ off: 0, len: 0 }` always resolves to `""` because its length
-    /// is zero.
     pub const EMPTY: StrRef = StrRef { off: 0, len: 0 };
 }
 
 /// A growable byte arena: a single `Vec<u8>` into which every package string is
-/// appended exactly once and referenced thereafter by a small [`StrRef`]
-/// `{ off, len }` range. This replaces hundreds of thousands of per-field
-/// `String` allocations with a handful of arena growths, so allocation work is
-/// linear and the first-fit allocator's free-list walk does not degrade.
-///
-/// Tasks 2.1/3.2 embed this primitive into `PackageIndex` / `PackageIndexBuilder`;
-/// it is introduced here standalone so it compiles and is unit-usable now. It is
-/// pure `core` + `alloc` (no kernel deps), so it stays host-includable like the
-/// rest of this module.
 #[derive(Clone, Debug, Default)]
 pub struct Arena {
     bytes: Vec<u8>,
@@ -84,13 +45,7 @@ impl Arena {
     }
 
     /// Intern `s`: append its bytes to the arena and return the [`StrRef`] range
-    /// that addresses them. The empty string is interned as [`StrRef::EMPTY`]
-    /// without growing the arena (an empty range needs no backing bytes).
-    ///
-    /// # Panics
-    ///
     /// Does not panic under the documented invariants (the arena stays far below
-    /// 4 GiB), so the `off`/`len` `u32` casts never truncate.
     pub fn intern(&mut self, s: &str) -> StrRef {
         if s.is_empty() {
             return StrRef::EMPTY;
@@ -102,8 +57,6 @@ impl Arena {
     }
 
     /// Resolve a [`StrRef`] back to its `&str`. Total and panic-free: an
-    /// out-of-bounds range or (impossible) invalid UTF-8 resolves to `""` rather
-    /// than panicking, so lookups over a built index can never fault.
     pub fn resolve(&self, r: StrRef) -> &str {
         let start = r.off as usize;
         let end = start.saturating_add(r.len as usize);
@@ -115,14 +68,9 @@ impl Arena {
 }
 
 /// One AND-group of a dependency expression. Within a group the alternatives are
-/// OR-ed (the `|` operator in a `Depends` field); satisfying any one alternative
-/// satisfies the whole group. Each alternative here is a *bare* package name —
-/// the version constraint (`(...)`) and any arch qualifier (`:any`/`:native`)
-/// have been stripped by [`parse_depends`].
 #[derive(Clone, Debug)]
 pub struct DepGroup {
     /// Bare package names, OR-ed together. Never empty for a group produced by
-    /// [`parse_depends`] (empty groups are dropped).
     pub alts: Vec<String>,
 }
 
@@ -138,25 +86,17 @@ pub struct PkgRecord {
     /// `Filename:` — pool-relative path to the `.deb` (empty if absent).
     pub filename: String,
     /// Merged `Pre-Depends:` then `Depends:` AND-groups, in that order. See the
-    /// module docs: pre-depends are folded into `depends` since the resolver
-    /// treats them identically (it ignores ordering *within* a package's deps).
     pub depends: Vec<DepGroup>,
     /// `Provides:` — virtual package names this package provides (bare names).
     pub provides: Vec<String>,
     /// `Size:` — download size in bytes (0 if absent or unparseable).
     pub size: u64,
     /// `SHA256:` — the `.deb` digest the *signed* index declares, or `None` if
-    /// the field is absent or not 64 hex characters. `apt install` refuses a
-    /// package without one: the digest is the only link from the signed
-    /// `Packages` metadata to the payload it is about to unpack.
     pub sha256: Option<[u8; 32]>,
 }
 
 /// Parse a 64-hex-character `SHA256:` field value into its 32 octets.
-///
-/// `None` for anything else (absent, wrong length, non-hex): the caller then has
 /// no digest to verify against and must refuse the package rather than treat an
-/// absent digest as "nothing to check".
 fn parse_sha256_hex(value: &str) -> Option<[u8; 32]> {
     let bytes = value.as_bytes();
     if bytes.len() != 64 {
@@ -172,11 +112,6 @@ fn parse_sha256_hex(value: &str) -> Option<[u8; 32]> {
 }
 
 /// Strip a single dependency atom down to its bare package name by removing any
-/// version constraint `(...)` and any `:qualifier` (e.g. `:any`, `:native`),
-/// then trimming surrounding whitespace.
-///
-/// Examples: `libc6 (>= 2.34)` -> `libc6`; `libfoo:any` -> `libfoo`;
-/// `zlib1g (>= 1:1.2)` -> `zlib1g`.
 fn strip_atom(atom: &str) -> &str {
     // Cut everything from the first '(' (version constraint).
     let no_constraint = match atom.find('(') {
@@ -193,9 +128,6 @@ fn strip_atom(atom: &str) -> &str {
 }
 
 /// Parse a `Depends:`/`Pre-Depends:` field value into AND-groups of OR-ed bare
-/// names. Splits on `,` (AND), then `|` (OR), strips `(...)` constraints and
-/// `:qualifier` arch tags, trims whitespace, and drops empty atoms and empty
-/// groups. An empty/whitespace value yields an empty `Vec`.
 pub fn parse_depends(value: &str) -> Vec<DepGroup> {
     let mut groups = Vec::new();
     for and_part in value.split(',') {
@@ -214,7 +146,6 @@ pub fn parse_depends(value: &str) -> Vec<DepGroup> {
 }
 
 /// Parse a `Provides:` field value into bare virtual package names. Commas
-/// separate provided names; version constraints and qualifiers are stripped.
 fn parse_provides(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in value.split(',') {
@@ -227,10 +158,6 @@ fn parse_provides(value: &str) -> Vec<String> {
 }
 
 /// Which known field the parser's last `Key:` line selected. Continuation lines
-/// are routed back to that field's slot. [`CurField::None`] marks either "no key
-/// seen yet" or "last key was unknown" — in both cases continuation lines are
-/// ignored (an unknown key's continuations were appended to a field nothing ever
-/// reads, so dropping them is observably identical).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CurField {
     None,
@@ -246,20 +173,6 @@ enum CurField {
 }
 
 /// Internal accumulator for a stanza being built line-by-line.
-///
-/// This replaces the old `BTreeMap<String, String>` + per-`Key:` `String`
-/// allocations with one reusable `String` slot per field the parser actually
-/// reads. The slots are *cleared* (not reallocated) between stanzas via
-/// [`clear`](Self::clear), so the per-stanza heap churn that degraded the kernel
-/// allocator (tens of thousands of small alloc/free per index) is eliminated: the
-/// nine slot allocations are reused across every stanza in the file.
-///
-/// Parse semantics are byte-for-byte identical to the old map-backed builder:
-/// only the nine keys below are read by `build_record`/`StanzaView`, a repeated
-/// key overwrites (last-wins, matching `BTreeMap::insert`), an unknown key still
-/// marks the stanza non-empty (matching the old `fields.is_empty()` flipping to
-/// false on the first inserted key, known or not), and continuation lines join
-/// with a single space.
 #[derive(Default)]
 struct StanzaBuilder {
     package: String,
@@ -272,10 +185,8 @@ struct StanzaBuilder {
     size: String,
     sha256: String,
     /// Which known field the last `Key:` line selected (for continuation lines);
-    /// [`CurField::None`] for an unknown key (its continuations are ignored).
     cur: CurField,
     /// Whether any key line (known or unknown) set a field this stanza. Drives
-    /// [`is_empty`](Self::is_empty), mirroring the old `fields.is_empty()`.
     any: bool,
 }
 
@@ -291,8 +202,6 @@ impl StanzaBuilder {
     }
 
     /// Clear every slot for reuse on the next stanza. `String::clear` retains the
-    /// backing capacity — this capacity reuse is the entire point of the rework:
-    /// no per-stanza allocation/free of the field strings.
     fn clear(&mut self) {
         self.package.clear();
         self.version.clear();
@@ -312,9 +221,6 @@ impl StanzaBuilder {
     }
 
     /// True if this stanza carries a non-empty `Package` key. Mirrors the guard
-    /// in [`build_record`](Self::build_record)/[`PkgRecord`] emission: a stanza
-    /// without a `Package` is skipped, so the streaming view sink uses this to
-    /// decide whether to emit a [`StanzaView`] at all.
     fn has_package(&self) -> bool {
         !self.package.trim().is_empty()
     }
@@ -354,7 +260,6 @@ impl StanzaBuilder {
     /// Feed one logical line (already stripped of its trailing `\r`/`\n`).
     fn feed(&mut self, line: &str) {
         // Continuation line: starts with a space or tab. Append to the current
-        // field's value (with a single joining space), if any.
         if line.starts_with(' ') || line.starts_with('\t') {
             let cont = line.trim();
             if let Some(v) = self.slot_mut(self.cur) {
@@ -375,7 +280,6 @@ impl StanzaBuilder {
             let value = line[colon + 1..].trim();
             if !key.is_empty() {
                 // Any non-empty key (known or unknown) makes the stanza non-empty,
-                // matching the old `BTreeMap` insert flipping `fields.is_empty()`.
                 self.any = true;
                 let field = Self::classify(key);
                 self.cur = field;
@@ -385,16 +289,12 @@ impl StanzaBuilder {
                     slot.push_str(value);
                 }
                 // Unknown key: `cur` is now `None`, so its continuations are
-                // ignored (the old code appended them to an unread field).
             }
         }
         // Lines without a colon and not a continuation are ignored.
     }
 
     /// Build a [`PkgRecord`] from the accumulated fields by borrowing `self`, or
-    /// `None` if the stanza has no `Package`. Borrowing (rather than consuming)
-    /// lets the same accumulated stanza back either the owned `PkgRecord`
-    /// collector path or a borrowed [`StanzaView`] without being torn down first.
     fn build_record(&self) -> Option<PkgRecord> {
         let package = self.package.trim().to_string();
         if package.is_empty() {
@@ -437,14 +337,6 @@ impl StanzaBuilder {
 }
 
 /// One AND-group within a borrowed [`StanzaView`], yielding its OR-ed bare
-/// package names without allocating. Backed by the raw `Depends`/`Pre-Depends`
-/// field text held in the parser's transient stanza buffers; valid only for the
-/// duration of the [`RecordSink::emit`] call that produced the view.
-///
-/// `and_part` is one comma-delimited slice of the original field value (one
-/// AND-group). [`alts`](Self::alts) lazily splits it on `|` and strips each atom
-/// down to its bare name, exactly as [`parse_depends`] does — but yielding `&str`
-/// slices instead of building a `Vec<String>`.
 pub struct DepGroupView<'a> {
     /// One AND-group's raw text (between two `,`), borrowed from the field value.
     and_part: &'a str,
@@ -452,7 +344,6 @@ pub struct DepGroupView<'a> {
 
 impl<'a> DepGroupView<'a> {
     /// Lazily yield the bare OR-alternative names of this group. Empty atoms are
-    /// dropped, matching [`parse_depends`].
     pub fn alts(&self) -> impl Iterator<Item = &'a str> {
         self.and_part
             .split('|')
@@ -461,32 +352,20 @@ impl<'a> DepGroupView<'a> {
     }
 
     /// True if the group has no non-empty alternative (so it should be dropped,
-    /// mirroring [`parse_depends`] discarding empty groups).
     fn is_empty(&self) -> bool {
         self.alts().next().is_none()
     }
 }
 
 /// A borrowed, allocation-free view of one completed `Packages` stanza, handed to
-/// a [`RecordSink`] as the [`StanzaParser`] finishes each stanza.
-///
-/// All accessors return `&str` slices (or lazy iterators of `&str`) that borrow
-/// directly from the parser's transient per-stanza buffers, so no owned
-/// `String`/`Vec` is materialized on this path — the [`PackageIndexBuilder`] sink
-/// interns straight from these borrows into its arena. The view is valid **only**
-/// for the duration of the [`RecordSink::emit`] call; the parser reuses/clears the
-/// backing buffers immediately afterwards.
 pub struct StanzaView<'a> {
     builder: &'a StanzaBuilder,
 }
 
 impl<'a> StanzaView<'a> {
     /// Resolve a field to its trimmed value, or `""` if absent. Mirrors the
-    /// trimming [`StanzaBuilder::build_record`] applies, but borrows instead of
-    /// allocating.
     fn field(&self, key: &str) -> &'a str {
         // `self.builder` is a `&'a StanzaBuilder`, so the borrow handed back lives
-        // for `'a` (the stanza's transient lifetime), not merely for `&self`.
         let builder: &'a StanzaBuilder = self.builder;
         let slot = match StanzaBuilder::classify(key) {
             CurField::Package => &builder.package,
@@ -530,15 +409,11 @@ impl<'a> StanzaView<'a> {
     }
 
     /// `SHA256:` — the declared `.deb` digest, or `None` if absent/malformed.
-    /// Matching [`build_record`], a repeated key is last-wins (the parser's slot
-    /// was overwritten).
     pub fn sha256(&self) -> Option<[u8; 32]> {
         parse_sha256_hex(self.field("SHA256"))
     }
 
     /// Yield the merged `Pre-Depends:` then `Depends:` AND-groups (in that order,
-    /// matching [`build_record`]), each as a [`DepGroupView`] over borrowed text.
-    /// Empty groups are dropped, exactly as [`parse_depends`] does.
     pub fn depends(&self) -> impl Iterator<Item = DepGroupView<'a>> {
         let pre = self.field("Pre-Depends");
         let dep = self.field("Depends");
@@ -558,28 +433,17 @@ impl<'a> StanzaView<'a> {
 }
 
 /// A sink that receives each completed stanza as a borrowed [`StanzaView`]. The
-/// streaming [`StanzaParser`] drives a sink via
-/// [`push_view`](StanzaParser::push_view)/[`finish_view`](StanzaParser::finish_view),
-/// interning directly from the view with no transient owned record.
-/// [`PackageIndexBuilder`] is the production implementation (it interns into its
-/// arena); the owned `Vec<PkgRecord>` path keeps using the original
-/// [`push`](StanzaParser::push)/[`finish`](StanzaParser::finish) methods.
 pub trait RecordSink {
     /// Consume one completed stanza. The `view` borrows the parser's transient
-    /// buffers and is valid only for the duration of this call.
     fn emit(&mut self, view: &StanzaView<'_>);
 }
 
 /// What to do with a completed [`StanzaBuilder`] when the parser flushes a stanza.
-/// This private seam lets the byte-exact chunk-splitting logic in
-/// [`StanzaParser`] be written once and reused by both the owned `PkgRecord`
-/// collector path and the borrowed [`StanzaView`]/[`RecordSink`] path.
 trait StanzaConsumer {
     fn consume(&mut self, builder: &StanzaBuilder);
 }
 
 /// Adapts a `FnMut(PkgRecord)` emitter into a [`StanzaConsumer`] (the original
-/// owned-record path; preserves [`parse_packages`] behavior verbatim).
 struct OwnedSink<'f, F: FnMut(PkgRecord)> {
     emit: &'f mut F,
 }
@@ -593,8 +457,6 @@ impl<F: FnMut(PkgRecord)> StanzaConsumer for OwnedSink<'_, F> {
 }
 
 /// Adapts a [`RecordSink`] into a [`StanzaConsumer`] (the borrowed-view path).
-/// Skips stanzas with no `Package`, matching the owned path's
-/// [`StanzaBuilder::build_record`] `None` case.
 struct ViewSink<'s, S: RecordSink> {
     sink: &'s mut S,
 }
@@ -609,27 +471,6 @@ impl<S: RecordSink> StanzaConsumer for ViewSink<'_, S> {
 }
 
 /// An **incremental**, streaming `Packages` stanza parser.
-///
-/// This is the bounded-memory core of the apt-index pipeline (the fix for
-/// `apt update` overrunning the heap): rather than decompressing the whole
-/// `Packages` file into one giant `Vec` and parsing that buffer, the caller
-/// decompresses the body in fixed-size chunks and feeds each chunk to
-/// [`push`](Self::push). The parser keeps only a small **carry buffer** holding
-/// the bytes of the current partial line, plus the [`StanzaBuilder`] for the
-/// stanza in flight; it emits one [`PkgRecord`] per completed stanza through the
-/// caller's `emit` closure and drops nothing else. Resident memory is therefore
-/// `O(longest line)` + `O(one stanza)` regardless of the total index size — the
-/// decompressed chunks are consumed and discarded as they arrive.
-///
-/// The byte-exact semantics match the whole-buffer [`parse_packages`]: lines are
-/// split on `\n` (`0x0A`), a single trailing `\r` is stripped (CRLF tolerance),
-/// each line is decoded UTF-8-lossily, a blank line flushes the current stanza,
-/// and a stanza without a `Package` key is skipped. Splitting on the `0x0A` byte
-/// *before* the lossy UTF-8 decode is equivalent to decoding the whole buffer and
-/// splitting on the `'\n'` char, because `0x0A` can never be part of a multi-byte
-/// UTF-8 sequence (continuation bytes are `0x80..=0xBF`), so a malformed sequence
-/// never straddles a line boundary. This equivalence is what the P33 property
-/// test pins down across arbitrary chunk splits.
 pub struct StanzaParser {
     /// Bytes of the current line not yet terminated by a `\n`.
     carry: Vec<u8>,
@@ -653,39 +494,30 @@ impl StanzaParser {
     }
 
     /// Feed one decompressed chunk. Every line completed by a `\n` within
-    /// `bytes` (joined with any carried prefix) is parsed immediately; trailing
-    /// bytes after the last `\n` are carried for the next [`push`](Self::push) or
-    /// [`finish`](Self::finish). Each completed stanza is delivered through `emit`.
     pub fn push(&mut self, bytes: &[u8], emit: &mut impl FnMut(PkgRecord)) {
         let mut consumer = OwnedSink { emit };
         self.push_with(bytes, &mut consumer);
     }
 
     /// Flush any trailing partial line and the final unterminated stanza. Mirrors
-    /// the whole-buffer parser's handling of a file not ending in a blank line.
     pub fn finish(self, emit: &mut impl FnMut(PkgRecord)) {
         let mut consumer = OwnedSink { emit };
         self.finish_with(&mut consumer);
     }
 
     /// Streaming/borrowed-view counterpart of [`push`](Self::push): every
-    /// completed stanza is delivered to `sink` as a borrowed [`StanzaView`]
-    /// (no owned `PkgRecord` is materialized). The byte-exact chunk semantics are
-    /// identical — both paths share [`push_with`](Self::push_with).
     pub fn push_view<S: RecordSink>(&mut self, bytes: &[u8], sink: &mut S) {
         let mut consumer = ViewSink { sink };
         self.push_with(bytes, &mut consumer);
     }
 
     /// Streaming/borrowed-view counterpart of [`finish`](Self::finish): flushes
-    /// the trailing partial line and final stanza to `sink` as a [`StanzaView`].
     pub fn finish_view<S: RecordSink>(self, sink: &mut S) {
         let mut consumer = ViewSink { sink };
         self.finish_with(&mut consumer);
     }
 
     /// The shared, byte-exact chunk-splitting core. Generic over the
-    /// [`StanzaConsumer`] so the owned and borrowed-view paths cannot drift apart.
     fn push_with<C: StanzaConsumer>(&mut self, bytes: &[u8], consumer: &mut C) {
         let mut start = 0;
         let mut i = 0;
@@ -720,8 +552,6 @@ impl StanzaParser {
     }
 
     /// Parse one logical line (the bytes between two `\n`, exclusive). Strips a
-    /// trailing `\r`, decodes UTF-8-lossily, then either flushes the stanza on a
-    /// blank line or feeds the line into the [`StanzaBuilder`].
     fn process_line<C: StanzaConsumer>(&mut self, raw_line: &[u8], consumer: &mut C) {
         // Strip a single trailing '\r' to tolerate CRLF.
         let line_bytes = match raw_line.last() {
@@ -746,16 +576,6 @@ impl StanzaParser {
 
 /// Parse a whole `Packages` byte buffer into the list of records it contains, in
 /// file order. Robust and panic-free: handles CRLF or LF, continuation lines,
-/// missing optional fields, and unknown keys; decodes UTF-8 lossily. Stanzas
-/// without a `Package` key are skipped.
-///
-/// This is now a thin convenience wrapper over the streaming [`StanzaParser`]:
-/// it pushes the entire buffer in one chunk and collects the emitted records, so
-/// the whole-buffer and the chunked/streaming paths share one parser
-/// implementation (and cannot drift apart). The kernel's `apt update` uses
-/// [`StanzaParser`] directly to avoid ever holding the full decompressed index
-/// resident; callers that already have the bytes in RAM (host tests, small
-/// fixtures) keep using this.
 pub fn parse_packages(text: &[u8]) -> Vec<PkgRecord> {
     let mut records = Vec::new();
     let mut parser = StanzaParser::new();
@@ -765,11 +585,6 @@ pub fn parse_packages(text: &[u8]) -> Vec<PkgRecord> {
 }
 
 /// A single package record stored in the compact arena representation. Every
-/// field is fixed-size — strings are [`StrRef`] ranges into the index's byte
-/// arena, dependency groups and provides names are ranges into the index's
-/// `dep_groups`/`prov_refs` side tables — so a `Vec<PkgRecordC>` is one
-/// contiguous heap block rather than 60k × several `String`/`Vec` allocations
-/// (the whole reason for the arena rework; see the module/design docs).
 #[derive(Clone, Copy, Debug)]
 pub struct PkgRecordC {
     /// `Package:` — the package name (interned; required).
@@ -795,8 +610,6 @@ pub struct PkgRecordC {
 }
 
 /// One AND-group of a dependency expression in the compact representation: a
-/// `[alt_start, alt_start + alt_len)` range into the index's `dep_alts` table,
-/// whose entries are the OR-ed alternative names (interned [`StrRef`]s).
 #[derive(Clone, Copy, Debug)]
 pub struct DepGroupC {
     /// Start index of this group's alternatives within `dep_alts`.
@@ -806,8 +619,6 @@ pub struct DepGroupC {
 }
 
 /// A sorted `prov_sorted` entry: a provided (virtual) name and the record index
-/// of the package that provides it. Only names **not** shadowed by a real
-/// package are kept, and the first provider (lowest record index) wins.
 #[derive(Clone, Copy, Debug)]
 pub struct ProvEntry {
     /// The provided (virtual) name, interned into the arena.
@@ -817,25 +628,6 @@ pub struct ProvEntry {
 }
 
 /// A queryable index over a set of packages, stored in the **compact arena
-/// representation**: one growable byte [`arena`](PackageIndex::arena) holds every
-/// package string, and records / lookup tables hold only [`StrRef`] ranges and
-/// small integers. This replaces the old `Vec<PkgRecord>` + two
-/// `BTreeMap<String, usize>` design (hundreds of thousands of small allocations
-/// at full-index scale) with a handful of contiguous `Vec`s.
-///
-/// The lookup tables are integer/range-keyed and binary-searched by comparing the
-/// query `&str` against arena-resolved names, so no per-key `String` is
-/// allocated:
-///
-/// - `name_sorted` — record indices sorted by their arena-resolved `Package`
-///   name; on a duplicate-name run the largest index sorts last, so [`get`] can
-///   return the last record for a name (matching the old `BTreeMap`
-///   insert-overwrite "last-wins" semantics).
-/// - `prov_sorted` — [`ProvEntry`]s sorted by arena-resolved provided name,
-///   holding only names **not** shadowed by a real package, first-provider-wins.
-///
-/// Real names take precedence in [`get_provider`]: a virtual name is only
-/// resolved if no real package owns it.
 pub struct PackageIndex {
     /// All interned strings, concatenated. [`StrRef`]s address slices of this.
     arena: Vec<u8>,
@@ -848,21 +640,13 @@ pub struct PackageIndex {
     /// Flattened `Provides:` names across all records.
     prov_refs: Vec<StrRef>,
     /// Record indices sorted by arena-resolved `Package` name; ties → larger
-    /// index last (last-wins on duplicate names).
     name_sorted: Vec<u32>,
     /// Provided-name → providing record, sorted by arena-resolved name; only
-    /// names not shadowed by a real package; first provider wins.
     prov_sorted: Vec<ProvEntry>,
 }
 
 impl PackageIndex {
     /// Build an index from parsed owned records (back-compat for the
-    /// `Vec<PkgRecord>` collector path and small-fixture callers). Interns the
-    /// owned records field-by-field into a [`PackageIndexBuilder`] and finishes
-    /// it, producing a query-equivalent compact index. On duplicate `Package`
-    /// names the last record wins; provides do not shadow a real package and the
-    /// first provider wins among virtuals — identical to the old `BTreeMap`
-    /// behavior.
     pub fn from_records(records: Vec<PkgRecord>) -> Self {
         let mut builder = PackageIndexBuilder::new();
         for rec in &records {
@@ -911,15 +695,11 @@ impl PackageIndex {
     }
 
     /// Build an index from a streaming [`PackageIndexBuilder`] (the kernel
-    /// `apt update` path). Equivalent to [`PackageIndexBuilder::finish`].
     pub fn from_builder(b: PackageIndexBuilder) -> Self {
         b.finish()
     }
 
     /// Deterministic resident footprint: the sum of every component buffer's
-    /// byte-length. This is the Resident_Index_Footprint accounting identity the
-    /// design pins against the 128 MiB ceiling — it depends only on the buffer
-    /// lengths, not allocator internals.
     pub fn footprint(&self) -> usize {
         self.arena.len()
             + self.records.len() * size_of::<PkgRecordC>()
@@ -931,8 +711,6 @@ impl PackageIndex {
     }
 
     /// Resolve a [`StrRef`] against this index's arena. Total and panic-free: an
-    /// out-of-bounds range or (impossible) invalid UTF-8 resolves to `""` rather
-    /// than panicking, mirroring [`Arena::resolve`].
     fn resolve(&self, r: StrRef) -> &str {
         let start = r.off as usize;
         let end = start.saturating_add(r.len as usize);
@@ -966,12 +744,8 @@ impl PackageIndex {
     }
 
     /// Look up a record by its real `Package` name. On a duplicate-name run the
-    /// last (largest record index) is returned, matching the old `BTreeMap`
-    /// "last record wins" behavior.
     pub fn get(&self, name: &str) -> Option<PkgRef<'_>> {
         // `name_sorted` is sorted by (resolved name, index) ascending, so the
-        // element just before the first name strictly greater than `name` is the
-        // largest-index record whose name is <= `name`.
         let ub = self
             .name_sorted
             .partition_point(|&ri| self.record_name(ri) <= name);
@@ -987,8 +761,6 @@ impl PackageIndex {
     }
 
     /// Iterate the package names held by the index, sorted and de-duplicated.
-    /// Equal names are contiguous in `name_sorted`, so runs are collapsed. Used
-    /// by `apt list` to enumerate available packages without exposing storage.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         let mut prev: Option<&str> = None;
         self.name_sorted.iter().filter_map(move |&ri| {
@@ -1003,9 +775,6 @@ impl PackageIndex {
     }
 
     /// Resolve `name` to a providing record: a real package of that name if one
-    /// exists, otherwise any package that `Provides:` that (virtual) name. Real
-    /// names take precedence (a virtual name is only consulted if no real package
-    /// owns it).
     pub fn get_provider(&self, name: &str) -> Option<PkgRef<'_>> {
         if let Some(r) = self.get(name) {
             return Some(r);
@@ -1025,15 +794,12 @@ impl PackageIndex {
     }
 
     /// True if `name` is satisfiable by the index — a real package or a provided
-    /// virtual name.
     pub fn contains(&self, name: &str) -> bool {
         self.get_provider(name).is_some()
     }
 }
 
 /// A borrowed, allocation-free view of one [`PkgRecordC`] in a [`PackageIndex`],
-/// resolving the record's [`StrRef`] fields against the index's arena on demand.
-/// This is the query-surface return type that replaces `&PkgRecord`.
 #[derive(Clone, Copy)]
 pub struct PkgRef<'a> {
     index: &'a PackageIndex,
@@ -1071,13 +837,11 @@ impl<'a> PkgRef<'a> {
     }
 
     /// `SHA256:` — the declared `.deb` digest, or `None` when the stanza carried
-    /// no usable digest (in which case `apt install` refuses the package).
     pub fn sha256(&self) -> Option<[u8; 32]> {
         self.rec.sha256
     }
 
     /// Iterate the record's merged `Pre-Depends:`-then-`Depends:` AND-groups,
-    /// each as a borrowed [`DepGroupRef`].
     pub fn depends(&self) -> impl Iterator<Item = DepGroupRef<'a>> {
         let idx: &'a PackageIndex = self.index;
         let start = self.rec.dep_group_start as usize;
@@ -1089,7 +853,6 @@ impl<'a> PkgRef<'a> {
 }
 
 /// A borrowed AND-group within a [`PkgRef`]: yields its OR-ed alternative names
-/// (interned [`StrRef`]s resolved against the index arena) without allocating.
 #[derive(Clone, Copy)]
 pub struct DepGroupRef<'a> {
     index: &'a PackageIndex,
@@ -1109,10 +872,6 @@ impl<'a> DepGroupRef<'a> {
 }
 
 /// A streaming builder that accumulates the compact arena representation as
-/// stanzas arrive, then sorts the lookup tables once in [`finish`](Self::finish).
-/// It is the production [`RecordSink`]-side target for the kernel `apt update`
-/// path: each [`StanzaView`] is interned straight into the arena with no
-/// transient owned [`PkgRecord`].
 #[derive(Clone, Debug, Default)]
 pub struct PackageIndexBuilder {
     arena: Vec<u8>,
@@ -1129,7 +888,6 @@ impl PackageIndexBuilder {
     }
 
     /// Number of package records accumulated so far. Used by the streaming
-    /// `apt update` path for progress logging by package count.
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -1140,7 +898,6 @@ impl PackageIndexBuilder {
     }
 
     /// Intern `s`: append its bytes to the arena and return the addressing
-    /// [`StrRef`]. The empty string is [`StrRef::EMPTY`] and does not grow the
     /// arena (same invariant as [`Arena::intern`]).
     fn intern(&mut self, s: &str) -> StrRef {
         if s.is_empty() {
@@ -1153,9 +910,6 @@ impl PackageIndexBuilder {
     }
 
     /// Intern one completed stanza (interns the fields, the dependency groups'
-    /// OR-alternatives, and the provides names), then push the assembled
-    /// [`PkgRecordC`]. Field semantics mirror [`StanzaBuilder::build_record`]
-    /// exactly — `view.depends()` already merges Pre-Depends-then-Depends.
     pub fn push_stanza(&mut self, view: &StanzaView<'_>) {
         let package = self.intern(view.package());
         let version = self.intern(view.version());
@@ -1201,15 +955,7 @@ impl PackageIndexBuilder {
     }
 
     /// Finish the build: sort the lookup tables and move every buffer into a
-    /// [`PackageIndex`].
-    ///
-    /// `name_sorted` is `0..records.len()` sorted by (arena-resolved `Package`
-    /// name, record index) ascending, so the largest index for a duplicated name
-    /// sorts last → [`PackageIndex::get`] returns it (last-wins, matching the old
-    /// `BTreeMap` insert-overwrite). `prov_sorted` keeps only provided names that
     /// are **not** a real package name (virtual must not shadow real), with the
-    /// first provider (lowest record index) winning among duplicates, sorted by
-    /// arena-resolved name.
     pub fn finish(self) -> PackageIndex {
         let PackageIndexBuilder {
             arena,
@@ -1245,7 +991,6 @@ impl PackageIndexBuilder {
         };
 
         // prov_sorted: collect provides not shadowed by a real package, then sort
-        // by (name, record) and keep the first provider (lowest index) per name.
         let mut prov_sorted: Vec<ProvEntry> = Vec::new();
         for (i, rec) in records.iter().enumerate() {
             let start = rec.prov_start as usize;
@@ -1281,8 +1026,6 @@ impl PackageIndexBuilder {
 }
 
 /// Drive the streaming [`StanzaParser`]'s borrowed-view path straight into the
-/// compact builder: each completed stanza is interned into the arena with no
-/// transient owned [`PkgRecord`]. This is the kernel `apt update` sink.
 impl RecordSink for PackageIndexBuilder {
     fn emit(&mut self, view: &StanzaView<'_>) {
         self.push_stanza(view);
@@ -1365,21 +1108,11 @@ mod arena_tests {
 // ───────────────────────── compact on-disk encoding (apt-fast W3) ─────────────────────────
 
 /// Magic at the start of the compact [`PackageIndex`] encoding.
-///
-/// The encoding is the payload of the persistent apt index cache: it serializes
-/// the five arena buffers ([`PackageIndex`]'s compact representation) so a second
-/// `apt update` against an unchanged signed `Release` can rebuild the index
-/// without downloading, decompressing or parsing `Packages`. It is versioned and
-/// strictly length-delimited; a byte that does not decode exactly is rejected and
-/// the caller falls back to the verified network path.
 pub const COMPACT_MAGIC: [u8; 8] = *b"PAGHIDX1";
 /// Version of the compact encoding. Bump on any layout change; older caches are
-/// rejected as "not this version" and simply re-downloaded.
 pub const COMPACT_VERSION: u32 = 1;
 
 /// The exact on-disk size of one encoded raw record:
-/// four [`StrRef`]s (4 × 8), `size` (8), the `SHA256:` presence byte (1), the
-/// optional digest (32) and four counters (4 × 4).
 const COMPACT_RECORD_LEN: usize = 4 * 8 + 8 + 1 + 32 + 4 * 4;
 /// The exact on-disk size of one encoded dependency group (`alt_start`+`alt_len`).
 const COMPACT_GROUP_LEN: usize = 8;
@@ -1387,8 +1120,6 @@ const COMPACT_GROUP_LEN: usize = 8;
 const COMPACT_STRREF_LEN: usize = 8;
 
 /// Sanity ceilings for the decoder. The cache file is bounded by the 64 MiB disk
-/// anyway, but these keep a corrupt length field from requesting an absurd
-/// allocation before the byte stream has been proven long enough.
 const COMPACT_MAX_ARENA: u32 = 256 * 1024 * 1024;
 const COMPACT_MAX_RECORDS: u32 = 4_000_000;
 const COMPACT_MAX_GROUPS: u32 = 16_000_000;
@@ -1452,12 +1183,6 @@ fn compact_strref_in_arena(r: StrRef, arena_len: u32) -> bool {
 
 impl PackageIndex {
     /// Serialize this index into the versioned compact encoding (see
-    /// [`COMPACT_MAGIC`]).
-    ///
-    /// The result is the exact inverse of [`PackageIndex::from_compact_bytes`]:
-    /// the five arena buffers are written verbatim with explicit lengths, so the
-    /// decoder does no parsing of package text — only bounds-checked copying and
-    /// the same one-time lookup-table sort [`PackageIndexBuilder::finish`] does.
     pub fn to_compact_bytes(&self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::with_capacity(
             self.arena.len()
@@ -1509,14 +1234,7 @@ impl PackageIndex {
     }
 
     /// Decode the compact encoding produced by [`PackageIndex::to_compact_bytes`].
-    ///
-    /// Strict: magic, version, every length, every [`StrRef`] range and every
     /// record's dependency/provides range must be consistent, and the stream must
-    /// end exactly at the end of the last table. Any deviation returns `None` —
-    /// the caller treats a cache as absent and uses the verified network path — so
-    /// corrupt or hostile bytes can never produce a partially-trusted index. Never
-    /// panics and never allocates more than a length that the remaining bytes can
-    /// actually back.
     pub fn from_compact_bytes(bytes: &[u8]) -> Option<PackageIndex> {
         let mut r = CompactReader::new(bytes);
         if r.take(COMPACT_MAGIC.len())? != COMPACT_MAGIC {
@@ -1537,7 +1255,6 @@ impl PackageIndex {
             return None;
         }
         // Every record is fixed-size: refuse a count the remaining bytes cannot
-        // possibly hold BEFORE reserving anything.
         if records_len as usize * COMPACT_RECORD_LEN > r.remaining() {
             return None;
         }
@@ -1611,15 +1328,11 @@ impl PackageIndex {
         }
 
         // The encoding is length-delimited: trailing bytes mean this is not the
-        // encoding we think it is.
         if r.remaining() != 0 {
             return None;
         }
 
         // Structural validation: every string range and every record range must
-        // lie inside the table it indexes. Without this a corrupt cache could make
-        // lookup slice out of bounds (the accessors are defensive, but an index
-        // that silently resolves to "" would be worse than a clean cache miss).
         for rec in records.iter() {
             for sref in [rec.package, rec.version, rec.arch, rec.filename] {
                 if !compact_strref_in_arena(sref, arena_len) {
@@ -1648,7 +1361,6 @@ impl PackageIndex {
         }
 
         // Rebuild through the same finish() the streaming/owned paths use, so the
-        // lookup tables are constructed by exactly one piece of code.
         Some(
             PackageIndexBuilder {
                 arena,

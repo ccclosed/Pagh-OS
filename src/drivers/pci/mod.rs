@@ -1,18 +1,4 @@
 // drivers/pci/mod.rs — доступ к legacy PCI configuration space и перечисление шины
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
-//
-// Реализует Component 1 дизайна networking-and-storage: обходит configuration
-// space через legacy I/O-порты 0xCF8 (CONFIG_ADDRESS) и 0xCFC (CONFIG_DATA),
-// находит присутствующие устройства и выставляет хелперы, используемые
-// `virtio-drivers` для attach (чтение/запись конфигурации, включение bus-master).
-// Virtio-устройства опознаются по PCI vendor id 0x1AF4; вызывающие фильтруют по
-// `vendor_id`.
-//
-// Перечисление выполняет только чистые чтения configuration space (vendor/device
-// id, class/subclass, header type). BAR size-probing намеренно НЕ выполняется:
-// `virtio-drivers` находит и мапит BAR устройства через свой PCI transport, так
-// что декодирование здесь давало неиспользуемые записи config space с побочными
-// эффектами.
 
 use alloc::vec::Vec;
 use x86_64::instructions::port::Port;
@@ -54,8 +40,6 @@ impl PciDevice {
 }
 
 /// Compose the 32-bit CONFIG_ADDRESS value for a (bus, device, function, offset)
-/// tuple. The enable bit (0x8000_0000) is always set, and the offset is aligned
-/// down to a dword boundary as the hardware requires.
 fn config_address(addr: PciAddress, offset: u8) -> u32 {
     0x8000_0000
         | ((addr.bus as u32) << 16)
@@ -95,13 +79,9 @@ pub fn config_write_u32(addr: PciAddress, offset: u8, value: u32) {
 }
 
 /// Enable a device for bus-mastering DMA. Sets bit 1 (memory space enable) and
-/// bit 2 (bus master enable) of the command register (offset 0x04) so the device
-/// can drive virtqueue DMA and respond to MMIO BAR accesses.
 pub fn enable_bus_master(addr: PciAddress) {
     let cmd = config_read_u32(addr, 0x04);
     // Command register is the low 16 bits; status is the high 16 bits and is
-    // mostly write-1-to-clear, so preserve it untouched by writing back the full
-    // dword with only the command bits modified.
     let new = cmd | (1 << 1) | (1 << 2);
     config_write_u32(addr, 0x04, new);
 }
@@ -132,8 +112,6 @@ fn header_type(addr: PciAddress) -> u8 {
 }
 
 /// Enumerate the entire PCI configuration space, returning every present
-/// function. Absent functions (vendor id 0xFFFF) are skipped, and non-
-/// multifunction devices only have function 0 probed.
 pub fn enumerate() -> Vec<PciDevice> {
     let mut out = Vec::new();
     for bus in 0u16..=255 {

@@ -1,5 +1,4 @@
 // vfs/elf.rs — загрузчик бинарей ELF64
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
 
 use alloc::vec::Vec;
 
@@ -8,9 +7,6 @@ use core::ptr;
 use x86_64::structures::paging::PageTableFlags;
 
 // Реэкспорт чистого host-тестируемого классификатора ELF и выбора bias для
-// static-PIE (R11.6). Они живут в соседнем модуле `elf_classify`, поэтому не
-// тянут зависимости ядра/пейджинга и включаются в `host-tests` через `#[path]`.
-// Эффектный `ElfLoader::load` их использует.
 #[allow(unused_imports)]
 pub use crate::vfs::elf_classify::{choose_bias, classify_elf, ElfKind, ElfVerdict};
 
@@ -45,14 +41,7 @@ pub struct Elf64ProgramHeader {
 }
 
 /// Читает заголовок ELF-файла из первых байт `data`.
-///
-/// `&[u8]` начинается с произвольного выравнивания, поэтому `&Elf64Header`
-/// поверх него — UB даже при корректной длине, а проверка выравнивания в debug-
-/// сборке превращает это UB в панику ядра. Копирование структуры по значению
-/// (`ptr::read_unaligned`) выравнивания не требует.
-///
 /// # Safety
-/// Вызывающий проверил `data.len() >= size_of::<Elf64Header>()`.
 unsafe fn read_elf_header(data: &[u8]) -> Elf64Header {
     // SAFETY: вызывающий гарантировал, что заголовок в границах;
     // `read_unaligned` принимает любое выравнивание.
@@ -60,14 +49,7 @@ unsafe fn read_elf_header(data: &[u8]) -> Elf64Header {
 }
 
 /// Читает один program header из байтов файла.
-///
-/// `ph_offset` управляется атакующим (`e_phoff` из файла), поэтому не
-/// обязательно выровнен под `Elf64ProgramHeader`. Копирование ниже выравнивания
-/// не требует.
-///
 /// # Safety
-/// Вызывающий проверил
-/// `ph_offset + size_of::<Elf64ProgramHeader>() <= data.len()`.
 unsafe fn read_program_header(data: &[u8], ph_offset: usize) -> Elf64ProgramHeader {
     // SAFETY: в границах по контракту вызывающего; `read_unaligned` принимает
     // любое выравнивание.
@@ -89,21 +71,9 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 
 /// Исключающая верхняя граница нижней половины канонического адресного
-/// пространства x86_64 (48-битный VA): валидные пользовательские адреса —
-/// `0 .. 0x0000_8000_0000_0000`. Всё выше — либо неканоническая дыра, либо
-/// верхняя половина ядра; маппинг такого адреса заалиасил бы пространство ядра
-/// или запаниковал бы в `VirtAddr::new` (она отвергает неканонические адреса).
-/// Отвергаем их на валидации, чтобы битый program header не дошёл до цикла
-/// маппинга.
 const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000;
 
 /// Один замапленный `PT_LOAD`-сегмент, округлённый по страницам, — как нужно
-/// `/proc/self/maps`.
-///
-/// `prot` хранит сырые ELF `p_flags` (`PF_R`/`PF_W`/`PF_X`); procfs-слой
-/// переводит их в Linux `PROT_*` при рендере строки. `file_offset` — `p_offset`
-/// сегмента, округлённый вниз до границы страницы (Linux показывает
-/// выровненный по странице file offset маппинга).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadSegment {
     pub start: u64,
@@ -113,46 +83,28 @@ pub struct LoadSegment {
 }
 
 /// Выход загрузчика для успешно замапленного Linux ELF-образа.
-///
-/// Кроме точки входа и пользовательского PML4, которые использует нативный путь
-/// pagh, здесь лежат данные, нужные `Stack_Initializer` для Linux-совместимого
-/// auxiliary vector (`AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_ENTRY`) и для начального
-/// program break процесса (R6.4).
 pub struct ElfProcess {
     /// Точка входа, уже скорректированная `load_bias` для `ET_DYN` (R5.2).
     pub entry: u64,
     /// Физический адрес свежесозданного пользовательского PML4.
     pub pml4_phys: u64,
     /// Выровненный по странице load bias, применённый ко всем сегментам: `0`
-    /// для `ET_EXEC`, выбранное ядром значение для static-PIE `ET_DYN` (R5.1,
-    /// R5.2).
     pub load_bias: u64,
     /// `AT_PHDR`: виртуальный адрес таблицы program headers в памяти (с bias,
-    /// R6.4).
     pub phdr_vaddr: u64,
     /// `AT_PHENT`: размер записи program header (`e_phentsize`).
     pub phent: u16,
     /// `AT_PHNUM`: число program headers (`e_phnum`).
     pub phnum: u16,
     /// Выровненный по странице верх наивысшего `PT_LOAD` (+bias); начальный
-    /// heap break.
     pub initial_brk: u64,
     /// Замапленные `PT_LOAD`-сегменты в порядке program headers. Потребляются
-    /// `/proc/self/maps`; пусто у образов без `PT_LOAD`.
     pub segments: Vec<LoadSegment>,
 }
 
 pub struct ElfLoader;
 
 /// Кадры, замапленные одним проходом загрузчика, в порядке маппинга — для
-/// отката при ошибке.
-///
-/// Загрузчик мапит образ постранично через `vmm::map`; guard делает откат
-/// безусловным при *любом* возврате, включая добавленные позже. Порядок важен:
-/// сначала unmap виртуальной страницы, затем возврат кадра в PMM, чтобы живая PTE
-/// никогда не указывала на память, которую аллокатор может выдать снова.
-/// Пользовательский PML4 и промежуточные таблицы страниц `vmm::map` **не**
-/// освобождаются — teardown-API у VMM нет (то же на выходе процесса), — поэтому
 /// guard владеет *data*-кадрами; это осознанное ограничение.
 pub(crate) struct MappedFrames {
     entries: Vec<(u64, u64)>,
@@ -166,11 +118,6 @@ impl MappedFrames {
     }
 
     /// Мапит `frame` по `addr`. При ошибке кадр возвращается сразу (он не был
-    /// замаплен), а всё замапленное до него освобождает [`Drop`].
-    ///
-    /// `pub(crate)` вместе с самим типом: in-QEMU регрессия
-    /// (`elf::failed map rolls back …`) гоняет guard на настоящих кадрах — только
-    /// так поздний отказ проверяется детерминированно.
     pub(crate) fn map(
         &mut self,
         frame: u64,
@@ -231,11 +178,6 @@ impl ElfLoader {
         }
 
         // Валидируем таблицу program headers и каждый PT_LOAD overflow-safe
-        // арифметикой *до* аллокации пользовательского PML4 и любого маппинга.
-        // Так любой отказ битому бинарю возвращает Err, не трогая память, и —
-        // что важно — цикл маппинга позже не выйдет за границы, не скопирует за
-        // вход и не подсунет неканонический адрес в `VirtAddr::new` (это была бы
-        // паника).
         Self::validate_program_headers(data, header)?;
 
         crate::debug!(
@@ -247,16 +189,6 @@ impl ElfLoader {
         let pml4_phys = vmm::new_user_pml4().map_err(|_| "ELF: failed to create PML4")?;
 
         // Мапим PT_LOAD В свежий пользовательский PML4. `vmm::map`/
-        // `virt_to_phys` работают с *активным* CR3, поэтому на время цикла
-        // сегментов ставим пользовательский PML4, затем восстанавливаем CR3
-        // ядра. Верхняя половина ядра (код, стек, куча, битмап PMM и HHDM,
-        // используемый для копирования данных) была клонирована в
-        // пользовательский PML4 внутри `new_user_pml4`, так что ядро продолжает
-        // работать при переключённом CR3.
-        //
-        // Вызывающий (`create_user_process`) запускает это с выключенными
-        // прерываниями, поэтому тик таймера не увидит временно установленный
-        // пользовательский CR3.
         let kernel_cr3 = vmm::current_pml4_phys();
         // SAFETY: `pml4_phys` — валидный PML4, содержащий верхнюю половину ядра.
         unsafe {
@@ -276,47 +208,22 @@ impl ElfLoader {
             entry: header.e_entry,
             pml4_phys,
             // Нативный путь pagh грузит только абсолютные ET_EXEC, поэтому bias
-            // здесь всегда 0, а адреса entry/phdr абсолютные.
             load_bias: 0,
             phdr_vaddr: Self::compute_phdr_vaddr(data, header, 0),
             phent: header.e_phentsize,
             phnum: header.e_phnum,
             initial_brk: brk,
             // У нативного пути нет потребителя maps; сегменты собираются только
-            // для Linux-образов (`load_linux`).
             segments: Vec::new(),
         })
     }
 
     /// Грузит статически слинкованный Linux `ET_EXEC` или static-PIE `ET_DYN` и
-    /// отдаёт выход загрузчика, нужный `Stack_Initializer` для auxv
-    /// (R5.1/R5.2/R5.3/R5.4/R5.7/R5.8/R7.6/R11.3/R12.1).
-    ///
-    /// Это *аддитивный* сосед [`ElfLoader::load`]: нативный путь остаётся
-    /// ограничен абсолютными `ET_EXEC` (его используют `create_user_process` /
-    /// `spawn_test_user_process`), а этот дополнительно принимает static-PIE
-    /// `ET_DYN` через чистый классификатор [`classify_elf`]/[`choose_bias`] и
-    /// возвращает полный [`ElfProcess`] с заполненными `load_bias`,
-    /// `phdr_vaddr`, `phent`, `phnum` и `initial_brk`.
-    ///
-    /// Шаги:
-    ///   1. [`classify_elf`] — при [`ElfVerdict::Reject`] одна диагностика с
-    ///      причиной + идентификатором бинаря и `Err` **без** аллокации PML4 и
-    ///      маппинга (R5.3/R5.5/R5.6/R5.9/R11.3/R12.1).
-    ///   2. `ET_DYN` → [`choose_bias`] по `max(p_vaddr + p_memsz)`; `ET_EXEC` →
-    ///      bias `0` (R5.1/R5.2).
-    ///   3. Свежий пользовательский PML4; каждый `PT_LOAD` мапится по
-    ///      `p_vaddr + bias` с `PF_W`→WRITABLE, `!PF_X`→NO_EXECUTE, всегда
-    ///      `USER_ACCESSIBLE`; копируется ровно `p_filesz` байт, а
-    ///      `[p_filesz, p_memsz)` обнуляется (R5.4/R5.7/R5.8/R7.6).
-    ///   4. Вычисляются `phdr_vaddr`, `phent`, `phnum`, `initial_brk`.
     pub fn load_linux(data: &[u8]) -> Result<ElfProcess, &'static str> {
         // 1. Чистая классификация — отказ *до* касания памяти (R12.1).
         let kind = match classify_elf(data) {
             ElfVerdict::Reject(msg) => {
                 // Одна диагностика с причиной отказа + идентификатором бинаря
-                // (здесь есть только байтовый буфер, так что идентификатор —
-                // его длина). Severity — Error, R12.5.
                 crate::error!(
                     "Linux ELF loader: rejecting binary (id=<{}-byte image>): {}",
                     data.len(),
@@ -328,9 +235,6 @@ impl ElfLoader {
         };
 
         // `classify_elf` гарантирует, что буфер не меньше заголовка ELF64, имеет
-        // валидные magic / ELFCLASS64 / ELFDATA2LSB / EM_X86_64 и что каждый
-        // PT_LOAD в границах с округлённым по страницам (при нулевом bias)
-        // диапазоном ниже USER_ADDR_MAX. Значит, чтение заголовка в границах.
         // SAFETY: длину проверил `classify_elf`; из-за побайтного выравнивания
         // заголовок копируется, а не берётся по ссылке.
         let header_owned = unsafe { read_elf_header(data) };
@@ -360,9 +264,6 @@ impl ElfLoader {
         );
 
         // 3. Свежий пользовательский PML4, затем маппинг смещённых PT_LOAD. Как
-        // и в нативном пути, на время цикла ставим пользовательский CR3 (чтобы
-        // `vmm::map`/`virt_to_phys` работали с ним) и восстанавливаем CR3 ядра
-        // независимо от результата. Вызывающий идёт с выключенными прерываниями.
         let pml4_phys = vmm::new_user_pml4().map_err(|_| "ELF: failed to create PML4")?;
 
         let kernel_cr3 = vmm::current_pml4_phys();
@@ -404,7 +305,6 @@ impl ElfLoader {
     }
 
     /// Мапит образ ET_DYN PT_INTERP в существующее пользовательское адресное
-    /// пространство.
     pub fn map_interpreter(
         pml4_phys: u64,
         data: &[u8],
@@ -446,12 +346,7 @@ impl ElfLoader {
     }
 
     /// Максимум `p_vaddr + p_memsz` по всем `PT_LOAD` (наивысший несмещённый
-    /// виртуальный адрес образа) — вход [`choose_bias`] для static-PIE `ET_DYN`.
     /// Overflow-safe; `0`, если загружаемых сегментов нет.
-    ///
-    /// PRECONDITION: `classify_elf(data)` уже успешно отработал, поэтому таблица
-    /// phdr целиком в границах и каждая читаемая ниже структура program header
-    /// лежит внутри `data`.
     fn max_load_vaddr_end(data: &[u8], header: &Elf64Header) -> Result<u64, &'static str> {
         let phoff = header.e_phoff as usize;
         let phentsize = header.e_phentsize as usize;
@@ -481,17 +376,6 @@ impl ElfLoader {
     }
 
     /// Вычисляет `AT_PHDR`: виртуальный адрес таблицы program headers в памяти
-    /// после загрузки образа с `bias`.
-    ///
-    /// Стандартное соглашение SysV: заголовки замаплены в составе того
-    /// `PT_LOAD`, чей файловый диапазон `[p_offset, p_offset + p_filesz)`
-    /// покрывает `e_phoff`; для него таблица лежит по
-    /// `p_vaddr + bias + (e_phoff - p_offset)`. Если ни один сегмент явно не
-    /// покрывает `e_phoff` (редкость), откат к «заголовки в начале первого
-    /// `PT_LOAD`», то есть `first_load.p_vaddr + bias + e_phoff`, и наконец к
-    /// `bias + e_phoff`, если загружаемых сегментов нет вовсе.
-    ///
-    /// PRECONDITION: `classify_elf(data)` уже успешно отработал.
     fn compute_phdr_vaddr(data: &[u8], header: &Elf64Header, bias: u64) -> u64 {
         let phoff = header.e_phoff;
         let phentsize = header.e_phentsize as usize;
@@ -501,7 +385,6 @@ impl ElfLoader {
 
         for i in 0..phnum {
             // В границах: classify_elf проверил, что таблица phdr помещается в
-            // `data`.
             let ph_offset = table_off + i * phentsize;
             // SAFETY: границы гарантированы classify_elf. `ph_offset`
             // управляется атакующим, поэтому может быть не выровнен под
@@ -514,7 +397,6 @@ impl ElfLoader {
                 first_load_vaddr = Some(ph.p_vaddr);
             }
             // Покрывает ли файловый диапазон этого сегмента смещение таблицы
-            // phdr?
             let seg_file_end = ph.p_offset.saturating_add(ph.p_filesz);
             if ph.p_offset <= phoff && phoff < seg_file_end {
                 return ph
@@ -531,18 +413,7 @@ impl ElfLoader {
     }
 
     /// Мапит все `PT_LOAD` по `p_vaddr + bias` в **текущий активный** PML4
-    /// (вызывающий сначала ставит пользовательский PML4) и возвращает выровненный
-    /// по странице program break (округлённый верх наивысшего сегмента).
-    ///
-    /// Структурно совпадает с [`ElfLoader::map_segments`], но применяет load bias
-    /// (для static-PIE) к виртуальному адресу каждого сегмента. Флаги на
-    /// сегмент: `PF_W`→WRITABLE, `!PF_X`→NO_EXECUTE, всегда `USER_ACCESSIBLE`
-    /// (R5.4/R7.6). Копируется ровно `p_filesz` байт с `p_offset`, а
-    /// `[p_filesz, p_memsz)` обнуляется (R5.7/R5.8). Вся арифметика
     /// overflow-safe, смещённый диапазон защитно перепроверяется по
-    /// `USER_ADDR_MAX`.
-    ///
-    /// PRECONDITION: `classify_elf(data)` уже успешно отработал для этого образа.
     fn map_segments_biased(
         data: &[u8],
         header: &Elf64Header,
@@ -550,9 +421,6 @@ impl ElfLoader {
         segments: &mut Vec<LoadSegment>,
     ) -> Result<u64, &'static str> {
         // В отличие от нативного пути этот не проходит через
-        // `validate_program_headers` (смещённый vaddr-диапазон проверяется только
-        // при известном bias), поэтому граница eager-маппинга применяется здесь —
-        // до первой аллокации.
         if data.len() as u64 > Self::MAX_IMAGE_BYTES {
             return Err("ELF: image file too large for the loader");
         }
@@ -560,7 +428,6 @@ impl ElfLoader {
 
         let mut brk: u64 = 0;
         // Кадры, замапленные этим проходом; фиксируются только при полном
-        // успехе (см. `MappedFrames`). Один guard на весь образ: отказ в позднем
         // сегменте обязан освободить и ранние.
         let mut mapped = MappedFrames::new();
         let phoff = header.e_phoff as usize;
@@ -646,13 +513,10 @@ impl ElfLoader {
             while addr < page_end {
                 let frame = crate::memory::pmm::alloc_frame().ok_or("ELF: PMM OOM for LOAD")?;
                 // Страницы PT_LOAD — независимые кадры PMM, не физически
-                // непрерывная аллокация. Обнуляем каждый кадр через его HHDM-алиас.
                 unsafe {
                     ptr::write_bytes(vmm::phys_to_virt(frame) as *mut u8, 0, 4096);
                 }
                 // Каждый кадр регистрируется сразу после маппинга: любой поздний
-                // отказ (OOM, плохой перевод адреса, ошибка копирования)
-                // освобождает всё, а не оставляет страницы живыми.
                 mapped.map(frame, addr, flags)?;
                 addr += 4096;
             }
@@ -668,7 +532,6 @@ impl ElfLoader {
                 }
                 // Копируем постранично: кадры PMM под соседними виртуальными
                 // страницами не гарантированно физически непрерывны. Один HHDM
-                // memcpy на `file_sz` испортил бы постороннюю физическую память.
                 let mut copied: usize = 0;
                 while copied < file_sz {
                     let dst_vaddr = vaddr_start + copied as u64;
@@ -711,32 +574,15 @@ impl ElfLoader {
     }
 
     /// Наибольший суммарный `PT_LOAD p_memsz`, который может запросить один
-    /// образ (64 MiB).
-    ///
-    /// Каждая страница сегмента мапится **eagerly**, поэтому это жёсткая граница
-    /// того, сколько PMM может съесть один образ до любого другого отказа.
-    /// Реальный юзерленд этого ядра (`hello-pagh`, `ld.so`/`libc`, `python3`,
-    /// `nvim`) требует единицы MiB; 64 MiB дают запас и остаются 1/16 гостя
-    /// 1 GiB, которого бутит E2E-стенд.
     pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
     /// Валидирует таблицу program headers и все `PT_LOAD` только overflow-safe
-    /// арифметикой. `Ok(())`, если каждый сегмент в границах и адресуем, иначе
-    /// `Err` с первой найденной проблемой.
-    ///
-    /// Не делает ни аллокаций, ни маппинга: загрузчик отвергает битые бинари до
-    /// создания пользовательского PML4, а цикл маппинга в `map_segments` не может
-    /// паниковать или выйти за входной буфер.
-    ///
-    /// Образ с нулевым `e_phnum` принимается (мапить нечего); вызывающий всё
-    /// равно получает валидную точку входа и сам обрабатывает отказ запуска.
     fn validate_program_headers(data: &[u8], header: &Elf64Header) -> Result<(), &'static str> {
         // Сам файл не может быть больше описываемого образа: отказ до обхода.
         if data.len() as u64 > Self::MAX_IMAGE_BYTES {
             return Err("ELF: image file too large for the loader");
         }
         // Сумма загружаемых размеров с границей `MAX_IMAGE_BYTES` ниже — именно
-        // эта проверка не пускает подделанный `p_memsz` в цикл маппинга.
         let mut total_memsz: u64 = 0;
 
         let phnum = header.e_phnum as usize;
@@ -753,7 +599,6 @@ impl ElfLoader {
         let phoff = header.e_phoff as usize;
 
         // Ограничиваем всю таблицу phdr: phoff + phnum*phentsize должен
-        // помещаться в `data`.
         let table_bytes = phnum
             .checked_mul(phentsize)
             .ok_or("ELF: program header table size overflow")?;
@@ -766,14 +611,12 @@ impl ElfLoader {
 
         for i in 0..phnum {
             // Безопасно: i < phnum, phnum*phentsize не переполнилось, значит
-            // значение <= table_bytes и в диапазоне usize.
             let ph_offset = phoff + i * phentsize;
 
             // SAFETY: `ph_offset + phentsize <= table_end <= data.len()` и
             // `phentsize >= size_of::<Elf64ProgramHeader>()`, поэтому вся
             // структура program header лежит внутри `data`. `ph_offset`
             // управляется атакующим, поэтому может быть не выровнен под
-            // `Elf64ProgramHeader`: копируем заголовок, а не ссылаемся на него.
             let ph = unsafe { read_program_header(data, ph_offset) };
 
             if ph.p_type != PT_LOAD {
@@ -808,7 +651,6 @@ impl ElfLoader {
             }
 
             // Eager-маппинг: ограничиваем сумму, чтобы правдоподобный, но
-            // огромный `p_memsz` отвергался здесь, а не в цикле маппинга.
             total_memsz = total_memsz
                 .checked_add(ph.p_memsz)
                 .ok_or("ELF: segment sizes overflow")?;
@@ -817,7 +659,6 @@ impl ElfLoader {
             }
 
             // Округлённый по странице конец тоже не должен переполняться (его
-            // использует цикл маппинга).
             vaddr_end
                 .checked_add(4095)
                 .ok_or("ELF: vaddr page-round overflow")?;
@@ -827,18 +668,9 @@ impl ElfLoader {
     }
 
     /// Мапит все `PT_LOAD` из `header`/`data` в **текущий активный** PML4
-    /// (вызывающий сначала ставит пользовательский PML4) и возвращает
-    /// вычисленный program break (`brk`).
-    ///
-    /// PRECONDITION: `validate_program_headers` уже успешно отработал для этих
-    /// `data`/`header`, поэтому все смещения/размеры в границах, а виртуальные
-    /// адреса — каноническая нижняя половина. Тем не менее проверки границ
-    /// защитно повторяются checked-арифметикой, чтобы функция не паниковала и не
-    /// выходила за границы даже при независимом вызове.
     fn map_segments(data: &[u8], header: &Elf64Header) -> Result<u64, &'static str> {
         let mut brk: u64 = 0;
         // Кадры, замапленные этим проходом; фиксируются только при полном
-        // успехе (см. `MappedFrames`). Один guard на весь образ: отказ в позднем
         // сегменте обязан освободить и ранние.
         let mut mapped = MappedFrames::new();
         let phoff = header.e_phoff as usize;
@@ -908,13 +740,10 @@ impl ElfLoader {
             while addr < page_end {
                 let frame = crate::memory::pmm::alloc_frame().ok_or("ELF: PMM OOM for LOAD")?;
                 // Страницы PT_LOAD — независимые кадры PMM, не физически
-                // непрерывная аллокация. Обнуляем каждый кадр через его HHDM-алиас.
                 unsafe {
                     ptr::write_bytes(vmm::phys_to_virt(frame) as *mut u8, 0, 4096);
                 }
                 // Каждый кадр регистрируется сразу после маппинга: любой поздний
-                // отказ (OOM, плохой перевод адреса, ошибка копирования)
-                // освобождает всё, а не оставляет страницы живыми.
                 mapped.map(frame, addr, flags)?;
                 addr += 4096;
             }
@@ -930,7 +759,6 @@ impl ElfLoader {
                 }
                 // Копируем постранично: кадры PMM под соседними виртуальными
                 // страницами не гарантированно физически непрерывны. Один HHDM
-                // memcpy на `file_sz` испортил бы постороннюю физическую память.
                 let mut copied: usize = 0;
                 while copied < file_sz {
                     let dst_vaddr = vaddr_start + copied as u64;

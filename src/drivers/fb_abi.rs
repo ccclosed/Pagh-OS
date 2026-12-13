@@ -1,15 +1,5 @@
 //! Чистый ABI `fbdev`: кодирование `struct fb_var_screeninfo` и
-//! `struct fb_fix_screeninfo` для `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`.
-//!
-//! Модуль `core`-only намеренно: host-tests включают его через `#[path]` и
-//! сверяют размеры/смещения с настоящим Linux UAPI (`include/uapi/linux/fb.h`),
-//! поэтому композитор получает ровно те байты, которые ждёт `fbset`/SDL/KMS-
 //! совместимый код. Любая правка раскладки обязана падать в этих тестах, а не
-//! на машине пользователя.
-//!
-//! Размеры (x86_64, Linux 6.x): `fb_var_screeninfo` = 160 байт,
-//! `fb_fix_screeninfo` = 80 байт. `unsigned long` в UAPI 64-битный, поэтому
-//! `smem_start`/`mmio_start` лежат по 8-байтовым смещениям 16 и 56.
 
 /// `FBIOGET_VSCREENINFO` — прочитать `struct fb_var_screeninfo`.
 pub const FBIOGET_VSCREENINFO: u64 = 0x4600;
@@ -36,11 +26,7 @@ pub struct FbBitfield {
 }
 
 /// Минимальный `struct fb_var_screeninfo`, который заполняет ядро.
-///
-/// Поля, которых у Limine нет (тайминги, margins, rotate), остаются нулями:
-/// userspace, которому нужен только размер/формат, читает `xres`/`yres`/
 /// `bits_per_pixel`; `fbset`, меняющий режим, должен был бы получить `EINVAL`
-/// на `FBIOPUT_VSCREENINFO`, а не выдуманные тайминги.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VarScreenInfo {
     pub xres: u32,
@@ -146,8 +132,6 @@ pub fn encode_fix(f: &FixScreenInfo) -> [u8; FB_FIX_SIZE] {
     // xpanstep/ypanstep/ywrapstep (40..46) — у packed framebuffer нули.
     put_u32(&mut b, 48, f.line_length);
     // mmio_start (56, unsigned long), mmio_len (64), accel (68), capabilities
-    // (72), reserved[2] (74..78) и хвостовой padding — нули: MMIO-базы отдельно
-    // от smem_start у Limine нет.
     put_u32(&mut b, 68, FB_ACCEL_NONE);
     b
 }

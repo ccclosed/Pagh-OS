@@ -1,31 +1,4 @@
 //! xHCI-контроллер USB — опрос без прерываний, ориентирован на HID.
-//!
-//! Драйвер работает с контроллером напрямую и подаёт отчёты в тот же путь
-//! ввода, что и PS/2: машина с USB-клавиатурой не зависит от того, транслирует
-//! ли прошивка USB HID в PS/2-сканкоды через SMM.
-//!
-//! Устройство опрашивается из одного потока ядра (`usb`, запускается в
-//! `boot.rs`): маршрутизации прерываний и общего с таймером обработчика нет,
-//! отказ выражается в остановке потока опроса, а не в порче кольца из IRQ.
-//! Форма та же, что у `nvme.rs` — единственного другого драйвера с DMA-протоколом.
-//!
-//! xHCI — это набор колец в RAM, которые контроллер обходит по физическим
-//! адресам: командное кольцо, кольцо событий на каждый interrupter, контекст
-//! устройства на слот и transfer-кольца на эндпоинт. Всё это должно быть
-//! физически непрерывным и обнулённым (`DmaFrame`/`Ring`); любое действие —
-//! «записать TRB, позвонить в doorbell, дождаться события».
-//!
-//! Область: перечисление доводит устройство до сконфигурированных HID-
-//! интерфейсов с interrupt-IN эндпоинтами — это всё, что нужно boot-клавиатурам
-//! и мышам; [`crate::drivers::usb_hid`] превращает отчёты в поток сканкодов,
-//! который уже потребляет shell. Каждый boot-интерфейс клавиатуры/мыши
-//! привязывается (consumer/system-коллекции композитной клавиатуры пропускаются:
-//! раскладки для них нет), все они конфигурируются одной командой Configure
-//! Endpoint и опрашиваются вместе. Только корневые порты — устройство за хабом
-//! недоступно (hub-драйвера нет). Не реализовано: изохронные передачи,
-//! suspend/resume, teardown hot-unplug, USB 3 link power management, разбор
-//! HID report descriptor (report-протокол — best effort, см. `usb_hid`),
-//! output-отчёты для LED клавиатуры.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -52,7 +25,6 @@ const TRB_SIZE: usize = 16;
 // ─── DMA-кадры ───────────────────────────────────────────────────────────────
 
 /// Один обнулённый DMA-кадр, выровненный на страницу; адресуется физически (для
-/// контроллера) и через HHDM (для CPU).
 struct DmaFrame {
     phys: u64,
     virt: usize,
@@ -87,13 +59,6 @@ impl DmaFrame {
 // ─── Часы ────────────────────────────────────────────────────────────────────
 
 /// Тиков TSC на микросекунду, измеряется один раз при загрузке. 0 — часы непригодны.
-///
-/// Все ожидания драйвера выражены в микросекундах: USB2-порт на реальном PCH
-/// тратит на reset десятки миллисекунд, а бюджет спин-циклов под QEMU может
-/// истечь посреди операции. Boot-меню опрашивает драйвер с выключенными
-/// прерываниями (поэтому `scheduler::ticks` не растёт), но `rdtsc` работает в
-/// любом контексте; калибровка по PIT при загрузке превращает каждое ожидание в
-/// реальный дедлайн.
 static TSC_PER_US: AtomicU64 = AtomicU64::new(0);
 
 fn rdtsc() -> u64 {
@@ -108,9 +73,6 @@ fn rdtsc() -> u64 {
 }
 
 /// Измерить TSC по 10-мс одноразовому таймеру PIT канала 2.
-///
-/// Вызывается из `init_usb` до того, как boot-меню начнёт использовать канал 2
-/// для своего отсчёта, поэтому пользователи не пересекаются.
 fn calibrate_clock() -> bool {
     use x86_64::instructions::port::Port;
     const PIT_HZ: u64 = 1_193_182;
@@ -167,7 +129,6 @@ fn now_us() -> u64 {
 }
 
 /// Занять шину не менее `us` микросекунд там, где спецификация требует задержки
-/// (USB2 reset recovery, power settle порта, таймаут handoff прошивки).
 fn settle_us(us: u64) {
     if clock_ready() {
         let deadline = now_us() + us;
@@ -232,8 +193,6 @@ const TRB_ADDRESS_DEVICE: u8 = 11;
 const TRB_CONFIGURE_ENDPOINT: u8 = 12;
 const TRB_EVALUATE_CONTEXT: u8 = 13;
 /// Reset Endpoint (xHCI 1.2, таблица 6-91): возвращает остановленный эндпоинт в
-/// работу, чтобы после babble/stall переармировать кольцо, а не отключать ввод до
-/// перезагрузки.
 const TRB_RESET_ENDPOINT: u8 = 14;
 const TRB_TRANSFER_EVENT: u8 = 32;
 const TRB_COMMAND_COMPLETION: u8 = 33;
@@ -245,7 +204,6 @@ const CC_SHORT_PACKET: u8 = 13;
 
 const TRB_CYCLE: u32 = 1 << 0;
 /// Link TRB Toggle Cycle: контроллер переключает свой consumer cycle bit, когда
-/// следует по Link TRB в начало кольца.
 const TRB_TOGGLE: u32 = 1 << 1;
 const TRB_IOC: u32 = 1 << 5;
 const TRB_IDT: u32 = 1 << 6;
@@ -266,8 +224,6 @@ struct Ring {
     dequeue: usize,
     cycle: u32,
     /// Только interrupt-IN: Normal TRB считается незавершённым, пока не пришло
-    /// transfer event. Переармирование без ожидания поставило бы второе чтение в тот
-    /// же буфер, и отчёты гоняли бы друг друга.
     outstanding: bool,
 }
 
@@ -303,20 +259,14 @@ impl Ring {
     }
 
     /// Добавить один TRB с cycle bit производителя и сдвинуть enqueue, установив в
-    /// конце кольца замыкающий Link TRB.
     fn push(&mut self, dw0: u32, dw1: u32, dw2: u32, dw3: u32) {
         let index = self.enqueue;
         self.write(index, Trb::new(dw0, dw1, dw2, dw3 | self.cycle));
         self.enqueue += 1;
         if self.enqueue >= RING_TRBS - 1 {
             // ЗАМЫКАНИЕ КОЛЬЦА. Link TRB принадлежит текущему циклу производителя — так
-            // контроллер распознаёт его готовым. `TRB_TOGGLE` велит контроллеру переключить
             // consumer cycle bit при переходе по ссылке, и только после этого производитель
-            // переключает свой бит для TRB в начале кольца.
-            //
-            // Без `TRB_TOGGLE` (или с cycle bit следующего цикла) контроллер пропускает
             // ссылку, и после RING_TRBS-1 передач эндпоинт замолкает. `TRB_IOC` не является
-            // полем Link TRB; для замыкания нужен toggle-бит.
             let next_cycle = if self.cycle == TRB_CYCLE {
                 0
             } else {
@@ -337,7 +287,6 @@ impl Ring {
     }
 
     /// Сторона кольца событий: опубликовал ли контроллер событие, которое CPU ещё не
-    /// забрал? Свежий TRB от устаревшего содержимого кольца отличает cycle bit.
     fn event_pending(&self) -> bool {
         let trb = self.read(self.dequeue);
         (trb.dw3 & TRB_CYCLE) == self.cycle && trb.trb_type() != 0
@@ -375,22 +324,14 @@ const OP_CONFIG: usize = 0x38;
 const OP_PORTS: usize = 0x400;
 
 /// Байт между соседними наборами регистров порта.
-///
-/// У порта четыре 32-битных регистра (PORTSC, PORTPMSC, PORTLI, PORTHLPMC),
-/// поэтому шаг — 16. При шаге 4 порты 2..=8 читали и писали соседние регистры, и
-/// USB2-устройство не обнаруживалось.
 const OP_PORT_STRIDE: usize = 0x10;
 
 /// Смещение PORTSC для номера порта с единицы.
-///
-/// Арифметика закреплена const-assert'ом ниже: такая константа незаметна, пока не
-/// появится железо.
 const fn portsc(port: u8) -> usize {
     OP_PORTS + (port as usize - 1) * OP_PORT_STRIDE
 }
 
 // Порт 1 — 0x400, каждый порт занимает 16 байт: порт 5 (первый USB2 на
-// контроллере 4+4) — 0x440.
 const _: () = assert!(portsc(1) == 0x400);
 const _: () = assert!(portsc(5) == 0x440);
 
@@ -411,7 +352,6 @@ const PORTSC_PLS_MASK: u32 = 0xF << 5;
 const PORTSC_PLS_SHIFT: u32 = 5;
 const PORTSC_PP: u32 = 1 << 9;
 /// Port Link State записывается только вместе с этим битом; одна запись поля
-/// игнорируется контроллером.
 const PORTSC_LWS: u32 = 1 << 16;
 const PORTSC_SPEED_MASK: u32 = 0xF << 10;
 const PORTSC_SPEED_SHIFT: u32 = 10;
@@ -420,10 +360,6 @@ const PORTSC_WRC: u32 = 1 << 19;
 const PORTSC_PRC: u32 = 1 << 21;
 const PORTSC_WPR: u32 = 1 << 31;
 // Каждая запись PORTSC идёт через `xhci_hub::port_state_to_neutral()`
-// (`xhci_hub_state_to_neutral` из `xhci-hub.c`): запись прочитанного значения
-// возвращает write-1-to-clear бит `PED`, а PED=1 отключает порт. PR (бит 4),
-// WPR (31), LWS (16) и change-биты (17-23) тоже пишутся нулём, если действие не
-// является целью записи.
 
 const RTS_IR0: usize = 0x20;
 const IR_ERSTSZ: usize = 0x08;
@@ -460,12 +396,10 @@ const SPEED_SUPER: u8 = 4;
 // ─── Слоты ───────────────────────────────────────────────────────────────────
 
 /// Один HID interrupt-IN эндпоинт: кольцо, буфер отчёта, DCI и режим, который
-/// оставил SET_PROTOCOL.
 struct HidEndpoint {
     /// Номер интерфейса — для диагностических строк.
     iface: u8,
     /// `bInterfaceSubClass` (1 = boot) и `bInterfaceProtocol` (1 — клавиатура,
-    /// 2 — мышь): это нужно разборщику отчётов.
     subclass: u8,
     protocol: u8,
     /// Boot или report protocol — как решил SET_PROTOCOL.
@@ -475,15 +409,12 @@ struct HidEndpoint {
     ring: Ring,
     buf: DmaFrame,
     /// Размер буфера передачи: не меньше `wMaxPacketSize` эндпоинта, иначе отчёт
-    /// длиннее 4 байт вызовет babble.
     len: usize,
     /// Попытки Reset Endpoint после конфигурации (не больше
-    /// `usb_hid_report::MAX_RECOVERIES`).
     recoveries: u8,
     /// Отчёты короче минимального размера раскладки — для счётчика диагностики.
     bad_reports: u64,
     /// Признак, что отчёт неверного размера уже залогирован: одна строка, а не на
-    /// каждый опрос, чтобы сломанное устройство не заливало serial.
     bad_report_logged: bool,
     /// Выставляется, когда бюджет восстановлений исчерпан; эндпоинт больше не опрашивается.
     disabled: bool,
@@ -495,10 +426,6 @@ fn dci_of(ep_addr: u8) -> u8 {
 }
 
 /// Один RNDIS-канал на устройстве: bulk-пара, её кольца и буферы передачи.
-///
-/// Уведомления communication-интерфейса не опрашиваются: ответы RNDIS драйвер
-/// забирает GET_ENCAPSULATED_RESPONSE на EP0, а события link state не влияют на
-/// готовность канала (после успешного SET filter он уже data-initialized).
 struct RndisEndpoint {
     iface: RndisIface,
     bulk_in_dci: u8,
@@ -516,7 +443,6 @@ struct RndisEndpoint {
     in_recoveries: u8,
     out_recoveries: u8,
     /// Эндпоинт отключён после исчерпания Reset Endpoint; опрос прекращается, чтобы
-    /// мёртвое устройство не заливало serial и не жгло кольцо.
     in_disabled: bool,
     out_disabled: bool,
     /// Ошибка уже залогирована: одна строка на эндпоинт, а не на каждый poll.
@@ -527,7 +453,6 @@ struct RndisEndpoint {
 }
 
 /// DMA-буфер переменного размера (для data-стадии BOT): 64 KiB одним куском,
-/// а если contiguous-аллокация не удалась — одна страница (8 секторов за
 /// команду). Владелец один — `MscLink`; на каждую команду буфер не выделяется.
 struct MscBuf {
     phys: u64,
@@ -557,8 +482,6 @@ impl MscBuf {
 }
 
 /// Почему BOT-команда не дошла. Драйвер различает их, потому что лечатся они
-/// по-разному: `Stall` — ClearFeature+Reset Endpoint, `Csw*`/`Timeout` — полный
-/// Reset Recovery, `Failed` — REQUEST SENSE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MscBotError {
     /// Устройство помечено мёртвым (hot-unplug) или слот исчез.
@@ -586,14 +509,11 @@ pub enum MscBotError {
 }
 
 /// Публичная задержка для SCSI-слоя: TUR-цикл «носитель ещё не готов» обязан
-/// ждать столько же, сколько ждёт xHCI, и под тем же выключенным IF.
 pub fn msc_settle_us(us: u64) {
     settle_us(us);
 }
 
 /// Сколько байт data-стадии помещается в один BOT-переход для этого канала.
-/// Storage-слой режет `read_block`/`write_block` по этому значению; после
-/// fallback на 4 KiB это 8 секторов, а не 128.
 pub fn msc_max_transfer(slot_id: u8) -> usize {
     let guard = CONTROLLER.lock();
     let Some(ctrl) = guard.as_ref() else {
@@ -608,10 +528,7 @@ pub fn msc_max_transfer(slot_id: u8) -> usize {
 }
 
 /// Один mass-storage канал: две bulk-точки, их кольца и DMA-буферы.
-///
-/// `dead` — `Arc<AtomicBool>`, потому что тот же флаг читает зарегистрированный
 /// `MscDevice` из другого потока: после выдёргивания все новые I/O обязаны
-/// получить EIO ещё до того, как контроллер забудет слот.
 struct MscLink {
     iface: u8,
     in_dci: u8,
@@ -629,18 +546,14 @@ struct MscLink {
     recoveries: u8,
     dead: Arc<AtomicBool>,
     /// `usbN`, выданный storage-потоком; при disconnect по нему снимаются
-    /// блочные имена. `None` — устройство ещё не прошло probe.
     usb_index: Option<u32>,
 }
 
 /// Новое MSC-устройство, готовое к probe. Публикуется после `poll()`, потому
 /// что probe шлёт BOT-команды и обязан отпустить `CONTROLLER` (спинлок
-/// нереентерабелен).
 static MSC_PENDING: Spinlock<Vec<u8>> = Spinlock::new(Vec::new());
 
 /// Слоты, чьё устройство исчезло; storage-поток снимет блочные имена и
-/// отправит REMOVE. `surprise` решает он, а не poll: только он знает, был ли
-/// том смонтирован.
 pub struct MscRemoval {
     pub usb_index: Option<u32>,
     pub slot_id: u8,
@@ -659,8 +572,6 @@ pub fn take_msc_removed() -> Vec<MscRemoval> {
 }
 
 /// Флаг смерти канала, который storage-слой кладёт в `MscDevice`: один
-/// `Arc<AtomicBool>` на канал, поэтому `read_block` видит выдёргивание без
-/// повторного поиска слота.
 pub fn msc_dead_flag(slot_id: u8) -> Option<Arc<AtomicBool>> {
     let guard = CONTROLLER.lock();
     let ctrl = guard.as_ref()?;
@@ -672,7 +583,6 @@ pub fn msc_dead_flag(slot_id: u8) -> Option<Arc<AtomicBool>> {
 }
 
 /// Записать выданный storage-потоком `usbN` в канал: при disconnect по нему
-/// снимаются `usbN`/`usbNpM`.
 pub fn msc_set_usb_index(slot_id: u8, index: u32) {
     let mut guard = CONTROLLER.lock();
     let Some(ctrl) = guard.as_mut() else {
@@ -686,7 +596,6 @@ pub fn msc_set_usb_index(slot_id: u8, index: u32) {
 }
 
 /// Пометить устройство мёртвым, не трогая слот (используется, когда probe
-/// провалился и storage-поток снимает с регистрации уже после disconnect).
 pub fn msc_mark_dead(slot_id: u8) {
     let mut guard = CONTROLLER.lock();
     let Some(ctrl) = guard.as_mut() else {
@@ -710,7 +619,6 @@ struct Slot {
     /// Буфер данных для control-передач (по одной за раз, опрос однопоточный).
     ctrl_buf: DmaFrame,
     /// Все привязанные HID interrupt-IN эндпоинты устройства. У композитного
-    /// устройства их несколько (клавиатура + consumer/system-коллекции).
     hid: Vec<HidEndpoint>,
     /// RNDIS-канал, если конфигурация его выставила.
     rndis: Option<RndisEndpoint>,
@@ -719,11 +627,6 @@ struct Slot {
 }
 
 /// Что драйвер узнал о порте. Boot-меню печатает это: на машине с мёртвой
-/// клавиатурой и без serial здесь весь отчёт о проблеме.
-///
-/// Решения по таймингам живут в [`PortPolicy`] (host-тесты, см.
-/// `src/drivers/xhci_hub.rs`); эта структура — копия для вывода плюс снимок
-/// link-состояния порта, который политика сама напечатать не может.
 #[derive(Clone, Copy)]
 struct PortDiag {
     /// Последняя достигнутая стадия порта (`""` до первой попытки).
@@ -735,30 +638,20 @@ struct PortDiag {
     /// Reset-попыток всего (`try=`; политика повторяет с backoff бесконечно).
     attempts: u8,
     /// PORTSC непосредственно перед последним reset и сразу после него. Эти два
-    /// значения отделяют «порт не включился» от «устройство не ответило после
-    /// включения».
     pre: u32,
     post: u32,
     /// Наблюдались ли PRC / PED за последнее ожидание reset. `seen_prc` = false
-    /// означает, что контроллер даже не подтвердил запрос сброса.
     seen_prc: bool,
     seen_ped: bool,
     /// PED виден вместе с PLS=U0 и валидной скоростью. Один `ped_sc` этого не
-    /// говорит: при reset-е PLS=Polling (или скорости нет), поэтому бит отличает
-    /// U0-сэмпл от кратковременного PED.
     seen_ped_u0: bool,
     /// Поколение USB порта: 2, 3 или 0, если контроллер его не описал (Supported
-    /// Protocol capabilities задают диапазоны USB2 и USB3; клавиатура — USB2, даже
-    /// если порт выглядит как USB3).
     proto: u8,
     /// PORTSC на последнем PED+U0; если порт так и не дошёл до U0 — на последнем
-    /// кратковременном PED. По построению на порт: у каждого `PortDiag` своя
-    /// `PortPolicy`, общих значений и индексов нет.
     ped_sc: u32,
     /// Длительность последней попытки в миллисекундах. Ноль, если часов нет.
     ms: u16,
     /// Состояние-машина, проверенная host-тестами: фаза, дедлайны, последовательность
-    /// debounce/reset по `hub.c`, backoff и снимки PRC/CSC/PED на попытку.
     policy: PortPolicy,
 }
 
@@ -774,17 +667,11 @@ struct Controller {
     event: Ring,
     erst: DmaFrame,
     /// Массив базовых адресов device context (DCBAA). Контроллер записывает в этот
-    /// кадр указатель device context при Enable Slot и читает его в каждой следующей
-    /// команде слота, поэтому кадр принадлежит контроллеру, а не стеку функции:
     /// локальная страница вернулась бы в PMM сразу после `start_controller`. На
-    /// реальном железе первая же аллокация, переиспользовавшая страницу, даёт
-    /// контроллеру мусорный device context — Host Controller Error и halt посреди
-    /// загрузки, замораживающий все порты.
     dcbaa: DmaFrame,
     /// Базовый адрес массива device context (DCBAAP); хранится для release-пути.
     dcbaa_phys: u64,
     /// Массив scratchpad-буферов (на него указывает DCBAA[0]) и его страницы. Оба
-    /// должны жить дольше контроллера по той же причине, что и `dcbaa`.
     #[allow(dead_code)] // kept alive: DMA state the controller reads
     scratchpad_array: Option<DmaFrame>,
     #[allow(dead_code)] // kept alive: DMA state the controller reads
@@ -795,59 +682,40 @@ struct Controller {
     /// Устройств перечислено на текущий момент.
     devices: u64,
     /// Порты, поднятые и сброшенные за загрузку. Порт поднимается ровно один раз:
-    /// дальше о нём сообщает только состояние подключения.
     brought_up: Vec<u8>,
     /// Состояние перечисления каждого порта для экранной диагностики.
     diag: Vec<PortDiag>,
     /// Последняя ошибка, для однострочного статуса.
     last_fail: Option<(u8, &'static str, u32)>,
     /// Маска подключённых портов до сброса контроллера. Порты, которые были тогда и
-    /// отсутствуют сейчас, потерял сброс.
     probe_mask: u32,
     /// Курсор циклического обхода: за один poll инициализируется не больше одного
-    /// порта, чтобы медленный reset не останавливал отсчёт boot-меню.
     next_port: u8,
     /// Монотонные микросекунды для политики порта, когда калибровка TSC не удалась
-    /// (1 мс на poll). Дедлайны политики в микросекундах; без реальных часов счётчик
-    /// опросов — лучшая доступная база времени, и он намного лучше, чем считать все
-    /// дедлайны уже истёкшими.
     fallback_us: u64,
     /// USB-поколение порта (2 или 3) из Supported Protocol capabilities — для
-    /// экранной диагностики. Дублируется в `PortDiag.proto` (это печатают экраны) и
-    /// хранится здесь для shell-команды `usb`.
     #[allow(dead_code)]
     protos: Vec<u8>,
     /// Маски портов ([usb2, usb3]) из Supported Protocol capabilities. Именно маски,
-    /// а не (first, count): контроллер может сообщить два диапазона с перекрытием, и
-    /// маска показывает это честно, не пряча за красивым диапазоном.
     proto_masks: [u32; 2],
     /// Сырые записи extended capabilities — для дампа на экран.
     xcaps: Vec<XCap>,
     /// CAPLENGTH, прочитанный при инициализации (дамп показывает, там ли
-    /// operational base, где думает драйвер).
     caplength: u32,
     hciversion: u32,
     hcsparams1: u32,
     hccparams1: u32,
     /// Результат BIOS/USB-legacy handoff: `handoff`, `bios-owned`, `absent` или
-    /// `bad-xecp`.
     legacy: &'static str,
     /// Безвредный регистр записан и прочитан при инициализации: это отделяет «наши
-    /// записи игнорируются» от «контроллер игнорирует именно эту запись».
     writes_ok: bool,
     /// PCI command register при инициализации (бит 1 — memory space, бит 2 — bus
-    /// mastering).
     pci_cmd: u32,
     /// Сколько раз контроллер найден остановленным (USBSTS.HCH) и значения, это
-    /// доказавшие. Остановленный контроллер игнорирует все записи портов, что
-    /// выглядит как «порты не включаются»; этот счётчик — разница.
     halts: u32,
     halt_cmd: u32,
     halt_sts: u32,
     /// Transfer events, пришедшие, пока команда (Reset Endpoint, Configure Endpoint,
-    /// …) ждала своего завершения. `command()` не может их выбросить: эндпоинт
-    /// навсегда остался бы «outstanding» и никогда не переармировался. Цикл опроса
-    /// осушает очередь перед кольцом событий.
     deferred_events: Vec<Trb>,
     /// Успешных восстановлений Reset Endpoint за загрузку — для диагностики.
     hid_recoveries: u64,
@@ -856,9 +724,6 @@ struct Controller {
 }
 
 /// Одна запись extended capability, как её увидел обход: смещение в BAR, id,
-/// смещение следующей capability и два dword'а, в которых Supported Protocol
-/// хранит диапазон портов. Печатается на экране, когда диапазоны выглядят
-/// неверно.
 #[derive(Clone, Copy)]
 pub struct XCap {
     pub offset: u32,
@@ -875,12 +740,9 @@ pub struct XCap {
 static CONTROLLER: Spinlock<Option<Controller>> = Spinlock::new(None);
 
 /// Сколько xHCI-контроллеров увидело PCI-перечисление; хранится, даже если ни
-/// один не запустился: экранной диагностике нужно отличать «нет контроллера» от
-/// «контроллер есть, но устройств нет».
 static CONTROLLERS_SEEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Один PCI xHCI-контроллер, как его увидел scan, для экранной диагностики. На
-/// плате с двумя контроллерами оператор видит, на каком из них клавиатура.
 #[derive(Clone, Copy)]
 pub struct ControllerInfo {
     pub vendor: u16,
@@ -898,8 +760,6 @@ pub fn scan() -> Vec<ControllerInfo> {
 }
 
 /// Сырой дамп регистров для экранной диагностики: (`caplength`, `usbcmd`,
-/// `usbsts`, `config`, `write-ok`, первые четыре dword'а набора регистров
-/// выбранного порта).
 pub struct RawDump {
     pub caplength: u32,
     pub hciversion: u32,
@@ -913,7 +773,6 @@ pub struct RawDump {
     pub port: u8,
     pub port_regs: [u32; 4],
     /// PCI command register (бит 2 — bus mastering; без него DMA-кольца контроллера
-    /// обрываются и он останавливается).
     pub pci_cmd: u32,
     /// Halts с момента загрузки и значения регистров при первом.
     pub halts: u32,
@@ -968,7 +827,6 @@ pub fn raw_dump() -> Option<RawDump> {
 }
 
 /// Что USB-драйвер может сказать о себе — для boot-меню, баннера shell и команды
-/// `usb`. На машине без serial эта структура и есть отчёт.
 pub struct Summary {
     /// xHCI-контроллеров найдено на PCI.
     pub controllers: usize,
@@ -981,30 +839,23 @@ pub struct Summary {
     /// HID-отчётов, переданных транслятору ввода.
     pub reports: u64,
     /// Маска подключённых портов до сброса контроллера (что оставила прошивка)
-    /// против `ccs_mask` (что видит драйвер сейчас).
     pub probe_mask: u32,
     /// Последняя ошибка перечисления: порт, стадия, код. `None`, если всё, что
-    /// пробовалось, сработало.
     pub last_fail: Option<(u8, &'static str, u32)>,
     /// HID-эндпоинты, восстановленные после ошибки передачи (babble/stall/…), а не
-    /// отключённые до перезагрузки.
     pub hid_recoveries: u64,
     /// Отчёты короче минимальной раскладки (считаются, логируются один раз на
-    /// эндпоинт).
     pub hid_bad_reports: u64,
 }
 
 impl Summary {
     /// Истина, когда хоть один порт сообщает подключённое устройство — первое, что
-    /// проверяют, если клавиатура не печатает.
     pub fn any_attached(&self) -> bool {
         self.ccs_mask != 0
     }
 }
 
 /// Есть ли запущенный xHCI-контроллер. Нужно сетевому слою, чтобы отличить
-/// «канала нет и не будет» от «канал появится, когда поток `usb` перечислит
-/// телефон»: второй случай требует построить стек заранее и ждать.
 pub fn present() -> bool {
     CONTROLLER.lock().is_some()
 }
@@ -1047,12 +898,6 @@ pub fn summary() -> Summary {
 }
 
 /// Монотонные микросекунды для политики порта.
-///
-/// Дедлайны политики — реальное время (USB2 debounce/training/reset — десятки и
-/// сотни миллисекунд по спецификации). `rdtsc` калибруется при загрузке; если
-/// калибровка не удалась, `fallback_us` растёт на 1 мс за poll — поток опроса
-/// спит один тик, а цикл boot-меню не медленнее, так что запасная база времени
-/// консервативна.
 fn fsm_now(ctrl: &mut Controller) -> u64 {
     if clock_ready() {
         now_us()
@@ -1063,12 +908,6 @@ fn fsm_now(ctrl: &mut Controller) -> u64 {
 }
 
 /// Скопировать снимок link-состояния попытки из политики в строку для вывода.
-///
-/// Все значения берутся из `diag[port-1].policy`, то есть по построению на порт.
-/// Одинаковый `ped_sc` на всех USB2-портах — не общая переменная, а один и тот
-/// же переходный момент reset (CCS+PED+PP+speed=high+PRC), поэтому рядом
-/// печатается `seen_ped_u0`, показывающий, был ли снимок U0-сэмплом или только
-/// PED во время reset/Polling.
 fn sync_diag(ctrl: &mut Controller, port: u8) {
     let Some(d) = ctrl.diag.get_mut(port as usize - 1) else {
         return;
@@ -1103,7 +942,6 @@ fn record_attempt_ms(ctrl: &mut Controller, port: u8) {
 }
 
 /// Строка стадии, пока политика ждёт (стадии отказа выставляет [`port_failure`],
-/// перечисление — `ctrl.fail`/`ctrl.stage`).
 fn waiting_stage(phase: Phase) -> &'static str {
     match phase {
         Phase::Debounce => "debounce",
@@ -1117,11 +955,6 @@ fn waiting_stage(phase: Phase) -> &'static str {
 }
 
 /// Грубая занятая задержка только там, где неправильно упорядоченный reset стоит
-/// целой загрузки.
-///
-/// PIT здесь намеренно не трогается: boot-меню само программирует канал 2 и
-/// вызывает драйвер во время отсчёта, второй пользователь канала сломал бы
-/// обратный отсчёт.
 fn spin_settle(iterations: u32) {
     let mut i = 0u32;
     while i < iterations {
@@ -1143,7 +976,6 @@ impl Controller {
     }
 
     /// Записать стадию ОТКАЗА (и запомнить её как последнюю ошибку — её показывает
-    /// однострочный статус, когда HID-устройство не появилось).
     fn fail(&mut self, port: u8, stage: &'static str, code: u32) {
         self.stage(port, stage, code);
         self.last_fail = Some((port, stage, code));
@@ -1176,14 +1008,6 @@ fn wr64(base: usize, off: usize, v: u64) {
 // ─── Инициализация ───────────────────────────────────────────────────────────
 
 /// Найти, выбрать и запустить xHCI-контроллер.
-///
-/// В машине может быть больше одного контроллера — чипсетный и отдельный на
-/// передние порты, — и клавиатура висит на том, куда её воткнули. Драйвер
-/// проверяет каждый контроллер, считает порты с подключённым устройством и
-/// запускает тот, где их больше; при равенстве — первый в стабильном порядке PCI.
-///
-/// `false` — «контроллера нет или ни один не запустился»: USB-ввод недоступен,
-/// остаются PS/2 и возможная трансляция прошивки.
 pub fn init(devices: &[PciDevice]) -> bool {
     let candidates: Vec<&PciDevice> = devices
         .iter()
@@ -1195,7 +1019,6 @@ pub fn init(devices: &[PciDevice]) -> bool {
         return false;
     }
     // Сначала часы: все ожидания ниже выражены в микросекундах, а окно PIT канала 2
-    // свободно только до того, как boot-меню заберёт канал для своего отсчёта.
     if !clock_ready() {
         calibrate_clock();
     }
@@ -1271,10 +1094,6 @@ fn map_bar0(dev: &PciDevice) -> Option<(usize, u64)> {
 }
 
 /// Прочитать маску подключённых устройств, не тревожа контроллер.
-///
-/// Выполняется до BIOS handoff и аппаратного сброса, поэтому показывает, что
-/// оставила прошивка; порты в RxDetect просто читаются как неподключённые и
-/// будут перепроверены после сброса циклом подъёма.
 fn probe_controller(dev: &PciDevice) -> Option<(u8, u32)> {
     let (base, _bar) = map_bar0(dev)?;
     let caplength = (rd32(base, CAP_CAPLENGTH) & 0xFF) as usize;
@@ -1293,29 +1112,18 @@ fn probe_controller(dev: &PciDevice) -> Option<(u8, u32)> {
 }
 
 /// Забрать контроллер у USB legacy support прошивки.
-///
 /// xHCI имеет extended capability «USB Legacy Support». Пока BIOS владеет
-/// семафором, SMI-обработчики могут перехватывать доступ к портам, а прошивка
-/// может оставить контроллер в состоянии, где OS вообще не видит состояния
 /// портов. Стандартный handoff: запросить владение (OS-owned), ждать сброса
-/// BIOS-owned и, если прошивка не отвечает, снять BIOS-owned самому после
-/// ограниченного ожидания.
 fn bios_handoff(base: usize, hccparams1: u32) -> &'static str {
     const CAP_ID_USB_LEGACY: u32 = 1;
     const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
     const LEGSUP_OS_OWNED: u32 = 1 << 24;
     let xecp = ((hccparams1 >> 16) & 0xFFFF) as usize;
     // По спецификации extended capabilities начинаются с xECP*4; прошивка с xECP=0
-    // может всё же выставить их там, куда их кладёт QEMU (0x20), поэтому этот участок
-    // сканируется как fallback. Ошибка здесь означает пропущенный handoff, а
-    // контроллер во власти BIOS может держать USB-порты под SMM — один из способов,
-    // которым порт включается и снова уходит в Polling.
     let start = if xecp != 0 { xecp * 4 } else { 0x20 };
     let mut off = start;
     let mut guard = 0;
     // xECP — смещение в dword'ах, и реальные контроллеры используют дальний край BAR
-    // (этот Intel PCH сообщает 0x2000 dword'ов = 32 КиБ). BAR отображён на 64 КиБ,
-    // поэтому обход может туда дойти.
     while off + 4 <= 0x10000 && guard < 64 {
         guard += 1;
         let cap = rd32(base, off);
@@ -1326,7 +1134,6 @@ fn bios_handoff(base: usize, hccparams1: u32) -> &'static str {
                 wr32(base, off, value | LEGSUP_OS_OWNED);
                 // xHCI 1.2 §7.1.1: OS даёт прошивке до одной секунды, затем забирает владение
                 // принудительно. Ограниченное ожидание гарантирует, что «принудительный» путь не
-                // сработает, пока прошивка ещё отпускает порты.
                 let clock = clock_ready();
                 let start_us = if clock { now_us() } else { 0 };
                 let mut spins = 0u32;
@@ -1365,8 +1172,6 @@ fn bios_handoff(base: usize, hccparams1: u32) -> &'static str {
 /// Поднять контроллер целиком: сброс, кольца, DCBAA, запуск.
 fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
     // Сначала memory space И bus mastering: командное/событийное кольца, DCBAA и
-    // scratchpad — это DMA, и устройство с выключенным bus mastering не может их
-    // читать.
     crate::drivers::pci::enable_bus_master(dev.address);
     let pci_cmd = crate::drivers::pci::config_read_u32(dev.address, 0x04) & 0xFFFF;
     crate::debug!(
@@ -1376,7 +1181,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
         if pci_cmd & 0x4 != 0 { "on" } else { "OFF" }
     );
     // Реальная база времени для ожиданий порта: USB2 reset/recovery/settle — десятки
-    // миллисекунд по спецификации, а спин-счётчик не миллисекунда.
     if !clock_ready() {
         calibrate_clock();
     }
@@ -1384,7 +1188,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
         return false;
     };
     // Подключённые порты до сброса: диагностика показывает, какие соединения сброс
-    // потерял.
     let mut ccs_mask_probe = 0u32;
 
     let caplength = (rd32(base, CAP_CAPLENGTH) & 0xFF) as usize;
@@ -1416,7 +1219,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
     }
 
     // Состояние портов ДО любых действий: прошивка могла уже поднять устройства, и
-    // сравнение с состоянием после сброса показывает, не теряет ли их именно сброс.
     for port in 1..=ports {
         let sc = rd32(op, portsc(port));
         if sc & PORTSC_CCS != 0 {
@@ -1428,7 +1230,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
     }
 
     // Сброс: прошивка могла оставить контроллер со своим расписанием, а мы
-    // собираемся заменить все известные ему кольца.
     wr32(op, OP_USBCMD, rd32(op, OP_USBCMD) & !USBCMD_RS);
     spin_until(|| rd32(op, OP_USBSTS) & USBSTS_HCH != 0, 100_000);
     wr32(op, OP_USBCMD, USBCMD_HCRST);
@@ -1457,8 +1258,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
         // SAFETY: DCBAA[0] — первые 8 байт нашего обнулённого кадра.
         unsafe { write_volatile(dcbaa.virt() as *mut u64, array.phys()) };
         // Страница массива — тоже DMA-состояние: DCBAA[0] указывает на неё, и
-        // контроллер читает её, когда нужен scratchpad. Она живёт в `Controller` вместе с
-        // кадром по той же причине времени жизни.
         scratchpad_array = Some(array);
     }
 
@@ -1498,7 +1297,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
         return false;
     }
     // Write-read-back безвредного регистра: если он не проходит, все записи портов в
-    // этом драйвере отбрасываются, и reset-логика уже не поможет.
     let before = rd32(op, OP_CONFIG);
     wr32(op, OP_CONFIG, before);
     let writes_ok = rd32(op, OP_CONFIG) == before;
@@ -1510,10 +1308,8 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
     }
     crate::debug!("xhci: running (ports={} cr={:#x})", ports, cmdr.base_phys());
     // Дать PHY устояться перед первым reset порта: USB2 хочет ~100 мс после сброса
-    // контроллера (xHCI 1.2 §4.19.1). QEMU работает мгновенно, железо — нет.
     settle_us(100_000);
     // Состояние портов при подъёме, на уровне debug: какие порты подключены,
-    // питаются и на какой скорости — первое, что смотрят, если перечисление не идёт.
     for port in 1..=ports {
         let sc = rd32(op, portsc(port));
         crate::debug!(
@@ -1529,10 +1325,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
     }
 
     // Какие порты USB2, а какие USB3 — из Supported Protocol capabilities. Это
-    // ДИАГНОСТИКА, а не политика: путь reset узнаёт протокол из скорости самого
-    // порта. Сырые записи хранятся для экрана, чтобы сверять их со спецификацией, а
-    // не с нашим парсером: неверно прочитанные поля дают невозможные диапазоны вроде
-    // `usb2=17-41 usb3=17-26`.
     let mut protos: Vec<u8> = vec![0u8; ports as usize];
     let mut proto_masks: [u32; 2] = [0, 0];
     let mut xcaps: Vec<XCap> = Vec::new();
@@ -1553,7 +1345,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
                     id,
                     next,
                     // DW0 — заголовок capability для любой extended capability, не только
-                    // protocol.
                     major: ((dw0 >> 24) & 0xFF) as u8,
                     minor: ((dw0 >> 16) & 0xFF) as u8,
                     dw1,
@@ -1562,13 +1353,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
             }
             if id == 2 {
                 // Supported Protocol capability, xHCI 1.2 §7.2 / таблица 7-4: DW0 — заголовок
-                // (major revision 31:24, minor 23:16), DW1 — строка имени, DW2 — слово PORT INFO:
-                // биты 31:28 PSIC (число speed id), 15:8 число портов, 7:0 смещение порта.
-                // Смещение 1-based (константы XHCI_EXT_PORT_OFF / XHCI_EXT_PORT_COUNT; «port count
-                // includes the current port offset»). Неверное чтение этих полей и даёт
-                // невозможные диапазоны и proto=usb0 для реальных USB2-портов. QEMU пишет ту же
-                // раскладку полей (`hcd-xhci.c` 0x28/0x38), поэтому особый случай эмулятора не
-                // нужен.
                 let major = ((dw0 >> 24) & 0xFF) as u8;
                 let minor = ((dw0 >> 16) & 0xFF) as u8;
                 let first = (dw2 & 0xFF) as usize;
@@ -1609,7 +1393,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
         }
     }
     // Порт принадлежит максимум одному протоколу. Если диапазоны перекрываются,
-    // побеждает USB3: у этого порта другой reset, и ошибиться в сторону USB2 дороже.
     let covered = proto_masks[0] | proto_masks[1];
     proto_masks[0] &= !proto_masks[1];
     for port in 1..=ports as usize {
@@ -1654,7 +1437,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
                 ms: 0,
                 proto,
                 // USB3-порты используют WPR (warm reset), USB2 — PR. Неизвестный протокол (0)
-                // считается USB2: PR — безопасный запрос.
                 policy: PortPolicy::new(proto == 3),
             }
         })
@@ -1703,7 +1485,6 @@ fn start_controller(dev: &PciDevice, controllers: usize) -> bool {
 }
 
 /// Крутиться, пока `cond` не станет истинным или не кончится бюджет. Возвращает
-/// результат проверки.
 fn spin_until(cond: impl Fn() -> bool, budget: u32) -> bool {
     let mut i = 0;
     while i < budget {
@@ -1723,7 +1504,6 @@ fn ring_doorbell(ctrl: &Controller, slot: u8, target: u8) {
 }
 
 /// Забрать одно событие и сдвинуть ERDP. `None`, если за бюджет ничего не
-/// появилось.
 fn next_event(ctrl: &mut Controller, budget: u32) -> Option<Trb> {
     if !spin_until(
         || {
@@ -1742,19 +1522,14 @@ fn next_event(ctrl: &mut Controller, budget: u32) -> Option<Trb> {
 }
 
 /// Отложить transfer event, пришедшее во время ожидания команды, чтобы цикл
-/// опроса всё равно его доставил. Потеря оставила бы эндпоинт «outstanding»
-/// навсегда: он бы не переармировался, и ввод молча умер бы.
 fn defer_event(ctrl: &mut Controller, ev: Trb) {
     // Ограниченно: очередь осушается каждый poll, а команда ждёт одно завершение.
-    // Полная очередь означает серьёзную проблему, но потерять отчёт лучше, чем растить
-    // кучу ядра без границы.
     if ctrl.deferred_events.len() < 64 {
         ctrl.deferred_events.push(ev);
     }
 }
 
 /// Следующее событие для цикла опроса: сначала отложенные transfer events (они
-/// старее того, что ещё в кольце), затем само кольцо.
 fn next_poll_event(ctrl: &mut Controller, budget: u32) -> Option<Trb> {
     if let Some(ev) = ctrl.deferred_events.pop() {
         return Some(ev);
@@ -1790,12 +1565,6 @@ fn ctx_addr(phys: u64) -> (u32, u32) {
 // ─── Перечисление ────────────────────────────────────────────────────────────
 
 // ─── Подъём порта: исполнитель чистой политики ──────────────────────────────
-//
-// Решения принимаются в `xhci_hub.rs` и проверены host-тестами на симулированных
-// портах. Этот участок лишь выполняет один побочный эффект, который просит
-// политика, и синхронизирует копию для экрана. Ожидания USB2 debounce/reset здесь
-// не блокируют: это дедлайны `PortPolicy`, проверяемые раз за poll, поэтому
-// отсчёт boot-меню продолжается, а зависший порт стоит одного чтения регистра.
 
 /// Декодировать сырое слово PORTSC в тип наблюдения политики.
 fn observe_portsc(raw: u32) -> PortObservation {
@@ -1813,17 +1582,9 @@ fn observe_portsc(raw: u32) -> PortObservation {
 }
 
 /// Выполнить один шаг политики порта для `port`.
-///
-/// Вызывается циклически (один порт за [`poll`]), поэтому каждая state machine
-/// получает один ограниченный шаг за проход. Это и есть кооперативное ожидание,
-/// нужное boot-меню: порт в debounce или в ожидании PRC трогается один раз, его
-/// дедлайн сравнивается, и poll возвращается.
 fn poll_port(ctrl: &mut Controller, port: u8) {
     if let Some(si) = ctrl.slots.iter().position(|s| s.port == port) {
         // Слот живёт, пока CCS=1. Ранний возврат по одному лишь `slot.port`
-        // означал, что выдёргивание не замечается: слот остаётся, порт больше
-        // никогда не перечисляется, а `MscDevice` продолжает отдавать I/O в
-        // исчезнувшее устройство.
         if rd32(ctrl.op, portsc(port)) & PORTSC_CCS != 0 {
             return;
         }
@@ -1853,7 +1614,6 @@ fn poll_port(ctrl: &mut Controller, port: u8) {
         Step::PowerOn => {
             // Запись идёт через neutral-значение (PED/PR/WPR/LWS должны быть 0), PP читается
             // обратно; контроллер, потерявший запись, не должен оставить порт обесточенным и
-            // молчащим.
             if !power_on_port(ctrl, port) {
                 policy_fail(ctrl, port, obs, now, FailReason::NoPower);
                 port_failure(ctrl, port, FailReason::NoPower, raw);
@@ -1868,7 +1628,6 @@ fn poll_port(ctrl: &mut Controller, port: u8) {
             match resume_port(ctrl, port) {
                 Some(_speed) => {
                     // Resume подождал свои 20 мс; следующий шаг политики увидит U0 и вернёт
-                    // Enumerate. Reset здесь не пишется.
                     sync_diag(ctrl, port);
                 }
                 None => {
@@ -1883,13 +1642,6 @@ fn poll_port(ctrl: &mut Controller, port: u8) {
 }
 
 /// Поднять PP с readback (и ограниченным повтором) — никогда не оставлять порт
-/// выключенным.
-///
-/// `xhci_set_port_power()` из `xhci-hub.c` пишет `xhci_hub_state_to_neutral()` | PP
-/// и читает регистр обратно один раз. У этого драйвера нет hub workqueue для
-/// повтора потерянной записи, поэтому он повторяет несколько раз и только затем
-/// сообщает `no-power`; политика отступает и возвращается к `PowerOn`, так что
-/// порт не остаётся без питания.
 fn power_on_port(ctrl: &mut Controller, port: u8) -> bool {
     let off = portsc(port);
     for _ in 0..3 {
@@ -1910,18 +1662,9 @@ fn power_on_port(ctrl: &mut Controller, port: u8) -> bool {
 }
 
 /// Сбросить устаревшие change-биты и записать PR (USB2) или WPR (USB3).
-///
-/// Политика уже перешла в `ResetWait`; `pre` — сырой PORTSC, из которого принято
-/// решение.
 fn start_port_reset(ctrl: &mut Controller, port: u8, warm: bool, raw: u32) {
     let off = portsc(port);
     // `xhci_hub_control`, case USB_PORT_FEAT_RESET (`xhci-hub.c`):
-    //     portsc = xhci_hub_state_to_neutral(portsc);
-    //     portsc |= PORT_RESET;
-    //     writel(portsc);
-    // Change-биты здесь НЕ очищаются: neutral-значение пишет 0 во все W1C-биты, а
-    // change-биты подтверждаются только после того, как порт включился и удержался
-    // (см. `enumerate_port`).
     let sc = rd32(ctrl.op, off);
     let bit = if warm { PORTSC_WPR } else { PORTSC_PR };
     wr32(ctrl.op, off, port_state_to_neutral(sc) | bit);
@@ -1930,20 +1673,11 @@ fn start_port_reset(ctrl: &mut Controller, port: u8, warm: bool, raw: u32) {
 }
 
 /// Политика сообщила устойчивый PED+U0: подтвердить change-биты и передать порт
-/// перечислению.
-///
-/// Повторное чтение после reset — последний шанс увидеть потерю: если PED исчез
-/// между проверкой устойчивости и этим чтением, попытка записывается как
-/// `lost-after-reset`, и драйвер отступает (сразу не сбрасывает — следующий шаг
-/// политики сначала наблюдает).
 fn enumerate_port(ctrl: &mut Controller, port: u8, speed: u8, now: u64) {
     let off = portsc(port);
     let had_reset = ctrl.diag[port as usize - 1].policy.attempt_had_reset();
     let pre = rd32(ctrl.op, off);
     // `hub_port_reset` очищает C_PORT_RESET после завершения reset и включения
-    // порта (usb_clear_port_feature(C_RESET)). Порядок тот же: порт уже удержал
-    // PED+U0 в течение STABLE_US, а запись нейтральна, кроме W1C change-битов —
-    // PED=1 она записать не может и порт не отключит.
     wr32(
         ctrl.op,
         off,
@@ -1973,10 +1707,6 @@ fn enumerate_port(ctrl: &mut Controller, port: u8, speed: u8, now: u64) {
         }
     } else {
         // Конкретная стадия перечисления (`device-descriptor`, `no-hid-interface`, …)
-        // уже записана в `enumerate_slot`; сохраняем её и обновляем только retry-учёт,
-        // чтобы следующая попытка началась с reset после backoff.
-        // Перечисление может блокироваться на таймаутах дескрипторов, поэтому backoff
-        // стартует от момента реального отказа, а не от предшествовавшего reset.
         let failed_at = fsm_now(ctrl);
         let _ = ctrl
             .diag
@@ -1997,7 +1727,6 @@ fn enumerate_port(ctrl: &mut Controller, port: u8, speed: u8, now: u64) {
 }
 
 /// Записать отказ политики/драйвера и залогировать его кратко: стадия, число
-/// попыток и пауза до повтора.
 fn port_failure(ctrl: &mut Controller, port: u8, reason: FailReason, raw: u32) {
     let stage = reason.stage();
     let was_last_fail = ctrl.last_fail.map_or(true, |(p, _, _)| p != port);
@@ -2007,7 +1736,6 @@ fn port_failure(ctrl: &mut Controller, port: u8, reason: FailReason, raw: u32) {
     let failures = ctrl.diag[port as usize - 1].policy.failures();
     let retry_ms = xhci_hub::backoff_us(failures) / 1_000;
     // Первые попытки и каждая 8-я: ограниченно, чтобы навсегда мёртвый порт не
-    // заливал serial. Полный снимок порта печатает команда `usb`.
     if failures <= 3 || failures % 8 == 0 || was_last_fail {
         crate::warn!(
             "xhci: port {}: {} (attempt {}, retry in {} ms)",
@@ -2020,7 +1748,6 @@ fn port_failure(ctrl: &mut Controller, port: u8, reason: FailReason, raw: u32) {
 }
 
 /// Применить отказ политики, решение о котором принято вне `step` (проверки
-/// PP/resume/после reset).
 fn policy_fail(
     ctrl: &mut Controller,
     port: u8,
@@ -2045,9 +1772,6 @@ fn port_speed(sc: u32) -> u8 {
 }
 
 /// Программно разбудить порт, чей линк в suspended с включённым устройством.
-///
-/// Для USB2-порта запись PLS=U0 с LWS=1 запускает resume-сигнализацию (20 мс,
-/// USB2 §7.1.7.7); для USB3 — resume линка. Затем оба сообщают U0.
 fn resume_port(ctrl: &mut Controller, port: u8) -> Option<u8> {
     let off = portsc(port);
     let cur = rd32(ctrl.op, off);
@@ -2086,7 +1810,6 @@ fn resume_port(ctrl: &mut Controller, port: u8) -> Option<u8> {
 }
 
 /// Принять уже включённый порт: подтвердить change-биты (neutral-запись, PED=1 не
-/// возвращается) и запомнить скорость.
 fn adopt(ctrl: &mut Controller, port: u8, speed: u8, stage: &'static str, sc: u32) -> u8 {
     let off = portsc(port);
     let cur = rd32(ctrl.op, off);
@@ -2148,7 +1871,6 @@ fn control_in(
     };
     ring_doorbell(ctrl, slot_id, 1);
     // Могут прийти два события: data-стадия и status-стадия. Ждём то, что несёт
-    // завершение status TRB (эндпоинт 1, IOC установлен).
     let mut result = None;
     for _ in 0..8 {
         let ev = next_event(ctrl, 1_000_000)?;
@@ -2157,7 +1879,6 @@ fn control_in(
         }
         if ev.endpoint_id() != 1 {
             // Transfer event HID-эндпоинта завершился, пока ждём EP0: сохраняем его для
-            // цикла опроса, а не проглатываем отчёт.
             defer_event(ctrl, ev);
             continue;
         }
@@ -2178,10 +1899,6 @@ fn control_in(
 }
 
 /// Выполнить control-передачу БЕЗ data-стадии (стандартный OUT-запрос).
-///
-/// SET_CONFIGURATION обязателен: без него устройство остаётся
-/// неконфигурированным, interrupt-эндпоинт отвечает STALL, и путь отчётов вечно
-/// читает `cc=6` (stall) — клавиатура перечисляется, но не печатает.
 fn control_no_data(
     ctrl: &mut Controller,
     slot_index: usize,
@@ -2198,8 +1915,6 @@ fn control_no_data(
         let dw1 = index as u32;
         let dw3 = ((TRB_SETUP as u32) << 10) | TRB_IDT | TRT_NO_DATA;
         // Поле status Setup TRB — длина SETUP PACKET, всегда 8, даже для запроса без
-        // data-стадии (стадия задаётся TRT=0). 0 здесь заставлял контроллер отклонить всю
-        // передачу до того, как её увидит устройство.
         slot.ep0.push(dw0, dw1, 8, dw3);
         // Status-стадия: для передачи без data-стадии status — IN.
         slot.ep0
@@ -2216,7 +1931,6 @@ fn control_no_data(
         }
         if ev.endpoint_id() != 1 {
             // Transfer event HID-эндпоинта пришёл, пока ПЕРЕЧИСЛЕНИЕ отправляло
-            // control-запрос; сохраняем его для цикла опроса.
             defer_event(ctrl, ev);
             continue;
         }
@@ -2231,12 +1945,6 @@ fn control_no_data(
 }
 
 /// Выполнить control-передачу с data-стадией OUT.
-///
-/// SEND_ENCAPSULATED_COMMAND несёт сообщение RNDIS в data-стадии: setup TRB
-/// объявляет длину и `TRT_OUT`, data TRB идёт OUT без IOC (завершение несёт
-/// status-стадия), status TRB — IN с IOC. Порядок важен: без `TRT_OUT`
-/// контроллер ждал бы данные в другую сторону, а устройство не увидело бы
-/// команду вовсе.
 fn control_out(
     ctrl: &mut Controller,
     slot_index: usize,
@@ -2326,8 +2034,6 @@ impl RndisTransport for Ep0Transport<'_> {
             return None;
         }
         // GET_ENCAPSULATED_RESPONSE: class, interface, IN (0xA1/0x01). Устройство
-        // может ответить не сразу; несколько GET подряд покрывают эту задержку,
-        // не пересылая команду повторно.
         for _ in 0..4 {
             let got = control_in(
                 self.ctrl,
@@ -2375,13 +2081,11 @@ fn enable_slot(ctrl: &mut Controller) -> Option<usize> {
         return None;
     }
     // Стадию порта записывает вызывающий, который знает порт; сама команда слота
-    // сообщает лишь, был ли у контроллера свободный слот.
     let id = ev.slot_id();
     if id == 0 {
         return None;
     }
     // Запись device context для этого слота должна указывать на device context до
-    // выдачи ADDRESS_DEVICE.
     let ep0 = Ring::new("ep0 ring")?;
     let input_ctx = DmaFrame::new_zeroed("input context")?;
     let device_ctx = DmaFrame::new_zeroed("device context")?;
@@ -2437,10 +2141,6 @@ fn address_device(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         );
         write_volatile(slot_ctx.add(1), (port as u32) << SLOT_CTX_PORT_SHIFT);
         // EP0 context. DWORD 0 несёт только interval (0 для control-эндпоинта); CErr,
-        // тип эндпоинта и максимальный размер пакета живут в DWORD 1. Раскладка важна:
-        // CErr и max packet в DWORD 0 попадают в interval и оставляют EP info 2 пустым.
-        // Control-передачи могут выживать на дефолтах EP0 устройства, поэтому ошибка
-        // незаметна, пока не нужно сконфигурировать interrupt-эндпоинт.
         let ep_ctx = (input + ctx_size * 2) as *mut u32;
         write_volatile(ep_ctx, 0);
         write_volatile(
@@ -2455,8 +2155,6 @@ fn address_device(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
     let _ = device_ctx_phys;
 
     // Параметр TRB — ГОСТЕВОЙ ФИЗИЧЕСКИЙ адрес; `input` — виртуальный адрес HHDM.
-    // Виртуальный адрес заставлял контроллер читать чужую память и отклонять команду
-    // с TRB error (cc=5).
     let (a0, a1) = ctx_addr(input_phys);
     let ev = command(
         ctrl,
@@ -2483,12 +2181,6 @@ fn address_device(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
 }
 
 /// Обновить максимальный размер пакета EP0 после чтения первого дескриптора.
-///
-/// Full/low-speed устройство может начать с 8-байтного EP0 и сообщить настоящий
-/// `bMaxPacketSize0` только в дескрипторе устройства; чтение 18-байтного
-/// дескриптора через 8-байтный EP0 на реальном железе падает. Evaluate Context —
-/// штатный способ изменить размер: input context снова несёт slot и EP0
-/// контексты.
 fn evaluate_ep0_max_packet(ctrl: &mut Controller, slot_index: usize, max_packet: u32) -> bool {
     let ctx_size = ctrl.ctx_size;
     let (input, input_phys, ep0_phys, slot_id, port, speed) = {
@@ -2539,17 +2231,6 @@ fn evaluate_ep0_max_packet(ctrl: &mut Controller, slot_index: usize, max_packet:
 }
 
 /// Сконфигурировать все эндпоинты устройства ОДНОЙ командой Configure Endpoint.
-///
-/// Поле «Context Entries» slot context должно быть старшим DCI, который несёт
-/// device context; добавление эндпоинтов по одному переписывало бы slot context и
-/// слало N команд на N интерфейсов. Совместная конфигурация HID и RNDIS ещё и
-/// согласует состояние эндпоинтов xHCI с единственным SET_CONFIGURATION: у
-/// телефона communication- и data-интерфейсы принадлежат одной конфигурации, и
-/// раздельные Configure Endpoint оставили бы часть эндпоинтов без контекста.
-///
-/// `wMaxPacketSize` эндпоинта — нижняя граница буфера передачи: interrupt-передача
-/// может законно доставить полный пакет, а запрос короче — это babble (код
-/// завершения 3). Bulk-буферы берутся с запасом на целый Ethernet-кадр.
 fn configure_endpoints(
     ctrl: &mut Controller,
     slot_index: usize,
@@ -2572,8 +2253,6 @@ fn configure_endpoints(
         )
     };
     // Сначала кольца и буферы: их физические адреса идут в контексты эндпоинтов. При
-    // отказе Vec/Option дропаются и возвращают кадры в PMM, так что неудачный Configure
-    // Endpoint ничего не оставляет.
     let mut eps: Vec<HidEndpoint> = Vec::with_capacity(ifaces.len());
     for (i, iface) in ifaces.iter().enumerate() {
         let Some(ring) = Ring::new("hid ring") else {
@@ -2633,7 +2312,6 @@ fn configure_endpoints(
             let in_dci = dci_of(iface.bulk_in_addr);
             let out_dci = dci_of(iface.bulk_out_addr);
             // Один DCI не может принадлежать двум эндпоинтам: композитный
-            // дескриптор, переиспользующий номер, отвергается до Configure Endpoint.
             if in_dci == out_dci || eps.iter().any(|e| e.dci == in_dci || e.dci == out_dci) {
                 crate::warn!(
                     "xhci: RNDIS endpoints {:#04x}/{:#04x} collide with another interface's DCI",
@@ -2709,7 +2387,6 @@ fn configure_endpoints(
                 return false;
             };
             // 64 KiB одним куском — штатный data-буфер; при фрагментации PMM
-            // fallback 4 KiB честен, но медленнее (8 секторов за команду).
             let data = match MscBuf::new(16) {
                 Some(buf) => buf,
                 None => {
@@ -2776,8 +2453,6 @@ fn configure_endpoints(
         for (ep, iface) in eps.iter().zip(ifaces.iter()) {
             let ep_ctx = (input + ctx_size * (1 + ep.dci as usize)) as *mut u32;
             // xHCI хранит polling interval как log2(микрокадров) для high/super-speed
-            // (поэтому USB bInterval=1 — поле 0) и как число кадров для full/low speed. Сырой
-            // bInterval давал 2^bInterval.
             let interval_field: u32 = if speed == SPEED_HIGH || speed == SPEED_SUPER {
                 (iface.interval.saturating_sub(1) & 0x0F) as u32
             } else {
@@ -2796,7 +2471,6 @@ fn configure_endpoints(
         }
         if let Some(r) = rndis_ep.as_ref() {
             // Bulk-эндпоинты: interval 0, CErr 3, тип 6 (IN) / 2 (OUT). wMaxPacketSize
-            // передаётся маской: биты множителя high-speed у bulk не используются.
             for (dci, ep_type, mps, ring_phys) in [
                 (
                     r.bulk_in_dci,
@@ -2825,8 +2499,6 @@ fn configure_endpoints(
         }
         if let Some(m) = msc_link.as_ref() {
             // BOT использует обе bulk-точки: IN для данных и CSW, OUT для CBW и
-            // данных записи. CErr=3 — чтобы одна испорченная передача не
-            // отключала эндпоинт.
             for (dci, ep_type, mps, ring_phys) in [
                 (
                     m.in_dci,
@@ -2892,15 +2564,12 @@ fn enumerate_with_speed(ctrl: &mut Controller, port: u8, speed: u8) -> bool {
     let ok = enumerate_slot(ctrl, slot_index, port, speed);
     if !ok {
         // Неудачное перечисление НЕ должно оставлять слот: цикл опроса пропускает порт,
-        // у которого слот существует, и повтор никогда бы не выполнился, а у контроллера
-        // всего 64 слота.
         release_slot(ctrl, slot_index);
     }
     ok
 }
 
 /// Обработать физическое отключение: пометить MSC-канал мёртвым ДО освобождений,
-/// поставить REMOVE-задание storage-потоку и снять слот.
 fn disconnect_slot(ctrl: &mut Controller, slot_index: usize, port: u8) {
     if let Some(msc) = ctrl.slots.get(slot_index).and_then(|s| s.msc.as_ref()) {
         msc.dead.store(true, Ordering::SeqCst);
@@ -2931,7 +2600,6 @@ fn release_slot(ctrl: &mut Controller, slot_index: usize) {
     }
     if let Some(msc) = slot.msc.as_ref() {
         // Сначала флаг, потом всё остальное: storage-поток и открытые fd должны
-        // увидеть смерть раньше, чем контроллер забудет эндпоинты.
         msc.dead.store(true, Ordering::SeqCst);
         MSC_REMOVED.lock().push(MscRemoval {
             usb_index: msc.usb_index,
@@ -2968,7 +2636,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         return false;
     }
     // Дескриптор устройства: сначала 8 байт (у full-speed устройства на этом этапе
-    // может быть только 8-байтный EP0), затем все 18.
     let Some(head) = get_descriptor(ctrl, slot_index, 1, 0, 8) else {
         ctrl.fail(port, "device-descriptor", 0);
         crate::warn!("xhci: port {}: no device descriptor", port);
@@ -2981,8 +2648,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
     let vendor = u16::from_le_bytes([head[0], head[1]]);
     let product = u16::from_le_bytes([head[2], head[3]]);
     // Первые 8 байт несут bMaxPacketSize0 в смещении 7. Для full/low speed
-    // контроллеру сказано 8; если устройство говорит иначе, обновить EP0 до запроса
-    // 18-байтного дескриптора, иначе длинное чтение на реальном железе падает.
     let device_mps = head[7] as u32;
     let assumed_mps = ep0_max_packet(speed);
     if device_mps != assumed_mps && matches!(device_mps, 8 | 16 | 32 | 64) {
@@ -3030,9 +2695,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         class => crate::debug!("xhci: port {} device class {:#04x}", port, class),
     }
     // Конфигурация: перебрать индексы, пока не найдётся RNDIS или HID. Устройство
-    // может выставить RNDIS не первой конфигурацией; QEMU — первой, телефон —
-    // обычно единственной. Ограничение четырьмя не даёт лживому bNumConfigurations
-    // крутить цикл на мс.
     let n_configs = dev[17].max(1).min(4);
     let mut parsed: Option<(Vec<HidIface>, Option<RndisIface>, Option<MscIface>)> = None;
     for ci in 0..n_configs {
@@ -3068,10 +2730,7 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         return false;
     };
     // Привязывать только boot-интерфейсы клавиатуры/мыши. HID-интерфейс с protocol 0
-    // (consumer/system/vendor-коллекции, даже у клавиатуры с boot-интерфейсом) не
-    // имеет раскладки, которую драйвер разбирает; привязка сожгла бы кольцо и буфер
     // ради отчётов, которые `usb_hid` обязан игнорировать. Пропущенные интерфейсы
-    // логируются на debug.
     let mut chosen: Vec<HidIface> = Vec::new();
     for iface in ifaces {
         if !usb_hid_report::bindable(iface.subclass, iface.protocol) {
@@ -3116,16 +2775,12 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         return false;
     };
     // SET_CONFIGURATION активирует устройство (без него все эндпоинты отвечают STALL), и
-    // именно по bConfigurationValue устройство решает, какой из наборов интерфейсов
-    // (RNDIS против CDC ECM у QEMU) сейчас активно.
     if !control_no_data(ctrl, slot_index, 0x00, 9, config_value as u16, 0) {
         ctrl.fail(port, "set-configuration", config_value as u32);
         crate::warn!("xhci: port {}: SET_CONFIGURATION failed", port);
         return false;
     }
     // GET_MAX_LUN читается сразу после SET_CONFIGURATION: это class-запрос на
-    // EP0, bulk-контексты ему не нужны. Устройство может ответить STALL — спека
-    // BOT разрешает трактовать это как LUN 0, и это не ошибка перечисления.
     let mut max_lun = 0u8;
     if let Some(iface) = msc.as_ref() {
         match control_in(ctrl, slot_index, 0xA1, 0xFE, 0, iface.interface as u16, 1) {
@@ -3140,8 +2795,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         }
     }
     // RNDIS поднимается до Configure Endpoint: INIT/QUERY/SET идут через EP0 и не
-    // требуют bulk-контекстов, зато после неудачи незачем конфигурировать пару,
-    // которой никто не будет пользоваться.
     let mut rndis_link: Option<(RndisIface, usb_rndis::LinkInfo)> = None;
     if let Some(iface) = rndis {
         let mut transport = Ep0Transport {
@@ -3159,7 +2812,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
                     iface.data_interface
                 );
                 // Если HID на этом устройстве нет, слот бесполезен: без RNDIS здесь
-                // нечего привязывать, и повтор с reset — правильный путь.
                 if chosen.is_empty() {
                     ctrl.fail(port, "rndis-init", 0);
                     return false;
@@ -3168,10 +2820,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
         }
     }
     // SET_PROTOCOL(0) = BOOT (HID 1.11 §7.2.6): boot фиксирует раскладку 8 байт для
-    // клавиатуры и 3 для мыши. Устройство может отказать (STALL): остаёмся в report
-    // protocol, записываем это, чтобы парсер не выдавал его за boot, и сохраняем
-    // эндпоинт — best-effort раскладки `usb_hid` лучше мёртвой клавиатуры.
-    // SET_IDLE(0) = отчёт только при изменении.
     let mut modes: Vec<ReportMode> = Vec::with_capacity(chosen.len());
     for iface in &chosen {
         let mode = if control_no_data(ctrl, slot_index, 0x21, 0x0B, 0, iface.interface as u16) {
@@ -3196,7 +2844,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
     let rndis_iface = rndis_link.as_ref().map(|(iface, _)| iface);
     if !configure_endpoints(ctrl, slot_index, &chosen, &modes, rndis_iface, msc.as_ref()) {
         // Configure Endpoint не состоялся: состояние RNDIS уже выставлено, и без
-        // сброса сетевой поток увидел бы «готовый» канал без единого эндпоинта.
         usb_rndis::reset();
         ctrl.fail(port, "configure-endpoint", 0);
         return false;
@@ -3211,8 +2858,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
     ctrl.stage(port, stage, chosen.len() as u32);
     for (iface, ep) in chosen.iter().zip(ctrl.slots[slot_index].hid.iter()) {
         // Boot class: 0 — нет, 1 — клавиатура, 2 — мышь. `mode` — чего достиг
-        // SET_PROTOCOL; `report` — размер буфера передачи из wMaxPacketSize (>= целого
-        // пакета, поэтому babble исключён).
         crate::info!(
             "xhci: HID device on port {}: iface={} subclass={} protocol={} ep={:#04x} report={}B mode={} maxpkt={}",
             port,
@@ -3227,8 +2872,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
     }
     if let Some((iface, info)) = rndis_link {
         // Строка, которую E2E-сценарий и человек ищут в serial: интерфейсы, MAC и
-        // состояние канала. medium=0 — 802.3; max_transfer — то, что объявило
-        // устройство, и по нему видно, влезает ли кадр в один конверт.
         crate::info!(
             "usb-rndis: iface={} data={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link=up medium={} max_transfer={}",
             iface.comm_interface,
@@ -3245,8 +2888,6 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
     }
     if let Some(iface) = msc.as_ref() {
         // Единственная строка, по которой serial-лог показывает, что mass
-        // storage перечислен; probe (INQUIRY/capacity) делает storage-поток
-        // после poll, чтобы не держать CONTROLLER во время BOT-команд.
         crate::info!(
             "usb-msc: iface={} ep_in={:#04x} ep_out={:#04x} mps={}/{} max_lun={}",
             iface.interface,
@@ -3262,17 +2903,12 @@ fn enumerate_slot(ctrl: &mut Controller, slot_index: usize, port: u8, speed: u8)
 }
 
 /// Один проход опроса: перечислить новые подключения, затем собрать HID-отчёты и
-/// передать их в [`crate::drivers::usb_hid`].
 pub fn poll() {
     let mut guard = CONTROLLER.lock();
     let Some(ctrl) = guard.as_mut() else {
         return;
     };
     // Остановленный контроллер — худший отказ драйвера: HCH=1 означает, что он
-    // перестал обходить кольца, и регистры портов хранят значения на момент смерти.
-    // Если этого не замечать, экран показывает замороженное состояние как живое и
-    // повторяет записи, которых контроллер не видит. Обнаружить, запомнить
-    // доказывающие регистры и перезапустить.
     if rd32(ctrl.op, OP_USBSTS) & USBSTS_HCH != 0 {
         ctrl.halts = ctrl.halts.saturating_add(1);
         let cmd = rd32(ctrl.op, OP_USBCMD);
@@ -3300,18 +2936,11 @@ pub fn poll() {
         crate::debug!("xhci: controller restarted (halt #{})", ctrl.halts);
     }
     // 1. За poll продвигать политику ОДНОГО порта, циклически. Политика не
-    //    блокируется (debounce/reset/backoff — дедлайн, проверяемый на следующих
-    //    poll), поэтому медленный или мёртвый порт стоит одного чтения PORTSC за
-    //    проход, а отсчёт boot-меню продолжается. Один порт за poll ещё и не даёт
-    //    перечислению нового устройства задержать дедлайны остальных больше чем на
-    //    проход.
     let port = ctrl.next_port;
     ctrl.next_port = if port >= ctrl.ports { 1 } else { port + 1 };
     poll_port(ctrl, port);
 
     // 2. Вооружить каждый простаивающий HID interrupt-IN эндпоинт. Завершения
-    //    собираются после, а не по эндпоинту, чтобы завершение одного устройства не
-    //    проглатывалось при обслуживании другого.
     for si in 0..ctrl.slots.len() {
         let slot_id = ctrl.slots[si].id;
         for hi in 0..ctrl.slots[si].hid.len() {
@@ -3337,7 +2966,6 @@ pub fn poll() {
         }
     }
     // 3. RNDIS: вооружить bulk-IN и отправить не больше одного кадра из TX-очереди.
-    //    Кольца и очереди разные, поэтому отправка кадра не может задержать приём.
     for si in 0..ctrl.slots.len() {
         let slot_id = ctrl.slots[si].id;
         let in_dci = {
@@ -3402,8 +3030,6 @@ pub fn poll() {
         }
     }
     // Keepalive — обычный control-запрос, bulk-трафику он не мешает: у EP0 своё
-    // кольцо. Опрос идёт по счётчику poll'ов, а не по тикам, чтобы работать и в
-    // boot-меню, где тик планировщика может не двигаться.
     if usb_rndis::keepalive_due() {
         if let Some(si) = ctrl.slots.iter().position(|s| s.rndis.is_some()) {
             let (iface, xid) = {
@@ -3425,7 +3051,6 @@ pub fn poll() {
         }
     }
     // 4. Собрать события завершения. Каждое transfer event несёт slot и эндпоинт;
-    //    маршрутизировать по ним.
     let mut events = 0usize;
     while events < 64 {
         let Some(ev) = next_poll_event(ctrl, 0) else {
@@ -3441,7 +3066,6 @@ pub fn poll() {
             continue;
         };
         // RNDIS bulk-эндпоинты имеют собственные DCI; HID-поиск ниже их не
-        // перехватывает, но явная ветка делает маршрут читаемым.
         if ctrl.slots[si]
             .rndis
             .as_ref()
@@ -3466,7 +3090,6 @@ pub fn poll() {
             continue;
         };
         // Снять снимок нужного завершению; держать заимствования слота короткими,
-        // потому что восстановление шлёт команду через `ctrl`.
         let (len, mode, subclass, protocol, buf_virt) = {
             let hid = &ctrl.slots[si].hid[hi];
             (
@@ -3515,8 +3138,6 @@ pub fn poll() {
             continue;
         }
         // Ошибка передачи (babble, data-buffer error, stall, USB transaction error, …):
-        // восстановить, а не отключать эндпоинт с первой ошибкой. Отключение — последнее
-        // средство, после `MAX_RECOVERIES` неудачных reset.
         let (previous, iface) = {
             let hid = &ctrl.slots[si].hid[hi];
             (hid.recoveries, hid.iface)
@@ -3539,7 +3160,6 @@ pub fn poll() {
                     usb_hid_report::MAX_RECOVERIES
                 );
                 // Ошибка пришла от этого TRB, поэтому незавершённых TRB в кольце нет: следующий
-                // poll положит новый Normal TRB.
                 ctrl.slots[si].hid[hi].ring.outstanding = false;
             }
             RecoveryAction::Disable => {
@@ -3559,8 +3179,6 @@ pub fn poll() {
 }
 
 /// Завершение bulk-IN RNDIS: разобрать батч конвертов и отдать кадры сетевому
-/// стеку. Ошибка передачи восстанавливается Reset Endpoint, как у HID: без этого
-/// одна babble-передача выключила бы сеть до перезагрузки.
 fn handle_rndis_in(ctrl: &mut Controller, si: usize, ev: Trb) {
     let (len, buf_virt, dci) = {
         let Some(r) = ctrl.slots[si].rndis.as_ref() else {
@@ -3629,7 +3247,6 @@ fn handle_rndis_in(ctrl: &mut Controller, si: usize, ev: Trb) {
 }
 
 /// Завершение bulk-OUT RNDIS. Кадр уже в TX-очереди не хранится: потеря
-/// восстанавливается ретрансмиссией TCP, а не повтором на уровне USB.
 fn handle_rndis_out(ctrl: &mut Controller, si: usize, ev: Trb) {
     let (dci, iface) = {
         let Some(r) = ctrl.slots[si].rndis.as_ref() else {
@@ -3685,11 +3302,6 @@ fn handle_rndis_out(ctrl: &mut Controller, si: usize, ev: Trb) {
 }
 
 /// Восстановить остановленный эндпоинт командой xHCI Reset Endpoint (TRB
-/// type 14: slot id в битах 24-31, DCI в 16-20).
-///
-/// Просто переармировать нельзя: ошибка передачи переводит эндпоинт в Halted, и
-/// повторная постановка TRB даёт ту же ошибку. Reset Endpoint возвращает эндпоинт
-/// в Stopped/Running, чтобы Normal TRB следующего poll выполнился.
 fn reset_endpoint(ctrl: &mut Controller, slot_id: u8, dci: u8) -> bool {
     let ev = command(
         ctrl,
@@ -3702,17 +3314,9 @@ fn reset_endpoint(ctrl: &mut Controller, slot_id: u8, dci: u8) -> bool {
 }
 
 // ─── Bulk-Only Transport: синхронная команда ────────────────────────────────
-//
-// Команда выполняется ВЫЗЫВАЮЩИМ потоком, а не `usb`-потоком: `BlockDevice`
-// синхронный, его вызывает ext2 под `tx_lock` (спинлок с выключенными
-// прерываниями), и «разбудить usb-поток и поспать» здесь задеадлочило бы
-// машину. Поэтому BOT берёт `CONTROLLER`, кладёт CBW/data/CSW и сам ждёт
-// transfer events; `poll()` в это время не выполняется, зато между командами
 // снова получает лок и обслуживает HID/RNDIS.
 
 /// Ожидание одного transfer event с настоящим дедлайном по TSC. Без
-/// калиброванных часов остаётся бюджет спин-итераций: он не равен времени, но
-/// отличает «событие не пришло» от вечного ожидания.
 struct MscWait {
     use_clock: bool,
     deadline_us: u64,
@@ -3748,8 +3352,6 @@ impl MscWait {
 }
 
 /// Ждать transfer event именно для `(slot_id, dci)`. События других эндпоинтов
-/// откладываются, чтобы их забрал `poll()`: проглотить отчёт HID значило бы
-/// потерять ввод.
 fn msc_wait_event(
     ctrl: &mut Controller,
     slot_id: u8,
@@ -3772,14 +3374,12 @@ fn msc_wait_event(
                 defer_event(ctrl, ev);
             }
             // Смена состояния порта не относится к передаче; `poll()` увидит её
-            // на следующем проходе (CSC остаётся выставленным).
             _ => {}
         }
     }
 }
 
 /// Один Normal TRB в bulk-кольцо и ожидание его завершения. Возвращает
-/// `(completion_code, residual)`.
 fn msc_bulk(
     ctrl: &mut Controller,
     slot_id: u8,
@@ -3818,11 +3418,6 @@ fn msc_bulk(
 }
 
 /// Полный Reset Recovery (BOT 1.0 §5.3.4): Bulk-Only Reset, CLEAR_FEATURE(HALT)
-/// на обеих точках, Reset Endpoint и перемотка dequeue на следующий TRB.
-///
-/// Одного Reset Endpoint мало после таймаута: контроллер мог не забрать
-/// поставленный TRB, и его внутренний dequeue остался на нём. Set TR Dequeue
-/// Pointer возвращает контроллер ровно к нашему producer-указателю.
 fn msc_recover(ctrl: &mut Controller, slot_index: usize, slot_id: u8) -> bool {
     let (iface, in_dci, out_dci, in_ring, out_ring, in_deq, out_deq) = {
         let Some(slot) = ctrl.slots.get(slot_index) else {
@@ -3858,7 +3453,6 @@ fn msc_recover(ctrl: &mut Controller, slot_index: usize, slot_id: u8) -> bool {
     // Bulk-Only Mass Storage Reset — class-запрос на интерфейс, без data-стадии.
     let reset_ok = control_no_data(ctrl, slot_index, 0x21, 0xFF, 0, iface as u16);
     // CLEAR_FEATURE(ENDPOINT_HALT) для обеих точек; ошибку игнорируем, как
-    // предписывает BOT: не-halted эндпоинт отвечает STALL, и это нормально.
     let in_addr = ep_addr_of_dci(in_dci);
     let out_addr = ep_addr_of_dci(out_dci);
     let _ = control_no_data(ctrl, slot_index, 0x02, 1, 0, in_addr as u16);
@@ -3869,7 +3463,6 @@ fn msc_recover(ctrl: &mut Controller, slot_index: usize, slot_id: u8) -> bool {
     let out_ok = msc_set_dequeue(ctrl, slot_id, out_dci, out_ring, out_deq.0, out_deq.1) && out_ok;
     if let Some(msc) = ctrl.slots.get_mut(slot_index).and_then(|s| s.msc.as_mut()) {
         // Новый тег после recovery: старый CSW, если он всё-таки придёт, не
-        // совпадёт и будет отвергнут, а не принят за ответ на новую команду.
         msc.tag = msc.tag.wrapping_add(1).max(1);
     }
     crate::warn!(
@@ -3888,7 +3481,6 @@ fn ep_addr_of_dci(dci: u8) -> u8 {
 }
 
 /// xHCI Set TR Dequeue Pointer (TRB type 16) для одного DCI: указатель на
-/// следующий TRB кольца и DCS из его cycle bit.
 fn msc_set_dequeue(
     ctrl: &mut Controller,
     slot_id: u8,
@@ -3911,8 +3503,6 @@ fn msc_set_dequeue(
 }
 
 /// Данные BOT-команды: IN пишется устройством в буфер, OUT читается из него.
-/// Один enum вместо двух почти одинаковых путей: retry/recovery не должны
-/// разъезжаться между чтением и записью.
 enum MscData<'a> {
     In(&'a mut [u8]),
     Out(&'a [u8]),
@@ -3928,7 +3518,6 @@ impl MscData<'_> {
 }
 
 /// Одна попытка BOT: CBW → data → CSW. Ошибки не лечатся здесь; вызывающий
-/// решает, повторять ли после recovery.
 fn msc_attempt(
     ctrl: &mut Controller,
     slot_index: usize,
@@ -4065,9 +3654,7 @@ fn msc_attempt(
 }
 
 /// Виртуальный адрес физического адреса DMA-кадра, уже принадлежащего каналу.
-///
 /// `phys_to_virt` — чистая арифметика HHDM; проверка владения здесь не нужна,
-/// потому что адреса приходят только из полей `MscLink`.
 fn cbw_phys_virt(_ctrl: &Controller, phys: u64) -> usize {
     crate::memory::vmm::phys_to_virt(phys) as usize
 }
@@ -4081,7 +3668,6 @@ fn map_cc(cc: u8) -> MscBotError {
 }
 
 /// Выполнить SCSI-команду с IN data-стадией. Возвращает число полученных байт.
-/// Синхронно, под `CONTROLLER`; см. комментарий над секцией.
 pub fn msc_bot_in(slot_id: u8, cdb: &[u8], data: &mut [u8]) -> Result<usize, MscBotError> {
     msc_bot_common(slot_id, cdb, MscData::In(data))
 }
@@ -4108,7 +3694,6 @@ fn msc_bot_common(slot_id: u8, cdb: &[u8], mut data: MscData<'_>) -> Result<usiz
         return Err(MscBotError::Dead);
     }
     // Одна повторная попытка после recovery — политика BOT §5.3.4. Счётчик
-    // recovery живёт в канале и сбрасывается успехом.
     let mut attempt = 0u8;
     loop {
         match msc_attempt(ctrl, slot_index, cdb, &mut data) {
@@ -4135,14 +3720,8 @@ fn msc_bot_common(slot_id: u8, cdb: &[u8], mut data: MscData<'_>) -> Result<usiz
 }
 
 /// Вернуть остановленный контроллер: сбросить, снова указать на наши кольца,
-/// запустить.
-///
-/// Всё нужное принадлежит `Controller` (кольца, DCBAA, массив scratchpad),
-/// поэтому эти кадры — поля: после сброса контроллер перечитывает их, и они
-/// должны оставаться нашими.
 fn restart_controller(ctrl: &mut Controller) -> bool {
     // Сначала стоп, затем сброс. Halt может быть HCE; запись в порт или команда его
-    // не снимут, а сброс контроллера — снимет.
     wr32(ctrl.op, OP_USBCMD, 0);
     let _ = spin_until(|| rd32(ctrl.op, OP_USBSTS) & USBSTS_HCH != 0, 200_000);
     wr32(ctrl.op, OP_USBCMD, USBCMD_HCRST);
@@ -4164,7 +3743,6 @@ fn restart_controller(ctrl: &mut Controller) -> bool {
         return false;
     }
     // Сброс контроллера забывает все слоты и порты; кольца начинаются с первого TRB
-    // снова с установленным cycle bit.
     for slot in ctrl.slots.iter() {
         if let Some(msc) = slot.msc.as_ref() {
             msc.dead.store(true, Ordering::SeqCst);
@@ -4203,11 +3781,6 @@ fn restart_controller(ctrl: &mut Controller) -> bool {
 }
 
 /// Цикл опроса, работающий в потоке ядра `usb`.
-///
-/// Один проход: перечислить новые подключения, затем собрать отчёты
-/// сконфигурированных HID-эндпоинтов. Сон в 1 мс между проходами ничего заметного
-/// не стоит (передачи переармируются, а не перезапускаются) и не мешает shell и
-/// сетевому насосу.
 pub fn usb_thread() {
     loop {
         poll();
@@ -4216,12 +3789,6 @@ pub fn usb_thread() {
 }
 
 /// Одна строка на порт, где есть (или было) устройство, для boot-меню.
-///
-/// `stage` — где остановилось перечисление (`hid-ready` означает, что устройство
-/// печатает); два снимка PORTSC отделяют «порт не включился» от «устройство не
-/// ответило после включения»; `ped_sc` — снимок PORTSC на последнем PED+U0 (или
-/// на последнем кратковременном PED при `ped_u0=0`); `proto` — USB2 (где живёт
-/// клавиатура) или USB3.
 pub struct PortRow {
     pub port: u8,
     pub portsc: u32,
@@ -4234,7 +3801,6 @@ pub struct PortRow {
     pub seen_prc: bool,
     pub seen_ped: bool,
     /// `ped_sc` — настоящий снимок включения PED+U0 (true) или последний
-    /// кратковременный PED во время reset/training (false).
     pub seen_ped_u0: bool,
     pub ped_sc: u32,
     pub proto: u8,
@@ -4254,7 +3820,6 @@ pub fn diagnostics() -> Vec<PortRow> {
             continue;
         };
         // Только интересные порты: подключено устройство, была попытка (устройство
-        // исчезло) или стадия — реальный отказ.
         if sc & PORTSC_CCS == 0 && d.stage.is_empty() {
             continue;
         }
@@ -4282,11 +3847,6 @@ pub fn diagnostics() -> Vec<PortRow> {
 }
 
 /// Сырой PORTSC каждого порта для shell-команды `usb`.
-///
-/// Главная диагностика на железе: если клавиатура подключена, а порт читается как
-/// `ccs=false`, проблема ниже драйвера (кабель, порт или устройство не сообщает
-/// скорость); если порт читается `ccs=true`, но строки `HID device on port N` не
-/// было, сбой в шагах перечисления, и лог называет остановившийся шаг.
 pub fn port_status() -> Vec<(u8, u32)> {
     let guard = CONTROLLER.lock();
     let Some(ctrl) = guard.as_ref() else {

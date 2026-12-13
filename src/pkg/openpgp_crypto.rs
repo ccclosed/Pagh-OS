@@ -1,49 +1,7 @@
 //! Криптографические примитивы для чистого OpenPGP-верификатора (issue #32).
-//!
-//! Это единственное место в OpenPGP-стеке, трогающее crypto-крейт, и оно только
-//! `core` + `alloc`: ядро компилирует ровно этот исходник для bare-metal, а
-//! `host-tests` `#[path]`-включает его и проверяет на хосте (P51–P53). Новая
-//! зависимость не добавляется — верификатор переиспользует крейты
-//! `sha2`/`rsa`/`ed25519-dalek`/`p256`/`p384`, которые дерево уже пинует для
-//! верификатора TLS-сертификатов (`net::tls_verify`).
-//!
-//! ## Что подписывается
-//!
-//! OpenPGP v4-подпись считается по
-//!
-//! ```text
-//! H = HASH( signed_data || hashed_portion || 0x04 0xFF || be32(len(hashed_portion)) )
-//! ```
-//!
-//! где `hashed_portion` — тело signature-пакета от октета версии до конца hashed
-//! subpackets (RFC 4880 §5.2.4 / RFC 9580 §5.2.4; длина trailer — длина всей этой
-//! части, *не* только области subpacket'ов — ошибка здесь валит каждую реальную
-//! подпись, и она проверяется на живых метаданных Debian в P52).
-//!
-//! `H` — никогда не сырой документ — и потребляется каждым алгоритмом:
-//!
 //! * **RSA** (public-key algo 1/3): PKCS#1 v1.5 с DigestInfo-префиксом, через
-//!   pre-hashed точку входа `RsaPublicKey::verify(Pkcs1v15Sign::new::<D>(), &H, &sig)`.
 //!   Две ловушки: MPI подписи должен быть **дополнен слева до байтовой длины
-//!   модуля** (`rsa` отвергает `sig_len != размер модуля`), и helper
-//!   `pkcs1v15::VerifyingKey::verify` использовать НЕЛЬЗЯ — он захэширует дайджест
-//!   второй раз.
-//! * **EdDSA** (algo 22, Ed25519): OpenPGP EdDSA подписывает *дайджест*, так что
-//!   это `VerifyingKey::verify_strict(&H, &sig)` — не подпись над документом. R и S
-//!   приходят как MPI и дополняются слева до 32-октетной формы RFC 8032.
-//! * **ECDSA** (algo 19): ECDSA над `H` с кривой из OID ключа; MPI r/s дополняются
-//!   слева до размера поля (32/48/66 октетов).
-//!
-//! ## SHA-1 только для фингерпринтов
-//!
-//! Крейт `sha1` не вендорится, а OpenPGP v4 **фингерпринты** — это
-//! `SHA1(0x99 || be16(len(body)) || body)`, нужные, чтобы связать key-пакет с
-//! *закреплённым* 20-октетным фингерпринтом и сопоставить issuer fingerprint
 //! подписи. [`sha1`] поэтому реализует RFC 3174 локально. Это никогда не хеш
-//! подписи или MAC, и ни одно решение о доверии не зависит от его
-//! collision-resistance: неверная реализация может лишь сделать валидный ключ
-//! отсутствующим (отказ), но никогда не сделает чужой ключ приемлемым, потому что
-//! приём сравнивает **закреплённую константу** с байтами в подписи.
 
 #![allow(dead_code)]
 
@@ -55,12 +13,9 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 /// Minimum RSA modulus accepted (bits).
 pub const RSA_MIN_MODULUS_BITS: usize = 2048;
 /// Maximum RSA modulus: `rsa::RsaPublicKey::MAX_SIZE` is 4096 bits, so anything
-/// larger cannot be verified by the pinned crate and is refused by name rather
-/// than failing later with an opaque error. Real Debian archive keys are RSA-4096.
 pub const RSA_MAX_MODULUS_BITS: usize = 4096;
 
 /// Signature-verification failure. Kept narrow on purpose: callers map it onto
-/// the user-visible refusal codes of `pkg::openpgp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
     /// The RSA modulus is below [`RSA_MIN_MODULUS_BITS`].
@@ -68,7 +23,6 @@ pub enum CryptoError {
     /// The RSA modulus exceeds [`RSA_MAX_MODULUS_BITS`].
     KeyTooLarge,
     /// Key material the backend rejected (bad point, non-invertible/exponent
-    /// range, malformed encoding).
     MalformedKey,
     /// Signature MPIs longer than the key size, or the wrong count for the algo.
     MalformedSignature,
@@ -79,10 +33,6 @@ pub enum CryptoError {
 }
 
 /// Hash algorithm identifiers (RFC 9580 §9.4) supported by the verifier.
-///
-/// SHA-256 is what Debian archive keys use today; SHA-384/512 are accepted
-/// because they cost nothing and appear in the wild. MD5 (1) and SHA-1 (2) are
-/// deliberately absent: a signature that names them is refused, never skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashAlgo {
     /// id 8 — SHA-256.
@@ -124,12 +74,6 @@ impl HashAlgo {
 }
 
 /// SHA-256 of `data`.
-///
-/// The apt trust chain uses this for the digests the signed `Release` declares:
-/// the `Packages` body (`verify_index_body`) and every downloaded `.deb`
-/// (`verify_package_body`). It lives here so the kernel's repository-metadata
-/// path has exactly one SHA-256 implementation, the same one the signature
-/// digests use.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
@@ -139,11 +83,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Compute the v4 signature digest `H` over `parts || hashed_portion || trailer`.
-///
-/// `parts` is the signed data split into the pieces the caller already owns (a
-/// document body, or a key packet body plus a user-ID packet for a
-/// certification) so the verifier never allocates a concatenated copy of a
-/// multi-hundred-KiB `Release`.
 pub fn v4_digest(alg: HashAlgo, parts: &[&[u8]], hashed_portion: &[u8]) -> Vec<u8> {
     // be32 length of the hashed portion; the parser bounds it far below 2^32.
     let len = (hashed_portion.len() as u32).to_be_bytes();
@@ -183,17 +122,9 @@ pub fn v4_digest(alg: HashAlgo, parts: &[&[u8]], hashed_portion: &[u8]) -> Vec<u
 }
 
 /// The CTB GnuPG hashes a public key/subkey with: `0x99 || be16(len) || body`.
-///
-/// This is the same form the v4 *fingerprint* uses, and it is what
-/// `do_hash_public_key()` feeds the hash context for key signatures,
-/// certifications and subkey bindings (verified against Debian's real archive
-/// keys in P53 — using the bare packet body instead makes every one of them
-/// fail). Note it is NOT the on-the-wire packet header: the length is always
-/// two octets, whatever the packet's own encoding was.
 pub const KEY_HASH_HEADER: u8 = 0x99;
 
 /// The legacy GnuPG `user ID packet` framing byte used by certification hashes:
-/// an old-format CTB for tag 13 followed by a **four**-octet length.
 pub const USERID_HASH_HEADER: u8 = 0xB4;
 
 /// Append `key_body` in the hashed form (`0x99 || be16(len) || body`).
@@ -204,7 +135,6 @@ fn push_hashed_key(out: &mut Vec<u8>, key_body: &[u8]) {
 }
 
 /// Digest of a signature made *directly over a key* (type 0x1F) or of a key
-/// revocation (0x20): `HASH(0x99||len||key_body || hashed_portion || trailer)`.
 pub fn key_digest(alg: HashAlgo, key_body: &[u8], hashed_portion: &[u8]) -> Vec<u8> {
     let mut pre: Vec<u8> = Vec::with_capacity(key_body.len() + 3);
     push_hashed_key(&mut pre, key_body);
@@ -212,7 +142,6 @@ pub fn key_digest(alg: HashAlgo, key_body: &[u8], hashed_portion: &[u8]) -> Vec<
 }
 
 /// Digest of a subkey binding (0x18) or subkey revocation (0x28):
-/// `HASH(key || subkey || hashed_portion || trailer)`, both in hashed form.
 pub fn key_pair_digest(
     alg: HashAlgo,
     primary_body: &[u8],
@@ -226,7 +155,6 @@ pub fn key_pair_digest(
 }
 
 /// Digest of a User ID certification (0x10–0x13):
-/// `HASH(key || 0xB4 || be32(uid_len) || uid || hashed_portion || trailer)`.
 pub fn certification_digest(
     alg: HashAlgo,
     key_body: &[u8],
@@ -275,9 +203,6 @@ fn left_pad(value: &[u8], len: usize) -> Option<Vec<u8>> {
 }
 
 /// RSA PKCS#1 v1.5 verification over the pre-computed digest `H`.
-///
-/// `sig` is the raw MPI magnitude; it is left-padded to the modulus length
-/// because `rsa` compares the signature length against the key size.
 pub fn verify_rsa(
     n: &[u8],
     e: &[u8],
@@ -312,8 +237,6 @@ pub fn verify_rsa(
 }
 
 /// Ed25519 (OpenPGP algo 22) verification. `point` is the 32-octet public key
-/// (the 0x40 prefix of the MPI is stripped by the caller); the message signed is
-/// the digest `H`.
 pub fn verify_ed25519(point: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> Result<(), CryptoError> {
     let key: [u8; 32] = <[u8; 32]>::try_from(point).map_err(|_| CryptoError::MalformedKey)?;
     let verifying =
@@ -325,8 +248,6 @@ pub fn verify_ed25519(point: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> Result
     sig[32..].copy_from_slice(&s);
     let sig = ed25519_dalek::Signature::from_bytes(&sig);
     // `verify_strict` additionally rejects non-canonical S and small-order
-    // keys. Real GnuPG Ed25519 signatures are canonical (verified against live
-    // Debian metadata in P52), so the stricter check costs no interoperability.
     verifying
         .verify_strict(digest, &sig)
         .map_err(|_| CryptoError::VerifyFailed)
@@ -350,8 +271,6 @@ pub fn verify_ecdsa_p256(
     let sig =
         p256::ecdsa::Signature::from_slice(&raw).map_err(|_| CryptoError::MalformedSignature)?;
     // `verify_prehash` truncates/zero-extends the digest to the field size
-    // internally (`ecdsa::hazmat::bits2field`), which is exactly the ECDSA
-    // bits2int rule for byte-aligned curves.
     verifying
         .verify_prehash(digest, &sig)
         .map_err(|_| CryptoError::VerifyFailed)
@@ -511,7 +430,6 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 /// OpenPGP v4 fingerprint of a public key / subkey packet body:
-/// `SHA1(0x99 || be16(len(body)) || body)` (RFC 9580 §5.5.4).
 pub fn v4_fingerprint(body: &[u8]) -> [u8; 20] {
     let mut h = Sha1::new();
     h.update(&[0x99]);

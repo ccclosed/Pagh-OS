@@ -245,7 +245,7 @@ r1-r3.
 `docs/**` — тоже. Удалён task/round/field/photo-нарратив, audit-ID сведены к
 `SECURITY.md`, длинные эссе сжаты; `R…`/`P…`/`§`/`REQ`/тест-ссылки, код,
 идентификаторы, строки, пути и `SAFETY`-маркеры не тронуты. Добавлен
-`COMMENT_STYLE.md`. Host-tests 556/0, USB e2e/selftest и CI зелёные.
+`docs/COMMENT_STYLE.md`. Host-tests 556/0, USB e2e/selftest и CI зелёные.
 
 ## 2.22.7
 

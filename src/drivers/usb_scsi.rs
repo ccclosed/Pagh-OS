@@ -1,16 +1,4 @@
 //! Чистый SCSI: CDB Phase 1, разбор INQUIRY/READ CAPACITY/REQUEST SENSE и
-//! политика sense→действие.
-//!
-//! Слой BOT (`usb_msc_proto`) переносит байты, но не знает, что они значат.
-//! Здесь живут ровно два решения, которые можно проверить на хосте без
-//! устройства: как собрать команду и что делать с ответом. Драйвер
-//! (`usb_msc`) только исполняет эти решения, поэтому ошибка в sense-матрице не
-//! требует QEMU, чтобы её увидеть.
-//!
-//! Только `core`: никаких аллокаций и зависимостей. Опкоды и раскладки — SBC-3
-//! (`READ(10)`, `WRITE(10)`, `READ CAPACITY(10)`, `SYNCHRONIZE CACHE(10)`) и
-//! SPC-4 (`INQUIRY`, `REQUEST SENSE`, sense key/ASC/ASCQ); копирования кода
-//! чужих драйверов нет.
 
 /// `TEST UNIT READY` (SPC-4): 6-байтная CDB без data-стадии.
 pub const OP_TEST_UNIT_READY: u8 = 0x00;
@@ -27,18 +15,15 @@ pub const OP_WRITE_10: u8 = 0x2a;
 /// `SYNCHRONIZE CACHE(10)` (SBC-3): 10-байтная CDB, без data-стадии.
 pub const OP_SYNCHRONIZE_CACHE_10: u8 = 0x35;
 /// `READ(16)` (SBC-3): 16-байтная CDB; Phase 1 не использует (LBA > 32 бит —
-/// следующий этап), но билдер готов и проверен host-тестом.
 pub const OP_READ_16: u8 = 0x88;
 /// `WRITE(16)` (SBC-3): 16-байтная CDB; Phase 1 не использует.
 pub const OP_WRITE_16: u8 = 0x8a;
 /// `READ CAPACITY(16)` (SBC-3): 16-байтная CDB, 32 байта ответа; Phase 1 не
-/// использует для принятия тома, но билдер/разбор готовы.
 pub const OP_READ_CAPACITY_16: u8 = 0x9e;
 /// `SERVICE ACTION IN` для READ CAPACITY(16) — байт 1 CDB.
 pub const SA_READ_CAPACITY_16: u8 = 0x10;
 
 /// Размер логического блока, который поддерживает Phase 1. Partition/ext2
-/// адресуют 512-байтовые секторы; 4K — отдельный этап с явным отказом.
 pub const PHASE1_BLOCK_SIZE: u32 = 512;
 
 /// `INQUIRY` в формате, который использует драйвер: EVPD=0, allocation 36.
@@ -151,8 +136,6 @@ pub struct Inquiry {
 }
 
 /// Разобрать стандартный INQUIRY. `None`, если ответ короче 36 байт: поля
-/// product/revision тогда недостоверны, и выдавать обрезанный ответ за
-/// устройство нельзя.
 pub fn parse_inquiry(data: &[u8]) -> Option<Inquiry> {
     if data.len() < 36 {
         return None;
@@ -213,13 +196,11 @@ pub fn parse_capacity16(data: &[u8]) -> Option<Capacity16> {
 }
 
 /// Почему ёмкость не принимается в Phase 1. Оба варианта — явный отказ, а не
-/// усечение: 4K-блоки и LBA > 32 бит нельзя честно адресовать текущим слоем.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapacityProblem {
     /// Размер логического блока не 512.
     UnsupportedBlock(u32),
     /// `last_lba == 0xFFFF_FFFF` — устройство может быть >2 TiB, и READ(10) всё
-    /// равно не покроет его.
     Overflow,
 }
 
@@ -244,7 +225,6 @@ pub struct Sense {
 }
 
 /// Разобрать fixed-format sense (SPC-4 §4.5.3). Меньше 14 байт — ответ
-/// недостоверен; `None`.
 pub fn parse_sense(data: &[u8]) -> Option<Sense> {
     if data.len() < 14 {
         return None;
@@ -279,13 +259,8 @@ pub enum SenseAction {
 }
 
 /// Отобразить sense key/ASC/ASCQ в действие драйвера.
-///
-/// Матрица намеренно узкая: неизвестная комбинация — `Fatal`, потому что
-/// повторять команду, которую устройство отвергло по непонятной причине, значит
-/// маскировать реальную ошибку. `Ok` только для NO SENSE и response code 0.
 pub fn sense_action(sense: Sense) -> SenseAction {
     // Fixed-format текущая ошибка (0x70) или отложенная (0x71). Прочие коды
-    // (например, descriptor format) драйвер не запрашивает.
     if sense.response != 0x70 && sense.response != 0x71 {
         return SenseAction::Fatal;
     }
@@ -307,12 +282,6 @@ pub fn sense_action(sense: Sense) -> SenseAction {
 }
 
 /// Скопировать ASCII-поле (vendor/product/label) в буфер фиксированной длины:
-/// обрезать хвостовые пробелы/NUL, непечатаемое заменить на `?`, остаток
-/// заполнить NUL. Возвращает длину значащей части до NUL.
-///
-/// Именно эта функция питает uevent-поля `vendor[16]`/`product[32]`; одна
-/// реализация на драйвер и тесты исключает расхождение «в логе одно, в
-/// событии другое».
 pub fn ascii_field(src: &[u8], out: &mut [u8]) -> usize {
     if out.is_empty() {
         return 0;

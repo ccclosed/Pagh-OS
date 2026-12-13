@@ -74,6 +74,31 @@ pub mod vtfb_abi;
 #[path = "../../src/drivers/vt_mouse_abi.rs"]
 pub mod vt_mouse_abi;
 
+// Плоский ABI гибридного IPC (этап S1): `#[repr(C)]`-раскладка SQE/CQE и
+// Map/Dma/Irq-запросов, константы опкодов/флагов и чистая валидация. Ядро
+// компилирует ровно этот файл (`src/ipc/abi.rs`); host-свойство P69 проверяет
+// round trip, размеры/выравнивание и отказ на неизвестном/произвольном входе.
+// Никаких сисколлов и `unsafe` здесь нет — это граница шага 1.
+#[path = "../../src/ipc/abi.rs"]
+pub mod ipc_abi;
+
+// План захвата пользовательского диапазона для `capture_user` (этап S4):
+// арифметика страниц/головы/хвоста и матрица прав листа. `core`-only, ядро
+// компилирует ровно этот файл (`src/ipc/pin.rs`); host-свойство P72.
+#[path = "../../src/ipc/pin.rs"]
+pub mod ipc_pin;
+
+// First-fit аллокатор IPC-окна сервера (`src/ipc/window.rs`, этап S4):
+// `core`+`alloc`, общий с ядром; host-свойство P73 сверяет его с постраничной
+// моделью.
+#[path = "../../src/ipc/window.rs"]
+pub mod ipc_window;
+
+// Учёт пиннинга кадров (`src/memory/pin_table.rs`, этап S4): отложенное
+// освобождение кадра, пока на него есть пинн. Host-свойство P74.
+#[path = "../../src/memory/pin_table.rs"]
+pub mod pin_table;
+
 // Ancillary data (`cmsg`) AF_UNIX SCM_RIGHTS: разметка msghdr/cmsghdr,
 // разбор control-буфера отправки и план доставки fd на приёме. Модуль
 // `core`+`alloc`-only, поэтому host-свойства исполняют ровно тот исходник,
@@ -239,6 +264,13 @@ pub mod cow;
 // property-tested here (`pat_wc_flags`) and unit-tested inline.
 #[path = "../../src/memory/pat.rs"]
 pub mod pat;
+
+// `pte_walk` is the pure half of the x86_64 page-table walk (hybrid IPC S2):
+// leaf level for a 4 KiB/2 MiB/1 GiB entry, page base/offset masks, and the
+// `AND` across the path. The unsafe HHDM dereference stays in
+// `memory/vmm.rs::page_flags_in`; this side is property-tested as P70.
+#[path = "../../src/memory/pte_walk.rs"]
+pub mod pte_walk;
 
 // `dirent` is the pure `getdents64` record packer (Feature: linux-binary-compat).
 // `core` + `alloc` only and self-contained, so the standalone `#[path]` include
@@ -430,7 +462,7 @@ pub mod scrollback;
 pub mod console_layout;
 
 // `ext2::symlink` is the pure symlink-layout + hard-link accounting core of the
-// ext2 writer (issue #18, contract `EXT2-LINKS.md` §2/§3): which targets stay
+// ext2 writer (issue #18, contract `docs/EXT2-LINKS.md` §2/§3): which targets stay
 // inline in the inode's `i_block` (≤ 59 bytes) and which need a data block, how
 // an inline image is reshaped into `i_block`'s words and back, and what `unlink`
 // must do with an inode that has N names pointing at it. `core`-only and
@@ -453,6 +485,13 @@ pub mod ext2_bounds;
 // live-task registries.
 #[path = "../../src/task/as_refs.rs"]
 pub mod as_refs;
+
+// Гибридный IPC, этап S3: чистая политика адресного пространства
+// `Compat_Process` (`src/task/space.rs`) — публикация физического PML4 и
+// переходы launch/fork/clone/exec. `core`-only и самодостаточна, поэтому
+// host-свойство P71 исполняет точный исходник, который компилирует ядро.
+#[path = "../../src/task/space.rs"]
+pub mod space;
 
 // Политика boot/report USB HID и разбор configuration descriptor. Оба модуля
 // только `core`+`alloc` и самодостаточны, поэтому host-тесты исполняют точный
@@ -696,7 +735,7 @@ mod properties {
     // merge that resolves it the wrong way drops properties silently. The test
     // FUNCTIONS keep their `p51_*` names — numbers inside a file are harmless.
     mod at_random;
-    // ext2 symbolic links + hard links (issue #18, contract `EXT2-LINKS.md`
+    // ext2 symbolic links + hard links (issue #18, contract `docs/EXT2-LINKS.md`
     // §2/§3/§8): the fast/slow layout boundary and inline image round-trip, the
     // `i_block` word reshape, and the link-count accounting that `unlink` and
     // `link` must obey (a name is only freed at the last link).
@@ -729,7 +768,7 @@ mod properties {
     // RNDIS: разбор пары интерфейсов (RNDIS/wireless/ACM) и конвертов данных —
     // батчи, смещения от 8-байтного префикса, границы полей длины.
     mod usb_rndis;
-    // Symbolic-link path resolution (issue #18, contract `EXT2-LINKS.md` §4.6,
+    // Symbolic-link path resolution (issue #18, contract `docs/EXT2-LINKS.md` §4.6,
     // §7.4): Linux-verified cases plus a randomized comparison against an
     // independent restart-based oracle.
     mod link_walk_paths;
@@ -741,7 +780,7 @@ mod properties {
     // `trap_frame::pf_registry_must_refuse`.
     mod pf_guard_reentry;
     // Tar members that carry links and the pure install plan built from them
-    // (issue #18, contract `EXT2-LINKS.md` §5): `'1'` vs `'2'`, GNU `'L'`/`'K'`,
+    // (issue #18, contract `docs/EXT2-LINKS.md` §5): `'1'` vs `'2'`, GNU `'L'`/`'K'`,
     // ustar `prefix`, pax records, and the hard-link ordering rules.
     mod tar_links;
     // apt-fast W1: the incremental `TarWalker`/`scan_tar_meta` path must agree
@@ -775,7 +814,7 @@ mod properties {
     // произвольных строках.
     mod getopt_args;
     // OpenPGP repository-metadata verification (issue #32), contract
-    // OPENPGP-VERIFY-CONTRACT.md §2/§3/§7.
+    // docs/OPENPGP-VERIFY-CONTRACT.md §2/§3/§7.
     //   P51 — armor/packet framing: bounded, panic-free parsing of hostile bytes.
     //   P52 — signature policy: real GnuPG signatures accept, every tamper class
     //         (data, signature, foreign signer, expired key, clock) refuses.
@@ -813,7 +852,7 @@ mod properties {
     // time out. Direct regression guard for `default_action_is_silent`.
     mod signal_dfl;
 
-    // The apt trust chain (issue #32, contract OPENPGP-VERIFY-CONTRACT.md
+    // The apt trust chain (issue #32, contract docs/OPENPGP-VERIFY-CONTRACT.md
     // §5/§6): P54 covers the `Release` parser that binds `Packages` to the
     // signed metadata, P55 covers the per-record `.deb` digest on BOTH parser
     // paths (a missing or malformed digest must be `None`, never a zero digest
@@ -959,6 +998,37 @@ mod properties {
     // паника, поэтому свойства фиксируют round trip, маску, кламп и склейку
     // потока через границу `write(2)`.
     mod p68;
+
+    // Плоский ABI гибридного IPC (этап S1, `src/ipc/abi.rs`): round trip
+    // SQE/CQE и Map/Dma/Irq-запросов, размеры/выравнивание, отказ на неизвестных
+    // опкодах/флагах и отсутствие паник на произвольных байтах.
+    mod p69;
+
+    // Чистая половина обхода таблиц страниц для чужого PML4 (этап S2,
+    // `src/memory/pte_walk.rs`, используемая `vmm::page_flags_in`): уровень
+    // листа 4 КиБ/2 МиБ/1 ГиБ, границы страницы и `AND`-семантика флагов вдоль
+    // пути. Номер P70 — следующий свободный после P69.
+    mod p70;
+
+    // Политика адресного пространства `Compat_Process` (этап S3,
+    // `src/task/space.rs`): публикуется только ненулевой выровненный PML4,
+    // fork/exec заменяют слот свежим адресом, а `CLONE_VM`-поток делит ровно
+    // активный PML4 создателя. Номер P71 — следующий свободный после P70.
+    mod p71;
+
+    // План захвата пользовательского диапазона (этап S4,
+    // `src/ipc/pin.rs`): разбиение на страницы, голова/хвост, сумма байт и
+    // политика прав листа. Номер P72.
+    mod p72;
+
+    // Аллокатор IPC-окна (этап S4, `src/ipc/window.rs`): first-fit,
+    // выравнивание, слияние соседей и отсутствие утечки против постраничной
+    // модели. Номер P73.
+    mod p73;
+
+    // Учёт пиннинга кадров (этап S4, `src/memory/pin_table.rs`): освобождение
+    // откладывается, пока есть пинны, и происходит ровно один раз. Номер P74.
+    mod p74;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the

@@ -12,7 +12,7 @@
 // match GnuPG byte-for-byte or the positive cases fail.
 //
 // The negative cases pin the semantics `gpgv` itself implements, plus the one
-// deliberate strengthening in `OPENPGP-VERIFY-CONTRACT.md` §3.4:
+// deliberate strengthening in `docs/OPENPGP-VERIFY-CONTRACT.md` §3.4:
 //   * a signature from a pinned key that does not verify is FATAL even when
 //     another pinned signature in the same blob is good (gpgv exits 1 for
 //     exactly that shape);

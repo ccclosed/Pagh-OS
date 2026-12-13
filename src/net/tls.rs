@@ -1,91 +1,7 @@
 //! HTTPS через TLS 1.3 для пакетного менеджера — **fail-closed серверная
 //! аутентификация** (issue #14).
-//!
-//! Каждый handshake аутентифицирует peer до отправки первого HTTP-байта:
-//!
-//!   * цепочка серверных сертификатов валидируется до закоммиченного trust
-//!     anchor ([`super::ca_bundle::CA_BUNDLE`]) — подписи, `cA=TRUE` у каждого
-//!     эмитента, окна валидности ([`super::tls_chain::verify_chain`]);
-//!   * цель соединения авторизуется по SAN-записям leaf (RFC 6125, DNS-имена и
-//!     IP-литералы; без CN-fallback) ([`super::tls_auth::authenticate_server`]);
-//!   * системные часы гейтятся: невыставленный RTC (ниже 2025-01-01) отвергает
-//!     handshake вместо валидации против фиктивного «now»
-//!     ([`super::tls_chain::CLOCK_FLOOR`]);
-//!   * подпись `CertificateVerify` handshake проверяется проверенным leaf-ключом
-//!     ([`super::tls_auth::verify_certificate_verify`]). Транскрипт-хеш, который
-//!     она подписывает, — хеш CIPHER SUITE ([`CIPHER_SUITE_HASH_LEN`]); схема
-//!     подписи выбирает только дайджест peer'а, так что схемы SHA-384/512 над
-//!     этим SHA-256 suite остаются проверяемыми, а не мёртвыми бэкендами.
-//!
-//! Любой сбой обрывает handshake — нет fallback-пути, сохраняющего соединение.
-//! Session RNG опирается на RDSEED/RDRAND, и соединение точно так же fail-closed,
-//! когда аппаратная энтропия недоступна.
-//!
-//! ## Где диагностика
-//!
-//! Верификатор сообщает каждый отказ через `error!` под стабильным маркером
-//! `Package_Fetcher(tls): stage=verify cause=…` (`InvalidCertificate`,
-//! `InvalidSignatureScheme`, `InvalidSignature`). Собственные handshake-сообщения
-//! `embedded-tls` — уровня `debug!` и до лога НЕ доходят: facade по умолчанию
-//! `Info`, а он фильтрует `debug!`/`trace!`. Эти строки `error!` — а не какой-либо
-//! вывод embedded-tls — и есть вся диагностическая поверхность верификатора, и
-//! именно их грепают smoke/E2E-проверки.
-//!
-//! ## Как подключено (kernel-only модуль)
-//!
-//! `embedded-tls` асинхронный (`embedded-io-async`), async-runtime у нас нет, так
-//! что три небольшие части мостят его на собственный TCP-стек:
-//!
-//!   1. [`block_on`] — минимальный executor: опрашивает pinned future в цикле с
-//!      no-op waker до `Ready`, коротко spin'уя между опросами, чтобы тик
-//!      таймера и QEMU могли продвинуться.
-//!   2. [`TlsTransport`] — реализует [`embedded_io_async::Read`]/[`Write`] поверх
 //!      TCP-хэндла своего стека. Каждый poll берёт лок `NET`, продвигает стек на
 //!      шаг, затем вычерпывает/заполняет сокет. Он НИКОГДА не держит лок `NET`
-//!      через `await`, повторяет bounded locked-step + `spin_loop` дисциплину
-//!      `nc_echo`/`http_get` и несёт бюджет неактивности, чтобы застревание
-//!      возвращало ошибку, а не висело.
-//!   3. [`KernelRng`] — адаптирует fail-closed API аппаратной энтропии к трейтам
-//!      `RngCore + CryptoRng`, нужным `embedded-tls`.
-//!
-//! [`KernelProvider`] поставляет и этот RNG, и [`KernelVerifier`] — реализацию
-//! `TlsVerifier` из `embedded-tls`, адаптирующую заимствованные записи
-//! сертификатов handshake и согласованную схему подписи на чистое решающее ядро
-//! в [`super::tls_auth`]. Поскольку он всегда возвращает верификатор, путь
-//! `embedded-tls` «нет верификатора ⇒ пропустить проверку» недостижим.
-//!
-//! [`https_get`] связывает всё: resolve → connect → handshake → HTTP GET →
-//! собрать тело по `Content-Length`, переиспользуя чистые
-//! [`build_get_request`](super::http::build_get_request) /
-//! [`parse_http_head`](super::http::parse_http_head) для всего wire-форматирования.
-//!
-//! ## Большие потоки (issue #19)
-//!
-//! #19 сообщал о детерминированном стопоре `embedded-tls` «на ~12 MiB». Он **не
-//! воспроизводится** на текущем TCP-стеке: 13 332 733-байтовый `Packages.gz` из
-//! `stable/main/amd64` расшифровывается end-to-end за один fetch (≈2.1 MB/s под
-//! QEMU/TCG), а живой `ppkg update` завершается по HTTPS с полным ~13 MB индексом.
-//! Утверждение родом из стека на smoltcp; транспортный код с тех пор не менялся,
-//! но стек под ним заменён, а фикс window-update-ACK (x40) попал в ту же серию;
-//! живой стенд после этого продолжал форсить cleartext HTTP, так что никто не
-//! перемерил.
-//!
-//! Что модуль сохраняет из того расследования (это превращает загадочный стопор
-//! в именованный):
-//!
-//!   * счётчики байтового трейса ([`TLS_RAW_IN`], [`TLS_READ_POLLS`],
-//!     [`TLS_READ_PENDING`]) и строку завершения `stage=done`, так что каждый fetch
-//!     измерим по serial-логу;
-//!   * watchdog `stage=stall`: если расшифрованное тело перестало расти на
-//!     [`TLS_STALL_REPORT_TICKS`], одна строка называет застрявший слой — socket
-//!     (нет роста `raw_in`), transport (polls растут, `raw_in` нет) или record
-//!     layer (растут оба, тело нет) — вместе со снимком TCP flow-control из
-//!     [`super::tcp::TcpSock::diag`];
-//!   * диагностику ошибки чтения в конце потока, сохраняющую `TlsError` и точный
-//!     недобор вместо свёртки всего в голый `FetchError::Incomplete`.
-//!
-//! Регрессионный пин — `lx_tlsbig` (`selftest_lx::run_tls_big_check`): один
-//! multi-MB GET того же объекта до любой распаковки/разбора.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -116,19 +32,6 @@ use crate::{error, warn};
 pub const HTTPS_PORT: u16 = 443;
 
 /// Width of the handshake **transcript hash** the verifier consumes: the hash
-/// of the negotiated CIPHER SUITE, [`Aes128GcmSha256`] ⇒ SHA-256 ⇒ 32.
-///
-/// NOT the scheme's hash width (RFC 8446 §4.4.3): `ecdsa_secp384r1_sha384`
-/// signs a SHA-384 digest *of this 32-byte value*, so a SHA-384-scheme leaf is
-/// verifiable on this suite. Comparing the transcript hash against the scheme's
-/// width — the earlier bug — rejected every P-384 / RSA-PSS-384 leaf as
-/// `InvalidSignature` even though the signature was good.
-///
-/// The compile-time assertion below keeps this constant tied to the suite
-/// actually instantiated here, so swapping `Aes128GcmSha256` for a SHA-384
-/// suite cannot silently leave a stale width behind (`KernelVerifier` is
-/// generic over the suite via [`CryptoProvider::CipherSuite`], so such a swap
-/// would otherwise still compile).
 const CIPHER_SUITE_HASH_LEN: usize = 32;
 const _: () = assert!(
     CIPHER_SUITE_HASH_LEN
@@ -139,26 +42,15 @@ const _: () = assert!(
 /// Connect timeout (~3 s), matching `http_get`.
 const CONNECT_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(3_000);
 /// Inactivity (idle) timeout for the TLS transport (~15 s). It is
-/// re-armed on every byte sent or received, so a slow-but-progressing handshake or
-/// download over QEMU NAT is not killed — only a genuine stall aborts.
 const TLS_IDLE_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(15_000);
 /// TLS record buffer size. 16 KiB+ is the safe maximum for any TLS 1.3 record.
 const RECORD_BUF: usize = 16 * 1024 + 256;
 /// Stall-report threshold for [`https_get`]: if the DECRYPTED body does not grow
-/// for this long, emit one `stage=stall` diagnostic with the byte counters and a
 /// socket snapshot (issue #19). A genuinely progressing-but-slow download never
 /// trips it; a stop — which is what #19 was — names its own suspect immediately
-/// instead of looking like a silent hang until the transport's idle budget fires.
 const TLS_STALL_REPORT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(5_000);
 /// rx/tx TCP socket buffer sizes for the TLS connection.
-///
 /// THROUGHPUT (#1 lever): over QEMU user-net NAT the achievable bandwidth is
-/// bounded by `window / RTT` (bandwidth-delay product). The old 16 KiB receive
-/// window capped a ~10 MiB `Packages.gz` to roughly one 16 KiB window per RTT.
-/// We raise rx to 256 KiB so the stack negotiates TCP window scaling and many
-/// more bytes are in flight per round trip. The heap is
-/// 256 MiB, so a 256 KiB per-connection buffer is comfortably affordable. tx is
-/// kept modest (16 KiB): we only ever send a small GET request.
 const TLS_RX_BYTES: usize = 256 * 1024;
 const TLS_TX_BYTES: usize = 16 * 1024;
 /// Upper bound on the decrypted HTTP response we will buffer.
@@ -167,10 +59,7 @@ const MAX_TOTAL: usize = 32 * 1024 * 1024;
 // ───────────────────── hardware-backed TLS RNG ─────────────────────
 
 /// Adapter from the kernel's fail-closed RDSEED/RDRAND entropy source to the
-/// `rand_core` traits required by `embedded-tls`. `https_get` checks hardware
-/// availability before allocating a socket; transient instruction failure after
 /// that point is treated as a kernel invariant failure rather than substituting
-/// predictable bytes.
 struct KernelRng;
 
 impl KernelRng {
@@ -206,23 +95,6 @@ impl rand_core::CryptoRng for KernelRng {}
 static ANCHORS: spin::Mutex<Option<Arc<Vec<TrustAnchor<'static>>>>> = spin::Mutex::new(None);
 
 /// The configured trust-anchor list from the committed CA bundle
-/// ([`super::ca_bundle::CA_BUNDLE`], generated and pinned by
-/// `tools/gen_ca_bundle.py`), parsed lazily and cached for the whole boot.
-///
-/// Each root is parsed with the kernel's own X.509 parser (property P48
-/// proves every committed anchor parses and self-verifies). An anchor that
-/// fails to parse is SKIPPED with a diagnostic rather than aborting the
-/// whole handshake: skipping narrows the trust set, which can only turn a
-/// would-be accept into a reject — exactly the fail-closed direction. The
-/// alternative (one rotted bundle entry disabling HTTPS entirely) buys no
-/// security.
-///
-/// WHY CACHED: the bundle is ≈28 KiB of DER across four self-signed roots, and
-/// parsing it re-derives the subject `Name` and SPKI of every root on EVERY
-/// handshake. Parsing once per boot is enough — the bytes are `include!`-ed
-/// constants, and the anchors are immutable after construction. A poisoned or
-/// empty cache is never a bypass: the worst case is the fail-closed
-/// `ChainError::NoAnchor` reject below.
 fn bundle_anchors() -> Arc<Vec<TrustAnchor<'static>>> {
     let mut cache = ANCHORS.lock();
     if let Some(anchors) = cache.as_ref() {
@@ -245,10 +117,6 @@ fn bundle_anchors() -> Arc<Vec<TrustAnchor<'static>>> {
     }
 
     // An empty anchor set makes EVERY handshake fail with `ChainError::NoAnchor`
-    // — correct, but silent. Say why, once, at the moment it is discovered: the
-    // operator otherwise sees only per-handshake "chain: NoAnchor" rejects with
-    // no hint that no trust anchor was ever available (host property P48 catches
-    // this in CI, but only a log line catches it in QEMU).
     if out.is_empty() {
         warn!(
             "net::tls: the committed CA bundle yielded no usable trust anchors — \
@@ -263,32 +131,7 @@ fn bundle_anchors() -> Arc<Vec<TrustAnchor<'static>>> {
 }
 
 /// `embedded-tls` verifier driving the pure decision layer
-/// ([`super::tls_auth`]) from the handshake.
-///
-/// State is owned, not borrowed: the certificate entries arrive as borrows of
-/// the handshake's record buffers, so the leaf key and the transcript hash are
-/// copied at `verify_certificate` time and used by `verify_signature` in the
-/// same handshake. A verifier that was never given a certificate cannot
-/// verify a signature ([`TlsError::InvalidCertificate`]), so the ordering
-/// "certificate first, then CertificateVerify" is enforced, not assumed.
-/// Counts completed server authentications, process-wide.
-///
-/// [`KernelVerifier::verify_certificate`] increments it only after the full
-/// decision (chain → committed CA bundle, SAN hostname, validity + clock gate)
-/// succeeded. [`https_get`] snapshots it before the handshake and requires the
-/// value to have advanced before it will send a single application byte.
-///
 /// WHY THIS EXISTS ON TOP OF THE HANDSHAKE STATE MACHINE: a TLS 1.3 client must
-/// reject a server `Finished` that was not preceded by `Certificate` and
-/// `CertificateVerify` (RFC 8446 §4.4.2.4). `vendor/embedded-tls` did not
-/// enforce that, so a peer could omit both messages, still reach
-/// `ApplicationData`, and never invoke this verifier at all — the whole
-/// fail-closed story silently bypassed. The vendored state machine is patched
-/// to enforce it (`connection.rs`, `process_server_verify`, `certificate_received`
-/// / `certificate_verified`), and this counter is the belt to that braces: it
-/// makes "the handshake completed" and "a certificate was actually verified"
-/// two separately checked facts at the kernel call site, so a future vendored
-/// bump or a `vendor/` refresh cannot quietly restore the fail-open path.
 static VERIFIED_HANDSHAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Snapshot of [`VERIFIED_HANDSHAKES`], taken before a handshake starts.
@@ -299,12 +142,10 @@ fn verified_handshakes() -> u64 {
 #[derive(Default)]
 struct KernelVerifier {
     /// Connection target from `TlsConfig::server_name` — always set by
-    /// [`https_get`]; `None` would fail closed inside `tls_auth`.
     host: Option<String>,
     /// Verified leaf key, set by `verify_certificate`.
     leaf_key: Option<LeafKey>,
     /// Handshake transcript hash at certificate time (the RFC 8446 §4.4.3
-    /// signed message covers the transcript up to the certificate).
     transcript: Option<Vec<u8>>,
 }
 
@@ -326,8 +167,6 @@ impl TlsVerifier<Aes128GcmSha256> for KernelVerifier {
         cert: CertificateRef,
     ) -> Result<(), TlsError> {
         // Collect the raw DER of every entry. A non-X.509 entry (raw public
-        // key) is outside the authenticated surface — reject rather than
-        // skip it, since the peer would otherwise choose which entries count.
         let mut entries: Vec<&[u8]> = Vec::with_capacity(cert.entries.len());
         for entry in cert.entries.iter() {
             match entry {
@@ -350,15 +189,11 @@ impl TlsVerifier<Aes128GcmSha256> for KernelVerifier {
                 use sha2::Digest;
                 self.transcript = Some(transcript.clone().finalize().to_vec());
                 // The chain/SAN/clock decision passed for THIS connection's
-                // leaf: record it so `https_get` can tell "handshake completed
-                // with a verified server" from "handshake completed".
                 VERIFIED_HANDSHAKES.fetch_add(1, core::sync::atomic::Ordering::Release);
                 Ok(())
             }
             Err(e) => {
                 // One structured diagnostic per failure class: the chain
-                // reason is what an operator needs to tell "mirror is
-                // broken" from "clock is unset" from "wrong hostname".
                 match e {
                     AuthError::Chain(c) => error!(
                         "Package_Fetcher(tls): stage=verify cause=InvalidCertificate (chain: {:?})",
@@ -418,15 +253,6 @@ impl TlsVerifier<Aes128GcmSha256> for KernelVerifier {
 }
 
 /// Map the negotiated TLS `SignatureScheme` onto the verifier's own enum.
-///
-/// `None` for everything the pure layer does not implement — `rsa_pkcs1_*`
-/// (banned in TLS 1.3: their presence is a downgrade marker) and
-/// PSS-with-PSS-key (`rsa_pss_pss_*`, an SPKI family the X.509 layer rejects).
-/// Everything else stays REACHABLE, including the SHA-384/512 schemes: their
-/// signature digest is independent of the SHA-256 transcript hash this suite
-/// negotiates, so a P-384 or RSA-PSS-384/512 leaf verifies here instead of
-/// failing closed on a width check (`CIPHER_SUITE_HASH_LEN` explains that
-/// distinction).
 fn tls13_scheme(scheme: SignatureScheme) -> Option<Tls13Scheme> {
     match scheme {
         SignatureScheme::EcdsaSecp256r1Sha256 => Some(Tls13Scheme::EcdsaSecp256r1Sha256),
@@ -440,9 +266,6 @@ fn tls13_scheme(scheme: SignatureScheme) -> Option<Tls13Scheme> {
 }
 
 /// The `embedded-tls` crypto provider: hardware entropy + the fail-closed
-/// verifier. `verifier()` always returns `Ok`, so `embedded-tls`'s
-/// "no verifier ⇒ skip certificate and signature verification" branch cannot
-/// be reached on this path.
 struct KernelProvider {
     rng: KernelRng,
     verifier: KernelVerifier,
@@ -473,7 +296,6 @@ impl CryptoProvider for KernelProvider {
 // ─────────────────────────── minimal executor ───────────────────────────
 
 /// Build a no-op `RawWaker`: `block_on` re-polls unconditionally, so waking is a
-/// no-op (the waker exists only to satisfy `Context`).
 fn noop_raw_waker() -> RawWaker {
     fn no_op(_: *const ()) {}
     fn clone(_: *const ()) -> RawWaker {
@@ -484,10 +306,6 @@ fn noop_raw_waker() -> RawWaker {
 }
 
 /// Minimal single-future executor: poll `fut` to completion with a no-op waker,
-/// spinning briefly between `Pending` polls so the timer tick and QEMU can
-/// advance. The transport adapter pumps the stack inside each of its own polls, so
-/// re-polling here drives the network forward; the transport's inactivity budget
-/// guarantees this loop terminates (with an error) rather than hanging on a stall.
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
     // SAFETY: the vtable's clone/wake/drop are all no-ops over a null data pointer,
@@ -499,8 +317,6 @@ fn block_on<F: Future>(fut: F) -> F::Output {
             Poll::Ready(v) => return v,
             Poll::Pending => {
                 // Cooperative yield (halt until the next timer tick) instead of
-                // a busy-spin: lets the net poll thread and timer service the
-                // device without hot dual-poller contention.
                 scheduler::sleep_ticks(1);
             }
         }
@@ -510,13 +326,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 // ────────────────────────── transport adapter ──────────────────────────
 
 /// Raw bytes pulled off the TCP socket by the TLS transport since the current
-/// [`https_get`] started, and how many transport polls that took.
-///
 /// BYTE-TRACE counters (issue #19): they separate the three layers a large-stream
-/// stall can hide in — the SOCKET (no `raw_in` growth: the peer stopped, e.g. a
-/// closed window), the TRANSPORT (polls grow but `raw_in` does not: our pump
-/// returns `Pending` while data sits unread), and the RECORD layer (both grow but
-/// the decrypted body does not). Printed by the stall watchdog and at completion.
 static TLS_RAW_IN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TLS_READ_POLLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TLS_READ_PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -533,11 +343,8 @@ fn trace_raw_in() -> u64 {
 }
 
 /// An `embedded-io[-async]` byte transport over a TCP socket handle from the
-/// own stack.
-///
 /// Each poll takes the `NET` lock, advances the stack once, then drains rx /
 /// fills tx for the held socket. No `await` happens while the lock is held. An
-/// inactivity deadline (re-armed on every byte moved) bounds stalls.
 struct TlsTransport {
     handle: SocketHandle,
     /// Tick at which an idle transport gives up. Re-armed whenever bytes move.
@@ -563,7 +370,6 @@ impl TlsTransport {
     }
 
     /// One locked pump + send step. `Ready(Ok(n>0))` once tx accepted bytes,
-    /// `Ready(Err)` on a dead socket/timeout, `Pending` (re-woken) otherwise.
     fn poll_write_impl(
         &mut self,
         cx: &mut Context<'_>,
@@ -615,8 +421,6 @@ impl TlsTransport {
     }
 
     /// One locked pump + recv step. `Ready(Ok(n>=1))` with data, `Ready(Ok(0))` on
-    /// a clean peer close (EOF), `Ready(Err)` on a dead socket/timeout, `Pending`
-    /// (re-woken) otherwise.
     fn poll_read_impl(
         &mut self,
         cx: &mut Context<'_>,
@@ -637,10 +441,6 @@ impl TlsTransport {
 
             // THROUGHPUT: drain aggressively. Fill as much of `buf` as possible
             // across repeated `recv_slice` calls within this single lock hold
-            // (mirrors the drain loop in `http_get`), instead of returning after
-            // one `recv_slice`. With the large 256 KiB receive window this moves
-            // up to a full `buf` (a TLS record buffer, ~16 KiB) out of the socket
-            // per poll, rather than being throttled to one record per re-poll.
             let mut filled = 0usize;
             while filled < buf.len() {
                 let n = state
@@ -703,20 +503,6 @@ impl embedded_io_async::Write for TlsTransport {
 // ───────────────────────────── https_get ─────────────────────────────
 
 /// Perform one HTTPS (TLS 1.3) `GET` of `https://host:port/path` and return the
-/// `Content-Length`-sized response body.
-///
-/// **Authenticated:** the handshake fails unless the server's certificate
-/// chain validates against the committed CA bundle, authorizes `host` through
-/// its SAN entries, and proves possession of the leaf key with a valid TLS 1.3
-/// `CertificateVerify` — with the clock gate applied (an unset RTC refuses the
-/// connection; see the module docs). The default `port` for HTTPS is
-/// [`HTTPS_PORT`] (443).
-///
-/// Mirrors [`http_get`](super::http_fetch::http_get): `host` may be a dotted-quad
-/// IPv4 literal or a hostname (resolved via [`resolve`](super::resolve)); the
-/// request `Host:` header carries the original `host` string; the response head is
-/// parsed with the shared pure [`parse_http_head`]. On any failure the socket is
-/// released and exactly one structured diagnostic is emitted.
 pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchError> {
     if !crate::security::entropy::is_available() {
         error!(
@@ -779,7 +565,6 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
         TlsConnection::new(transport, &mut read_buf[..], &mut write_buf[..]);
 
     // Snapshot the authentication counter BEFORE the handshake: `open()`
-    // returning `Ok` is not by itself proof that a server certificate was
     // verified, so the counter must advance (see `VERIFIED_HANDSHAKES`).
     let auth_before = verified_handshakes();
 
@@ -789,15 +574,11 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
 
     let result = block_on(async {
         // Handshake — server authenticated (chain + hostname + clock +
-        // CertificateVerify) through `KernelProvider::verifier`.
         let context = TlsContext::new(&config, KernelProvider::new());
         tls.open(context).await.map_err(map_tls_err("handshake"))?;
 
         // The handshake completed. Belt to the state machine's braces: refuse
-        // to move any application byte unless a certificate was actually
-        // verified for THIS handshake. A peer that omits `Certificate` and
         // `CertificateVerify` (which the TLS 1.3 state machine must reject, and
-        // now does) would land here with the verifier never invoked.
         if verified_handshakes() == auth_before {
             error!(
                 "Package_Fetcher(tls): stage=verify host={} path={} cause=InvalidCertificate \
@@ -824,27 +605,15 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
         let mut buf: Vec<u8> = Vec::new();
         let mut head: Option<(usize, u64)> = None;
         // App-level read buffer. embedded-tls returns at most
-        // min(buf.len(), one decrypted record) per `tls.read()`, so a 4 KiB
-        // buffer capped each executor round-trip to 4 KiB even though a TLS 1.3
-        // record is ~16 KiB. Sizing this to a full record lets each `read()` pull
-        // a whole ~16 KiB record per `block_on` poll cycle — fewer round-trips
-        // through the inter-poll spin → higher throughput, especially on the tail.
         let mut tmp = [0u8; 16 * 1024];
         // In-place progress-bar throttle state: last integer percent drawn (once
-        // Content-Length is known) and last 512 KiB step (before it is).
         let mut last_pct: u64 = u64::MAX;
         let mut byte_mark: usize = 0;
         // Stall watchdog state (issue #19): tick of the last body growth and
-        // whether the current stall episode was already reported.
         let mut last_body_tick = scheduler::ticks();
         let mut last_body_len = 0usize;
         let mut stall_reported = false;
         // Why the record stream ended early (if it did). A TLS read error after
-        // the peer closes (`Connection: close`) is a NORMAL end-of-stream — but
-        // only when the body is already complete, which the loop checks below. If
-        // the body is short, this error IS the failure, and dropping it (the old
-        // `Err(_) => break`) is what made a stalled/failed stream look like a bare
-        // "Incomplete" with no cause.
         let mut read_err: Option<TlsError> = None;
         loop {
             let n = match tls.read(&mut tmp).await {
@@ -858,9 +627,6 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
             buf.extend_from_slice(&tmp[..n]);
 
             // BYTE TRACE (issue #19): a body that stops growing is the failure
-            // this path used to hide. Report the episode ONCE with enough context
-            // to name the stuck layer, then keep going (the transport's idle
-            // budget still bounds the attempt and turns it into a clean error).
             if buf.len() > last_body_len {
                 last_body_len = buf.len();
                 last_body_tick = scheduler::ticks();
@@ -890,12 +656,6 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
             }
 
             // OBSERVABILITY: redraw an in-place download progress bar (same line,
-            // leading `\r`, no newline). Before the response head is parsed the
-            // total is unknown, so we show the running byte count and refresh
-            // ~every 512 KiB; once `Content-Length` is known we show a percentage
-            // bar and refresh on each 1% advance. This both makes throughput
-            // visible and distinguishes a slow-but-progressing transfer from a
-            // genuine hang, without scrolling the console.
             let total = head.map(|(off, cl)| off as u64 + cl);
             let refresh = match total {
                 Some(t) if t > 0 => {
@@ -953,8 +713,6 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
         }
 
         // Stream ended before the full body arrived. If TLS itself failed (as
-        // opposed to a clean peer close), say so with the underlying error and
-        // the exact shortfall: that single line is what turns a mystery stall
         // into a named failure (issue #19).
         if let Some(e) = read_err {
             let got = head
@@ -977,8 +735,6 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
     });
 
     // Drop the TLS connection (and its borrows) before releasing the socket.
-    // (`tls` does not implement `Drop`; the binding is shadowed/moved into a
-    // type-erased local so the socket is definitely free afterwards.)
     let _tls_done: TlsConnection<TlsTransport, Aes128GcmSha256> = tls;
     release(handle);
 
@@ -986,8 +742,6 @@ pub fn https_get(host: &str, port: u16, path: &str) -> Result<Vec<u8>, FetchErro
         Ok(body) => {
             super::progress::finish();
             // THROUGHPUT EVIDENCE (issue #19): one line per completed fetch with
-            // the raw/wire ratio and the poll counts, so a large-stream run is
-            // measurable from the serial log instead of only "it finished".
             let elapsed = scheduler::ticks().saturating_sub(started_tick).max(1);
             crate::info!(
                 "Package_Fetcher(tls): stage=done host={} path={} body={} raw_in={} \
@@ -1024,7 +778,6 @@ fn map_tls_err(stage: &'static str) -> impl Fn(TlsError) -> FetchError {
 }
 
 /// Pump the stack in short, individually-locked steps until the TCP connection
-/// reaches a writable (Established) state, or fail with [`FetchError::ConnectTimeout`].
 fn pump_until_established(handle: SocketHandle) -> Result<(), FetchError> {
     let connect_deadline = scheduler::ticks() + CONNECT_TIMEOUT_TICKS;
     let mut active = false;
@@ -1118,8 +871,3 @@ fn emit_tls_failure(err: &FetchError, host: &str, path: &str) {
 }
 
 // No `#[cfg(test)]` block here: this module is kernel-only (it needs
-// `embedded-tls` + the kernel's net stack) and is NOT `#[path]`-included by the
-// host test crate, so an in-module test would never be compiled or run. The
-// guard for [`CIPHER_SUITE_HASH_LEN`] is the `const` assertion next to it, which
-// the kernel build evaluates; the pure layers it feeds are property-tested in
-// `host-tests/src/properties/p49.rs`.
