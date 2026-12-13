@@ -1,10 +1,4 @@
 //! Syscall'ы AF_INET-сокетов поверх собственного стека TCP/IP ядра (примитивы
-//! `net::`).
-//!
-//! TCP покрывает curl/git-remote-https; UDP — резолвер glibc, который читает
-//! `/mnt/etc/resolv.conf` и говорит DNS через `sendto`/`recvfrom`. Блокирующие
-//! вызовы уступают CPU планировщику, чтобы другие задачи работали, пока поток
-//! опроса сети двигает стек.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -38,14 +32,10 @@ pub struct InetTcp {
     pub connected: AtomicBool,
     pub eof: AtomicBool,
     /// `shutdown(SHUT_RD)` (nr 48): приём закрыт, последующие `recv` → `Ok(0)`.
-    /// Флаг на сокете, а не на fd: `dup`-дубликаты видят то же самое.
     pub read_shut: AtomicBool,
     /// `shutdown(SHUT_WR)` (nr 48): передача закрыта, FIN уже заказан, а
-    /// собственная запись отвечает `EPIPE` (`EPIPE`, не `ENOTCONN`: соединение
-    /// ещё принимает).
     pub write_shut: AtomicBool,
     /// Порт, зарезервированный `bind(2)` (`0` — сокет не привязан). Слушатель
-    /// создаётся уже в `bind`, поэтому порт занят до `listen(2)`, как в Linux.
     pub bound_port: AtomicU32,
     /// `listen(2)` был вызван: сокет принимает соединения.
     pub listening: AtomicBool,
@@ -54,21 +44,15 @@ pub struct InetTcp {
 /// Один AF_INET datagram-сокет, привязанный к эфемерному локальному порту.
 pub struct InetUdp {
     /// Текущий UDP-хэндл: `bind(2)` перепривязывает сокет на другой порт,
-    /// закрывая старый слот (поэтому это атомарное значение, а не `Copy`-поле,
-    /// которое пришлось бы менять через `Spinlock` на пути `recvfrom`).
     pub handle: AtomicUsize,
     pub nonblocking: AtomicBool,
     /// Назначение по умолчанию, запомненное connect(2): последующие
-    /// write(2)/send(2) без адреса идут сюда (именно так резолвер glibc шлёт
-    /// запросы через подключённый UDP-сокет).
     pub peer: crate::sync::spinlock::Spinlock<Option<IpEndpoint>>,
     /// `bind(2)` уже вызван; повторный — `EINVAL`, как в Linux.
     pub bound: AtomicBool,
 }
 
 /// Разобрать `sockaddr_in` ИЛИ `sockaddr_in6` в [`IpEndpoint`].
-/// v4-mapped IPv6-адрес (`::ffff:a.b.c.d`) схлопывается до IPv4-формы, как в
-/// dual-stack сокетах Linux.
 pub(super) fn parse_sockaddr_ep(addr: u64, len: u64) -> Result<IpEndpoint, Errno> {
     use super::check_user_ptr;
     if addr == 0 || len < 8 {
@@ -130,8 +114,6 @@ pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
     let base = ty & SOCK_TYPE_MASK;
     if base == SOCK_RAW {
         // Пакетный уровень (raw IP/AF_PACKET) не реализован. Гейт — тот же,
-        // что в Linux (`CAP_NET_RAW`): непривилегированному процессу `EPERM`,
-        // root'у — честный `EOPNOTSUPP`, а не выдуманный сокет.
         if !compat::current_creds().may_use_raw_socket() {
             return Err(Errno::EPERM);
         }
@@ -205,20 +187,7 @@ fn inet_object(fd: u64) -> (Option<Arc<InetTcp>>, Option<Arc<InetUdp>>) {
 }
 
 /// `bind` (49) на AF_INET/INET6-сокете.
-///
-/// Порядок как в Linux: разобрать `sockaddr`, затем проверить право на порт.
-/// Порт `< 1024` требует `CAP_NET_BIND_SERVICE` — в этой модели `euid == 0`
-/// ([`super::cred::Creds::may_bind_port`]); иначе `EACCES` (именно так Linux
-/// отвечает непривилегированному процессу). Порт `0` — эфемерный, гейта нет.
-///
 /// Локальный адрес: у стека один интерфейс, поэтому принимается только
-/// wildcard (`0.0.0.0`/`::`); явный адрес — `EADDRNOTAVAIL`, как у `bind(2)` на
-/// адрес, которого на машине нет.
-///
-/// Порт резервируется здесь же (у TCP — созданием слушателя, у UDP — сменой
-/// порта), поэтому второй `bind` того же порта получает `EADDRINUSE`, а не
-/// тихую перезапись, и непривилегированный процесс не может занять порт,
-/// который уже держит root.
 pub fn sys_bind_inet(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
     let ep = parse_sockaddr_ep(addr, len)?;
     if !compat::current_creds().may_bind_port(ep.port) {
@@ -256,14 +225,6 @@ pub fn sys_bind_inet(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
 }
 
 /// `listen` (50) на AF_INET TCP-сокете.
-///
-/// Linux: `listen(2)` на непривязанном сокете неявно выбирает эфемерный порт, а
-/// повторный вызов идемпотентен. `backlog` не моделируется — очередь
-/// полуоткрытых соединений ограничена стеком (`TcpTable::half_open_for`), и
-/// этот факт назван, а не подразумевается.
-///
-/// У UDP нет состояний соединения: `listen(2)` для него — `EOPNOTSUPP`, как в
-/// Linux.
 pub fn sys_listen_inet(fd: u64, _backlog: u64) -> Result<u64, Errno> {
     let (tcp, udp) = inet_object(fd);
     let Some(sock) = tcp else {
@@ -315,14 +276,8 @@ pub fn sys_connect_tcp(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
     }
 
     // Блокирующий режим: ограниченное ожидание по стенным часам, а не по
-    // числу уступок. `ticks()` — тики LAPIC при TICK_HZ (1000), поэтому дедлайн
-    // — реальное прошедшее время: подсчёт итераций цикла измерял давление
-    // планировщика, а не секунды, и загруженная машина могла провалить connect,
-    // который всё ещё продвигался.
     const CONNECT_TIMEOUT_MS: u64 = 5_000;
     // Сколько отказавший/недостижимый партнёр может держать вызывающего до
-    // отчёта ECONNREFUSED (Linux сообщает сразу, но RST может прийти после
-    // нескольких потерянных SYN).
     const CONNECT_REFUSED_MS: u64 = 200;
     let deadline = crate::task::scheduler::ticks() + CONNECT_TIMEOUT_MS;
     let refused_at = crate::task::scheduler::ticks() + CONNECT_REFUSED_MS;
@@ -346,9 +301,6 @@ pub fn sys_connect_tcp(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
 }
 
 /// `send`/`sendto`/`write` на AF_INET TCP fd.
-///
-/// `shutdown(SHUT_WR)` (nr 48) закрывает передачу раньше `close`, поэтому
-/// запись после него — `EPIPE`; закрытие самого fd из соседнего потока
 /// пробуждает ожидание `EBADF` (та же проверка владения, что у [`tcp_read`]).
 pub fn tcp_write(fd: u64, data: &[u8]) -> Result<usize, Errno> {
     let sock = tcp_sock(fd)?;
@@ -359,14 +311,10 @@ pub fn tcp_write(fd: u64, data: &[u8]) -> Result<usize, Errno> {
     let mut sent_all: usize = 0;
     loop {
         // Половина, закрытая `shutdown(SHUT_WR)`, больше не принимает байты.
-        // Повторная проверка в цикле нужна, потому что соседний поток может
-        // позвать `shutdown` по этому же сокету во время ожидания.
         if sock.write_shut.load(Ordering::Relaxed) {
             return Err(Errno::EPIPE);
         }
         // `close` забрал сетевой handle: соединения больше нет. `None` здесь —
-        // именно `EPIPE`, а не `EBADF`: дескриптор мог остаться (`dup`), но
-        // писать в освобождённый сокет нельзя.
         let handle = match *sock.handle.lock() {
             Some(h) => h,
             None => return Err(Errno::EPIPE),
@@ -389,7 +337,6 @@ pub fn tcp_write(fd: u64, data: &[u8]) -> Result<usize, Errno> {
         crate::task::scheduler::yield_current();
         // Тот же вопрос, что у чтения: закрытый из соседнего потока дескриптор
         // не меняет состояние TCP, поэтому без проверки владения ожидание было
-        // бы вечным (`stuck in syscall ? (nr=1 arg0=0x3 closed)`).
         if !tcp_socket_owned(&sock) {
             return if sent_all > 0 {
                 Ok(sent_all)
@@ -407,12 +354,8 @@ pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
     let nb = sock.nonblocking.load(Ordering::Relaxed);
     loop {
         // `shutdown(SHUT_RD)` закрывает приём: `recv` отвечает `0`, как после
-        // EOF пира, хотя FIN от него не приходил.
         if sock.read_shut.load(Ordering::Relaxed) {
             // Linux отбрасывает входящие байты после `SHUT_RD`. Здесь они
-            // осушаются при следующем `recv`: иначе очередь приёма заполнилась
-            // бы и окно закрылось, подвесив пира. Названное упрощение —
-            // отбрасывание не асинхронное, а по вызову.
             if let Some(h) = *sock.handle.lock() {
                 let mut sink = [0u8; 1024];
                 while net::tcp_recv_chunk(h, &mut sink) > 0 {}
@@ -435,17 +378,10 @@ pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
         }
         crate::task::scheduler::yield_current();
         // Проснувшись, первым делом спрашиваем таблицу fd. Закрытый из
-        // соседнего потока дескриптор EOF на TCP не выставляет (`Arc<InetTcp>`
-        // и сетевой handle живут сами по себе), поэтому без этой проверки
-        // ожидание было бы вечным — watchdog печатал
-        // `stuck in syscall ? (nr=45 arg0=0x3 closed)`. Идентичность сокета
-        // сохраняет ожидание при `dup`: пока хоть один дескриптор ссылается на
-        // этот `Arc`, читать его законно.
         if !tcp_socket_owned(&sock) {
             return Err(Errno::EBADF);
         }
         // `close` мог забрать handle, пока мы спали; не трогаем освобождённый
-        // сетевой handle. Такой сокет освобождён, то есть это конец потока.
         handle = match *sock.handle.lock() {
             Some(h) => h,
             None => return Ok(0),
@@ -454,10 +390,7 @@ pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
 }
 
 /// Ссылается ли ещё хоть один дескриптор текущего процесса на `sock`.
-///
-/// Зеркало [`crate::task::fd::FdTable::holds_read_end`] для TCP: `dup`-дубликат —
 /// владение, закрытие последнего fd — потеря владения и повод разбудить
-/// блокирующее чтение `EBADF`.
 fn tcp_socket_owned(sock: &Arc<InetTcp>) -> bool {
     let id = Arc::as_ptr(sock) as usize;
     compat::with_current_compat(|cs| cs.fds.holds_inet_tcp(id)).unwrap_or(false)
@@ -473,16 +406,8 @@ pub fn tcp_close_fd(fd: u64) {
 }
 
 /// Применить `shutdown(2)` (nr 48) к AF_INET TCP-сокету.
-///
-/// `SHUT_WR` заказывает FIN через [`net::tcp_shutdown_wr`] — сокет при этом
-/// остаётся в таблице стека и продолжает ПРИНИМАТЬ, в отличие от
-/// [`tcp_close_fd`], снимающего слот; FIN отправляется один раз, повторный
-/// `shutdown` той же половины идемпотентен. `SHUT_RD` поднимает флаг приёма,
-/// который [`tcp_read`] превращает в `Ok(0)`.
-///
 /// `sock.handle.lock()` берётся на один оператор (копия [`net::SocketHandle`])
 /// и отпускается до `NET`-лока внутри `tcp_shutdown_wr` — порядок «handle →
-/// NET» тот же, что у записи и закрытия.
 pub fn tcp_apply_shutdown(sock: &Arc<InetTcp>, read: bool, write: bool) {
     if read {
         sock.read_shut.store(true, Ordering::Relaxed);
@@ -533,7 +458,6 @@ fn udp_sock(fd: u64) -> Result<Arc<InetUdp>, Errno> {
 }
 
 /// `sendto` на AF_INET UDP fd. NULL-адрес означает «подключённую» семантику,
-/// которую мы не поддерживаем (резолвер glibc всегда передаёт адрес).
 pub fn udp_sendto_fd(fd: u64, data: &[u8], addr: u64, len: u64) -> Result<usize, Errno> {
     let sock = udp_sock(fd)?;
     let ep = parse_sockaddr_ep(addr, len)?;
@@ -548,7 +472,6 @@ pub fn udp_sendto_fd(fd: u64, data: &[u8], addr: u64, len: u64) -> Result<usize,
 pub fn udp_recvfrom_fd(fd: u64, dst: &mut [u8]) -> Result<(usize, IpEndpoint), Errno> {
     let sock = udp_sock(fd)?;
     // `bind(2)` может заменить хэндл между вызовами; читаем его один раз за
-    // вызов и не держим спинлок через `yield` ниже.
     let handle = sock.handle.load(Ordering::Relaxed);
     static RECV_LOGGED: AtomicU32 = AtomicU32::new(0);
     if RECV_LOGGED.fetch_or(1 << (fd.min(31)), Ordering::Relaxed) & (1 << (fd.min(31))) == 0 {}

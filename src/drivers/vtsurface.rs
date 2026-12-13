@@ -1,29 +1,7 @@
 //! Разделяемая VT-поверхность для `/dev/vtconsole0` (ABI v1).
-//!
 //! Kernel-VT/консоль остаются единственным владельцем сетки: они публикуют
-//! снимок видимой матрицы в буфер из кадров PMM, а userspace-терминал читает его
-//! через `mmap(..., PROT_READ, MAP_SHARED)` или `read(2)`. Раскладка байтов —
-//! [`super::vt_abi`] (128-байтный заголовок + 16-байтные клетки, seqlock).
-//!
-//! ## Когерентность
-//!
-//! Все публикации — под одним `Spinlock<Option<Surface>>`: писатель увеличивает
-//! `seq` (нечётный), пишет клетки/курсор, увеличивает `write_seq` и снова
 //! `seq` (чётный). `read(2)` копирует под тем же локом, поэтому отдаёт целостный
 //! снимок; mmap-читатель обязан пользоваться seqlock, как в ABI.
-//!
-//! ## Жизнь страниц
-//!
-//! Буфер аллоцируется один раз при boot (`init`), каждый кадр держит pin-ссылку
-//! (`pmm::cow_ref`). Пользовательское отображение read-only добавляет свою
-//! ссылку на лист (`VT_RO_BIT`, освобождается `munmap`/exit через `cow_unref`),
-//! поэтому закрытие fd/отображения не может освободить поверхность под ядром.
-//!
-//! ## Стоимость
-//!
-//! Публикация включается только когда поверхность кем-то открыта
-//! ([`activate`]); без клиента `publish_*` — один atomic load и возврат, так что
-//! boot/shell без desktop не платят за фичу.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -55,7 +33,6 @@ struct Surface {
 
 static SURFACE: Spinlock<Option<Surface>> = Spinlock::new(None);
 /// Сколько открытых fd/активных читателей видят поверхность. 0 — публикация
-/// выключена (один atomic load на клетку).
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
 
 fn geometry() -> (u16, u16) {
@@ -220,7 +197,6 @@ impl Surface {
 }
 
 /// Аллоцировать поверхность один раз при boot. Без фреймбуфера используется
-/// сетка 80×25 (ABI-фолбэк), чтобы устройство существовало и на serial-only.
 pub fn init() {
     if SURFACE.lock().is_some() {
         return;
@@ -251,7 +227,6 @@ fn ensure() -> bool {
 }
 
 /// Геометрия поверхности для `PGVT_IOC_INFO`/`mmap`; `None` — аллокация не
-/// удалась (open вернёт ENODEV).
 pub fn info() -> Option<VtConsoleInfo> {
     if !ensure() {
         return None;
@@ -272,7 +247,6 @@ pub fn page(index: u64) -> Option<u64> {
 }
 
 /// Целостный снимок для `read(2)` fallback: копирует `out.len()` байт с
-/// `offset`; возвращает фактическое число байт.
 pub fn read_at(offset: u32, out: &mut [u8]) -> usize {
     if !ensure() {
         return 0;
@@ -290,7 +264,6 @@ pub fn is_active() -> bool {
 }
 
 /// Отметить открытие `/dev/vtconsole0`. На первом открытии публикует текущий
-/// текст консоли, чтобы клиент сразу увидел shell, а не пустую сетку.
 pub fn activate() -> bool {
     if !ensure() {
         return false;
@@ -318,10 +291,8 @@ pub fn activate() -> bool {
 }
 
 /// Закрытие читателя. Публикация выключается только когда закрыт последний fd;
-/// уже взятые mmap-снимки остаются валидными до `munmap`.
 pub fn deactivate() {
     // Saturating decrement без deprecated `fetch_update`; гонка двух close
-    // может лишь оставить публикацию включённой, но не уводит счётчик ниже 0.
     if ACTIVE.load(Ordering::Relaxed) != 0 {
         ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }
@@ -341,7 +312,6 @@ fn end_publish(s: &mut Surface) {
 }
 
 /// Опубликовать одну клетку shell-консоли (вызывается из framebuffer при
-/// записи символа). Без активного читателя — no-op.
 pub fn publish_shell_cell(col: usize, row: usize, ch: u8, fg: u32, bg: u32) {
     if !is_active() {
         return;

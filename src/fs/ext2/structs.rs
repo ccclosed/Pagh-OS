@@ -1,15 +1,4 @@
 //! On-disk `#[repr(C)]`-структуры ext2 и журнала WAL, помощники байты↔структура
-//! и встроенный CRC32.
-//!
-//! Все структуры используют канонические имена/смещения полей ext2, поэтому
-//! свежеотформатированный образ маунтится на хосте как обычный ext2. Цель ядра —
-//! x86_64 (little-endian), ext2 тоже little-endian, так что байтовая раскладка
-//! `#[repr(C)]` в памяти совпадает с on-disk: целые структуры читаются и
-//! пишутся в байтовые буферы невыровненными копиями (`read_struct`/
-//! `write_struct`) — без создания невыровненных ссылок и с сохранением байтов.
-//!
-//! Проверки `const _: () = assert!(...)` фиксируют размеры структур (inode
-//! 128 байт, заголовок dirent 8 байт, групповой дескриптор 32 байта).
 
 #![allow(dead_code)]
 
@@ -23,12 +12,7 @@ pub const SECTORS_PER_BLOCK: u64 = (BS / 512) as u64;
 pub const INODE_SIZE: usize = 128;
 
 /// Действующий on-disk размер inode для смонтированного суперблока.
-///
-/// Образы с `s_rev_level >= 1` могут объявлять в `s_inode_size` больший
 /// (степень двойки) размер — например, 256; арифметика адресов обязана его
-/// учитывать, иначе любой доступ к таблице inode попадает не в тот слот. У
-/// образов rev-0 всегда inode по 128 байт, а испорченному `s_inode_size` нельзя
-/// доверять — откат к 128.
 pub fn inode_size(sb: &Ext2SuperBlock) -> usize {
     let v = sb.s_inode_size as usize;
     if sb.s_rev_level == 0 || v < INODE_SIZE || v > BS || !v.is_power_of_two() {
@@ -183,7 +167,6 @@ impl Ext2Inode {
         (self.i_mode & 0xF000) == S_IFREG
     }
     /// Симлинк: цель лежит inline в `i_block` (fast, `i_blocks == 0`) либо в
-    /// одном блоке данных (slow). Расчёт формы — в `super::symlink`.
     pub fn is_symlink(&self) -> bool {
         (self.i_mode & 0xF000) == S_IFLNK
     }
@@ -246,19 +229,14 @@ const _: () = assert!(core::mem::size_of::<JournalCommit>() == 24);
 // ─── помощники байты <-> структура ──────────────────────────────────────────
 
 /// Читает `Copy`-POD-структуру из байтового буфера невыровненной загрузкой.
-///
 /// # Safety
-/// `bytes.len()` не меньше `size_of::<T>()`, а байты — валидный битовый образ
-/// `T` (для наших целочисленных/массивных POD-структур это всегда так).
 pub unsafe fn read_struct<T: Copy>(bytes: &[u8]) -> T {
     debug_assert!(bytes.len() >= core::mem::size_of::<T>());
     core::ptr::read_unaligned(bytes.as_ptr() as *const T)
 }
 
 /// Пишет `Copy`-POD-структуру в байтовый буфер невыровненным сохранением.
-///
 /// # Safety
-/// `bytes.len()` не меньше `size_of::<T>()`.
 pub unsafe fn write_struct<T: Copy>(bytes: &mut [u8], value: &T) {
     debug_assert!(bytes.len() >= core::mem::size_of::<T>());
     core::ptr::write_unaligned(bytes.as_mut_ptr() as *mut T, *value);
@@ -277,8 +255,6 @@ pub fn write_u32(bytes: &mut [u8], off: usize, v: u32) {
 // ─── встроенный CRC32 (IEEE 802.3, отражённый полином 0xEDB88320) ───────────
 
 /// Считает стандартный CRC32 (полином 0xEDB88320) от `data`.
-///
-/// Известный ответ: `crc32(b"123456789") == 0xCBF4_3926`.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {

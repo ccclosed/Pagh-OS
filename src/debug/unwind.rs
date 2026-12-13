@@ -1,14 +1,9 @@
 // debug/unwind.rs — RBP-based stack trace (frame pointer unwinding)
-// 64-bit x86_64 OS kernel in Rust (#![no_std])
-//
 // Works WITHOUT heap allocation — safe to call from panic handler.
 
 const MAX_FRAMES: usize = 32;
 
 /// Print a stack trace starting from the current stack frame.
-///
-/// Walks the RBP chain, printing each return address.
-/// Stops when RBP is null or max depth is reached.
 pub fn stack_trace() {
     let rbp: u64;
     // SAFETY: Reading RBP is always safe; it's a general-purpose register.
@@ -19,10 +14,6 @@ pub fn stack_trace() {
 }
 
 /// Print a stack trace starting from a given RBP value.
-///
-/// Each stack frame layout (growing downward):
-///   [rbp + 0] = saved previous RBP
-///   [rbp + 8] = return address (RIP after call)
 pub fn stack_trace_from(mut rbp: u64) {
     // SAFETY: kprintln! may use the serial port spinlock.
     // Since we're in a panic context with interrupts disabled,
@@ -36,8 +27,6 @@ pub fn stack_trace_from(mut rbp: u64) {
         }
 
         // A valid frame pointer should be in kernel address space
-        // (higher half: >= 0xFFFF8000_00000000).
-        // For kernel stack traces, all frames are in higher half.
         if rbp < 0xFFFF8000_00000000 {
             crate::kprintln!(
                 "  [{}] (invalid RBP 0x{:016x} — not in kernel space)",
@@ -80,20 +69,9 @@ pub fn stack_trace_from(mut rbp: u64) {
 }
 
 /// Heap-free, best-effort backtrace by SCANNING the kernel stack for return
-/// addresses that lie within the kernel code image.
-///
-/// Used by fatal exception handlers when the normal RBP chain is useless — e.g.
-/// after a control-flow corruption that transferred to a garbage address
-/// (`RIP=0x1`), where neither RIP nor RBP point at real frames. We instead walk
-/// up the faulting stack from `rsp` and print every 8-byte slot whose value
-/// falls in `[kernel_start, kernel_end)`; those are almost all genuine return
-/// addresses, so the list reconstructs the call chain that was live at the fault.
-///
 /// SAFETY/robustness: the scan is capped at the TOP of `rsp`'s per-PID kernel
 /// stack slot (derived from `layout::KERNEL_STACK_REGION_BASE`/`STRIDE`) so it
 /// can never read into the adjacent unmapped guard page and trigger a nested
-/// fault. If `rsp` is not in the per-PID stack region (e.g. the boot/idle
-/// stack), a small fixed window is scanned instead.
 pub fn stack_scan_backtrace(rsp: u64, max_qwords: usize) {
     use crate::memory::layout;
 
@@ -113,7 +91,6 @@ pub fn stack_scan_backtrace(rsp: u64, max_qwords: usize) {
     let kend = layout::kernel_end();
 
     // Upper bound: never read past the top of this stack slot (next slot's
-    // unmapped guard page), so the scan itself cannot fault.
     let default_limit = rsp.saturating_add((max_qwords as u64) * 8);
     let limit = if rsp >= layout::KERNEL_STACK_REGION_BASE {
         let off = rsp - layout::KERNEL_STACK_REGION_BASE;

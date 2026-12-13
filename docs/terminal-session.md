@@ -369,7 +369,7 @@ IntelliMouse-соглашению (`lines = -delta`). Без инверсии «
   `cargo test` (`tests/kernel_session.rs`: кодирование записи, перевод
   PDP-маски/знака колеса (одна инверсия в `wheel_from_axis`),
   `window_to_surface`, `MouseForwarder`).
-* **Host-свойство P69** (`host-tests/src/properties/p69.rs`): арифметика wash
+* **Host-свойство P75** (`host-tests/src/properties/p75.rs`): арифметика wash
   (`drivers::cell_wash` — канал между исходным фоном и акцентом, неподвижная
   точка `base == accent`, монотонность, «видимо разные фоны остаются разными»)
   и Area-политика (`shell::selection_math` — сверху донизу = полная ширина,

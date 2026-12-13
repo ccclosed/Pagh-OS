@@ -1,38 +1,5 @@
 // drivers/virtio/blk.rs — драйвер virtio-blk: подключить `VirtIOBlk`, выставить `BlockDevice`
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
-//
-// Component 3 дизайна networking-and-storage. Модуль подключает диск QEMU
-// `virtio-blk`, найденный `pci::enumerate()`, через PCI transport крейта
-// `virtio-drivers` 0.11, оборачивает полученный `VirtIOBlk` в `Spinlock` и
-// регистрирует его в глобальном `DeviceManager` как kernel `BlockDevice` с именем
-// "virtio-blk0" (R3.1).
-//
-// ## Поток init PCI transport virtio-drivers 0.11
-//
-// PCI transport крейта собирается из двух частей:
-//
-//   * `PciRoot<C: ConfigurationAccess>` — root complex, параметризованный по
-//     реализации `ConfigurationAccess`, выполняющей сырые 32-битные чтения/записи
-//     config space для `(bus, device, function)` + смещения регистра. Мы
-//     предоставляем [`PaghPciAccess`], zero-sized адаптер, переадресующий в
-//     `pci::config_read_u32` / `pci::config_write_u32` pagh.
-//   * `DeviceFunction { bus, device, function }`, называющий целевое устройство.
-//
-// `ConfigurationAccess` (из `transport::pci::bus`) имеет ровно три метода:
-//   - `fn read_word(&self, df: DeviceFunction, offset: u8) -> u32`
-//   - `fn write_word(&mut self, df: DeviceFunction, offset: u8, data: u32)`
 //   - `unsafe fn unsafe_clone(&self) -> Self`   (клон только для чтения полей)
-//
-// Поток: собрать `PaghPciAccess`, обернуть в `PciRoot::new(access)`, сформировать
-// `DeviceFunction` из `PciDevice`, найденного enumerate(), включить bus-mastering
-// (`pci::enable_bus_master`, который также включает memory-space, чтобы transport
-// достал MMIO BAR'ы устройства), затем `PciTransport::new::<PaghHal, _>(&mut root,
-// device_function)`. Transport читает virtio PCI capabilities устройства, находя
-// структуры common-config / notify / ISR / device-config внутри *уже
-// аллоцированных* memory BAR'ов (QEMU + OVMF программируют BAR'ы до запуска
-// нашего ядра), мапя каждую через `PaghHal::mmio_phys_to_virt`. Наконец
-// `VirtIOBlk::<PaghHal, _>::new(transport)` выполняет handshake virtio-устройства
-// + переговоры фич и настраивает request virtqueue.
 
 use alloc::sync::Arc;
 
@@ -47,23 +14,13 @@ use crate::sync::spinlock::Spinlock;
 use crate::{info, warn};
 
 /// PCI device IDs that identify a virtio block device.
-///
-/// `0x1001` is the transitional (legacy) virtio-blk ID; `0x1042` is the modern
-/// virtio-1.0 ID (`0x1040 + DeviceType::Block`). QEMU's `virtio-blk-pci`
-/// presents one of these depending on its (non-)transitional configuration.
 const VIRTIO_BLK_DEVICE_ID_LEGACY: u16 = 0x1001;
 const VIRTIO_BLK_DEVICE_ID_MODERN: u16 = 0x1042;
 
 /// The 512-byte sector size virtio-blk reports capacity in and that
-/// `read_blocks`/`write_blocks` operate on.
 const SECTOR: usize = SECTOR_SIZE; // 512
 
 /// A `ConfigurationAccess` adapter bridging the `virtio-drivers` PCI transport
-/// to pagh's legacy-port PCI config-space helpers.
-///
-/// Zero-sized: all state lives in the global config-space ports, so cloning is
-/// trivial and free of aliasing concerns (the trait only ever uses a clone to
-/// read read-only fields during enumeration, which we do not drive here).
 struct PaghPciAccess;
 
 impl ConfigurationAccess for PaghPciAccess {
@@ -90,11 +47,7 @@ fn df_to_addr(df: DeviceFunction) -> PciAddress {
 }
 
 /// A kernel `BlockDevice` backed by a `virtio-blk` disk.
-///
-/// Access is serialized behind a `Spinlock` (R3.7): the underlying `VirtIOBlk`
-/// request path needs `&mut self`, and the device drives a single request
 /// virtqueue, so every read/write takes the lock for the duration of the
-/// device round-trip.
 pub struct VirtioBlkDevice {
     inner: Spinlock<VirtIOBlk<PaghHal, PciTransport>>,
     name: &'static str,
@@ -104,10 +57,6 @@ pub struct VirtioBlkDevice {
 
 impl VirtioBlkDevice {
     /// Validate a `(block, len)` request against the sector-size and capacity
-    /// rules shared by reads and writes (R3.2/R3.3/R3.4/R3.5).
-    ///
-    /// Returns the sector count on success, or `Err(())` if the length is not a
-    /// positive multiple of the sector size or the range exceeds the device.
     fn validate(&self, block: u64, len: usize) -> Result<usize, ()> {
         // R3.5: length must be a positive multiple of the 512-byte sector size.
         if len == 0 || len % SECTOR != 0 {
@@ -116,7 +65,6 @@ impl VirtioBlkDevice {
         let sectors = (len / SECTOR) as u64;
         // R3.4: the whole range must lie within the device capacity.
         // `block + sectors` cannot overflow for any realistic disk, but guard
-        // anyway so a crafted request can never wrap past the bound.
         match block.checked_add(sectors) {
             Some(end) if end <= self.capacity_blocks => Ok(sectors as usize),
             _ => Err(()),
@@ -125,13 +73,7 @@ impl VirtioBlkDevice {
 }
 
 // Write-through sector cache. ext2 re-reads the same metadata
-// blocks (block/inode bitmaps, inode tables, directory blocks, indirect
-// blocks) thousands of times during apt unpacks and nvim `:help` tag loads;
-// every one of those was a full virtio round-trip. All disk I/O funnels
-// through read_block/write_block below, so a sector-granular map stays
-// coherent by construction: reads populate it, writes update it in place.
 // Capacity is bounded; on overflow the whole cache is dropped (simple and
-// correct, and a full sweep is rare).
 const SECTOR_CACHE_MAX: usize = 4096; // 4096 x 512 B = 2 MiB
 static SECTOR_CACHE: crate::sync::spinlock::Spinlock<
     ::alloc::collections::BTreeMap<(&'static str, u64), ::alloc::boxed::Box<[u8; SECTOR]>>,
@@ -171,10 +113,6 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     /// Read `buf.len() / 512` sectors starting at sector `block` into `buf`.
-    ///
-    /// Returns the byte count transferred (`buf.len()`) on success (R3.2), or
-    /// `Err(())` on a bad length / out-of-range request (R3.4/R3.5) leaving
-    /// kernel-visible state unchanged.
     fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()> {
         self.validate(block, buf.len())?;
         // Serve fully-cached requests from RAM.
@@ -190,9 +128,6 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     /// Write `buf.len() / 512` sectors from `buf` starting at sector `block`.
-    ///
-    /// Returns the byte count transferred (`buf.len()`) on success (R3.3), or
-    /// `Err(())` on a bad length / out-of-range request (R3.4/R3.5).
     fn write_block(&self, block: u64, buf: &[u8]) -> Result<usize, ()> {
         self.validate(block, buf.len())?;
         {
@@ -210,12 +145,6 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     /// `VIRTIO_BLK_T_FLUSH` (issue #15): drain the device's write cache.
-    ///
-    /// The kernel's own sector cache is write-through, so there is no dirty data
-    /// on our side to push — this reaches the device. Under QEMU the "device" is a
-    /// host file and ordering effectively held anyway, but the same code path runs
-    /// on any virtio-blk backend, and a device that does not advertise
-    /// `VIRTIO_BLK_F_FLUSH` completes the request as a no-op rather than failing.
     fn flush(&self) -> Result<(), ()> {
         let mut dev = self.inner.lock();
         dev.flush().map_err(|_| ())
@@ -230,11 +159,6 @@ fn is_virtio_blk(dev: &PciDevice) -> bool {
 }
 
 /// Discover the first virtio-blk device among `devices`, attach it, and
-/// register it as the `"virtio-blk0"` `BlockDevice` (R3.1).
-///
-/// If no virtio-blk device is present this logs a warning and returns without
-/// touching anything (R17.4: boot is always preserved). Any transport/handshake
-/// failure is likewise logged and skipped rather than faulting the kernel.
 pub fn init_blk(devices: &[PciDevice]) {
     let dev = match devices.iter().find(|d| is_virtio_blk(d)) {
         Some(d) => d,
@@ -251,11 +175,9 @@ pub fn init_blk(devices: &[PciDevice]) {
     );
 
     // Enable bus-mastering (and memory-space decoding) so the device can drive
-    // virtqueue DMA and respond to MMIO BAR accesses from the transport.
     pci::enable_bus_master(addr);
 
     // Build the crate's PCI root over our config-space adapter and name the
-    // target device function.
     let mut root = PciRoot::new(PaghPciAccess);
     let device_function = DeviceFunction {
         bus: addr.bus,
@@ -276,7 +198,6 @@ pub fn init_blk(devices: &[PciDevice]) {
     };
 
     // Perform the virtio device handshake + feature negotiation and set up the
-    // request virtqueue.
     let blk = match VirtIOBlk::<PaghHal, PciTransport>::new(transport) {
         Ok(b) => b,
         Err(e) => {
@@ -301,8 +222,6 @@ pub fn init_blk(devices: &[PciDevice]) {
     });
 
     // Probe read of sector 0 to exercise the full virtqueue DMA path once at
-    // boot. This is non-destructive (read only) and confirms the device and our
-    // HAL/transport are operating before anything depends on the disk.
     let mut probe = [0u8; SECTOR];
     match device.read_block(0, &mut probe) {
         Ok(n) => info!("virtio-blk: probe read of sector 0 ok ({} bytes)", n),

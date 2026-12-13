@@ -1,27 +1,6 @@
 //! `disk` — выбрать блочное устройство, отформатировать его в ext2 и
-//! смонтировать в `/mnt`.
-//!
-//! Зачем это нужно. `boot::init_fs` сам монтирует `/mnt`, когда диск машины уже
-//! несёт файловую систему, и форматирует только когда он действительно пуст
-//! (`fs::format_policy`). Всё остальное — SSD с разделами, диск с чужой ФС,
-//! машина без поддерживаемого накопителя — заканчивали загрузку с `fs (no disk)`
-//! и без пути вперёд: не было ни `mkfs`, ни `fdisk`, ни способа сказать «да,
-//! используй ЭТО устройство». Этот модуль и есть путь вперёд, и он намеренно
-//! интерактивный: единственная операция здесь разрушительна без восстановления.
-//!
 //! МАСТЕР ВЛАДЕЕТ СЛЕДУЮЩЕЙ СТРОКОЙ, А НЕ КЛАВИАТУРОЙ. `disk setup` печатает
-//! таблицу устройств и взводит ожидающий вопрос; собственный REPL shell читает
-//! ответ и передаёт сюда ([`feed_line`]). Это переиспользует существующие
-//! редактор строки, echo, историю и каретку — второй цикл ввода внутри команды
 //! должен был бы реализовать всё это заново и дрался бы с shell за клавиатуру.
-//!
-//! МОДЕЛЬ БЕЗОПАСНОСТИ. Классификация — `fs::device::probe_boot_area`, тот же
-//! код, что у boot-пути, поэтому меню никогда не предложит стереть диск, который
-//! boot-путь защищает. Непустое устройство форматируется только после того, как
-//! оператор наберёт его имя в ответ (см. [`Step::ConfirmName`]); чистое решение,
-//! разрешающее это, — `allow_destructive` из `format_policy::format_allowed`,
-//! существующее ровно для «оператор так сказал». Набрать `nvme0` — заявление,
-//! которое случайно не сделает никакой boot-флаг.
 
 use alloc::format;
 use alloc::string::String;
@@ -100,11 +79,6 @@ pub fn cancel() {
 }
 
 /// Перечислить зарегистрированные блочные устройства с их on-disk
-/// классификацией.
-///
-/// Читает первый MiB каждого устройства, так что это не hot path — выполняется,
-/// когда оператор просит таблицу, то есть ровно когда ошибка чтения важна и
-/// должна быть видна.
 fn entries() -> Vec<Entry> {
     use crate::fs::ext2::Ext2Fs;
 
@@ -199,10 +173,6 @@ pub fn cmd_mount(index: usize) {
 }
 
 /// `disk format <n> [--force]` — неинтерактивное форматирование для скриптов и E2E.
-///
-/// Непустому устройству нужен `--force` — то же подтверждение, которое мастер
-/// просит по имени; скрипт, передающий его, говорит то же, что оператор,
-/// набирающий имя устройства.
 pub fn cmd_format(index: usize, force: bool, mount_after: bool) {
     let Some(entry) = entries().into_iter().nth(index) else {
         println_text(&format!("disk format: no device number {}", index + 1));
@@ -220,9 +190,6 @@ pub fn cmd_format(index: usize, force: bool, mount_after: bool) {
 }
 
 /// Передать одну строку ввода shell ожидающему вопросу мастера.
-///
-/// Вызывается REPL'ом ВМЕСТО диспетчера команд, пока [`pending`] истинно, чтобы
-/// ответ мастера никогда не был принят за команду.
 pub fn feed_line(line: &str) {
     let line = line.trim();
     let step = WIZARD.lock().take();
@@ -252,7 +219,6 @@ pub fn feed_line(line: &str) {
                 return;
             }
             // Устройство с данными: оператор должен назвать его обратно. Это
-            // подтверждение, для которого и существует `allow_destructive` у `format_policy`.
             println_text(&format!(
                 "{} holds {} — formatting destroys it.",
                 name, state
@@ -285,11 +251,6 @@ fn format_and_mount(name: &str, allow_destructive: bool) {
 }
 
 /// Отформатировать `name`; смонтировать тоже, если `mount_after` не false.
-///
-/// `--no-mount` существует, чтобы диск можно было ПОДГОТОВИТЬ, пока `/mnt`
-/// занят другой ФС: установка ФС на раздел — шаг, который нужен пользователю
-/// перед переключением монтирования, а umount в pagh нет — альтернативой было
-/// бы «нельзя форматировать ничего, пока /mnt занят».
 fn format_and_mount_with(name: &str, allow_destructive: bool, mount_after: bool) {
     let Some(blk) = crate::drivers::get_block(name) else {
         println_text(&format!("disk: {} disappeared", name));
@@ -307,7 +268,6 @@ fn format_and_mount_with(name: &str, allow_destructive: bool, mount_after: bool)
     }
 
     // Та же классификация и то же решение, что у boot-пути; устройство,
-    // отвергнутое здесь, было бы отвергнуто и там.
     let probe = crate::fs::device::probe_boot_area(&*blk);
     let has_superblock = crate::fs::ext2::Ext2Fs::has_valid_superblock(&*blk);
     if let Err(refusal) = format_allowed(
@@ -347,7 +307,6 @@ fn format_and_mount_with(name: &str, allow_destructive: bool, mount_after: bool)
             }
             println_text(&format!("disk: {} formatted and mounted at /mnt", name));
             // Тот же follow-up, что у boot-пути: дерево userland, которое ждут
-            // shell и `lxrun`, появляется только после seeding `/mnt` провижинингом.
             crate::provision::seed();
             println_text("disk: /mnt seeded; try `ls /mnt`");
         }

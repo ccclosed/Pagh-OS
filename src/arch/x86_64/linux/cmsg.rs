@@ -1,14 +1,4 @@
 //! Чистая разметка ancillary data (`cmsg`) Linux для AF_UNIX `SCM_RIGHTS`.
-//!
-//! Здесь нет ни пользовательской памяти, ни fd-таблиц: только байтовая
-//! раскладка `struct msghdr`/`struct cmsghdr`/`struct iovec`, разбор control-
-//! буфера отправки и план доставки дескрипторов на приёме. Поэтому модуль
-//! `core`+`alloc`-only и подключается в `host-tests` через `#[path]`: тесты,
-//! как и ядро, исполняют ровно этот исходник.
-//!
-//! Числа сверены с Linux x86_64 (`sizeof(struct msghdr) == 56`,
-//! `sizeof(struct cmsghdr) == 16`, `CMSG_SPACE(sizeof(int)) == 24`) и с
-//! наблюдаемым поведением `recvmsg(2)` (см. `docs/desktop-b.md` §6).
 #![allow(dead_code)]
 
 use alloc::vec::Vec;
@@ -18,11 +8,9 @@ pub const SOL_SOCKET: i32 = 1;
 /// `SCM_RIGHTS` — тип cmsg, несущий массив `int fd`.
 pub const SCM_RIGHTS: i32 = 1;
 /// Linux `SCM_MAX_FD`: максимум дескрипторов в одном `SCM_RIGHTS`
-/// (`include/net/scm.h`). Сверх него `__scm_send` отвечает `EINVAL`.
 pub const SCM_MAX_FD: usize = 253;
 
 /// `sizeof(struct msghdr)` на x86_64: имя 8 + выравнивание 8 + iov 16/
-/// iovlen 8 + control 8/controllen 8 + flags 4 + паддинг 4.
 pub const MSGHDR_SIZE: usize = 56;
 /// `sizeof(struct cmsghdr)`: `size_t cmsg_len` + `int cmsg_level` + `int cmsg_type`.
 pub const CMSGHDR_SIZE: usize = 16;
@@ -32,11 +20,6 @@ pub const IOV_SIZE: usize = 16;
 pub const IOV_MAX: usize = 1024;
 
 /// Верхняя граница control-буфера, который ядро копирует себе на разбор.
-///
-/// Linux отвергает только `msg_controllen > INT_MAX` (`ENOBUFS`), но реальный
-/// AF_UNIX-cmsg — это `SCM_RIGHTS` на ≤253 fd, то есть ≤`CMSG_SPACE(1012)` =
-/// 1028 байт. 64 КиБ с запасом покрывают любое законное сообщение и при этом
-/// не дают вызывающему заставить ядро скопировать произвольный control-буфер.
 pub const MAX_CONTROL: usize = 64 * 1024;
 /// `INT_MAX`: Linux отвергает `msg_controllen` больше него с `ENOBUFS`.
 pub const INT_MAX: u64 = 0x7fff_ffff;
@@ -53,7 +36,6 @@ pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 // Смещения полей `struct msghdr` (x86_64, little-endian).
-/// `msg_namelen` (socklen_t).
 pub const MSGHDR_NAMELEN_OFF: u64 = 8;
 /// `msg_iov`.
 pub const MSGHDR_IOV_OFF: u64 = 16;
@@ -93,17 +75,7 @@ pub enum ControlError {
 }
 
 /// Разобрать control-буфер `sendmsg` AF_UNIX в список fd — аналог
-/// `__scm_send`/`scm_fp_copy` для `SCM_RIGHTS`.
-///
-/// Семантика, как у Linux:
-///  * control-буфер короче `sizeof(struct cmsghdr)` — законный пустой список;
 ///  * каждый cmsg обязан пройти `CMSG_OK` (`cmsg_len >= 16` и целиком внутри
-///    буфера), иначе [`ControlError::Malformed`];
-///  * cmsg уровня не `SOL_SOCKET` игнорируются целиком (так Linux пропускает
-///    `IPPROTO_IP`-записи, которые к AF_UNIX отношения не имеют);
-///  * несколько `SCM_RIGHTS` cmsg накапливаются в порядке появления (Linux так
-///    же сливает их в один `scm_fp_list` и доставляет одним cmsg);
-///  * хвостовой кусок меньше заголовка игнорируется, как `for_each_cmsghdr`.
 pub fn decode_send_control(control: &[u8]) -> Result<Vec<i32>, ControlError> {
     let mut fds: Vec<i32> = Vec::new();
     if control.len() < CMSGHDR_SIZE {
@@ -123,7 +95,6 @@ pub fn decode_send_control(control: &[u8]) -> Result<Vec<i32>, ControlError> {
                 return Err(ControlError::Unsupported);
             }
             // `scm_fp_copy`: `(cmsg_len - CMSG_LEN(0)) / sizeof(int)` fd; хвост
-            // меньше int не считается fd (Linux его не замечает).
             let payload = cmsg_len - CMSGHDR_SIZE;
             let mut i = 0usize;
             while i + 4 <= payload {
@@ -157,16 +128,6 @@ pub struct RightsPlan {
 }
 
 /// Рассчитать, сколько из `count` принятых fd помещается в control-буфер
-/// ёмкости `capacity` (`msg_controllen` вызывающего).
-///
-/// Числа повторяют наблюдаемое Linux поведение `recvmsg(2)`:
-///  * `capacity < CMSG_SPACE(sizeof(int))` — cmsg не пишется вообще
-///    (`MSG_CTRUNC`), `msg_controllen` на выходе 0;
-///  * частичное размещение — в заголовок попадает столько fd, сколько влезло,
-///    `msg_controllen` на выходе равен ёмкости (Linux отмечает весь буфер
-///    использованным), лишние fd закрываются;
-///  * полное размещение — `msg_controllen` равен `CMSG_SPACE(cmsg_len)`, но не
-///    больше ёмкости (буфер ровно по `cmsg_len` без паддинга тоже валиден).
 pub fn plan_rights(count: usize, capacity: usize) -> RightsPlan {
     if count == 0 {
         return RightsPlan {
@@ -203,7 +164,6 @@ pub fn plan_rights(count: usize, capacity: usize) -> RightsPlan {
 }
 
 /// Записать `SCM_RIGHTS` cmsg с `fds` в `out` (только байты `cmsg_len`,
-/// паддинг не трогается). Возвращает `cmsg_len` или `None`, если буфер мал.
 pub fn encode_rights(out: &mut [u8], fds: &[i32]) -> Option<usize> {
     let len = cmsg_len(4 * fds.len());
     if out.len() < len || fds.len() > SCM_MAX_FD {
@@ -249,7 +209,6 @@ mod tests {
     use alloc::vec;
 
     /// Размеры/смещения обязаны совпадать с Linux x86_64: это тот же ABI, в
-    /// который пишет glibc `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
     #[test]
     fn layout_matches_linux_uapi() {
         assert_eq!(MSGHDR_SIZE, 56);
@@ -319,7 +278,6 @@ mod tests {
     #[test]
     fn decode_caps_fd_count_at_scm_max_fd() {
         // 254 fd в одном cmsg: `encode_rights` такой cmsg уже не пишет, поэтому
-        // буфер собирается вручную — важно, что и разбор его отвергает.
         let count = SCM_MAX_FD + 1;
         let mut buf = vec![0u8; cmsg_space(4 * count)];
         write_u64(&mut buf, 0, cmsg_len(4 * count) as u64);
@@ -332,8 +290,6 @@ mod tests {
     }
 
     /// Таблица повторяет замеры на Linux: control-буфер меньше 20 байт не
-    /// доставляет ничего; частичный cmsg получает столько fd, сколько влезло;
-    /// `msg_controllen` на выходе — использованная ёмкость.
     #[test]
     fn plan_rights_matches_linux_recvmsg_observations() {
         // (ёмкость, число fd) -> (deliver, cmsg_len, used, truncated)

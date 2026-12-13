@@ -1,12 +1,4 @@
 // drivers/ps2_mouse.rs — драйвер PS/2 мыши (IRQ12)
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
-//
-// Стандартный bring-up PS/2 «aux device» через контроллер 8042 плюс сборщик
-// 3-байтовых пакетов, ведомый обработчиком IRQ12. Драйвер держит абсолютную
-// позицию курсора (накапливаемую из относительных пакетов движения и клампленную
-// по экрану) и текущее состояние кнопок, оба читаются через [`poll`]. Рендерингом
-// он не занимается — состояние потребляют программный курсор (`drivers::cursor`)
-// и `paint`.
 
 use crate::sync::spinlock::Spinlock;
 use x86_64::instructions::port::Port;
@@ -23,12 +15,8 @@ pub struct MouseState {
     pub right: bool,
     pub middle: bool,
     /// Accumulated vertical wheel delta in detents: positive is away from the
-    /// user (scroll up / older text). The counter is cumulative and wrapping, so
-    /// a consumer that polls at its own pace subtracts the previous value instead
-    /// of racing a consume-on-read flag. A plain 3-byte mouse never changes it.
     pub wheel: i32,
     /// Monotonically increasing counter bumped on every processed packet, so
-    /// consumers can cheaply detect "did anything change since last poll".
     pub seq: u64,
 }
 
@@ -43,7 +31,6 @@ struct MouseInner {
     seq: u64,
     wheel: i32,
     // Packet assembly. IntelliMouse wheel mode reports four bytes per packet
-    // (the fourth is the wheel axis); a plain mouse reports three.
     packet: [u8; 4],
     packet_len: usize,
     index: usize,
@@ -72,13 +59,6 @@ pub fn is_present() -> bool {
 }
 
 /// Current mouse state snapshot of the **current task's console session**.
-///
-/// Boot-сессия читает физическую PS/2-мышь; сессия терминального окна — своё
-/// состояние из `/dev/vtmouse{N}` ([`super::vt_mouse`]). Роутинг по задаче
-/// повторяет роутинг клавиатуры (`ps2_kbd::take_scancode`): shell, `nano`,
-/// `paint` и status-strip зовут одну и ту же функцию и не знают о двух
-/// источниках. Глобальный физический указатель остаётся у boot-сессии, поэтому
-/// чужое окно не может увести его каретку/выделение.
 pub fn poll() -> MouseState {
     poll_for(crate::drivers::session::current())
 }
@@ -164,10 +144,6 @@ fn mouse_write(cmd: u8) -> u8 {
 }
 
 /// Initialize the PS/2 mouse and set the screen bounds for cursor clamping.
-///
-/// Returns `true` if the device acknowledged the enable sequence. On failure
-/// the driver stays disabled and [`is_present`] returns `false`; callers should
-/// degrade gracefully (no cursor).
 pub fn init(screen_w: usize, screen_h: usize) -> bool {
     {
         let mut m = MOUSE.lock();
@@ -182,7 +158,6 @@ pub fn init(screen_w: usize, screen_h: usize) -> bool {
     write_cmd(0xA8);
 
     // Read the controller config byte, enable IRQ12 (bit 1) and the mouse
-    // clock (clear bit 5), then write it back.
     write_cmd(0x20);
     let mut config = read_data();
     config |= 0x02; // enable IRQ12
@@ -191,14 +166,6 @@ pub fn init(screen_w: usize, screen_h: usize) -> bool {
     write_data(config);
 
     // Set defaults, then negotiate the IntelliMouse wheel extension: the magic
-    // sample-rate sequence 200/100/80 followed by "get device id". A device that
-    // answers id 3 reports four-byte packets, the fourth byte being the wheel
-    // axis; anything else keeps the 3-byte packet the driver always had.
-    //
-    // This is the standard PS/2 tap into the wheel (the same one Linux's psmouse
-    // uses). Without it QEMU's mouse emits only 3-byte packets and wheel events
-    // are dropped by the emulation, so a wheel that "works sometimes" would be
-    // this negotiation failing, not the scroll code.
     let ack1 = mouse_write(0xF6);
     let mut wheel = false;
     if ack1 == 0xFA {
@@ -213,7 +180,6 @@ pub fn init(screen_w: usize, screen_h: usize) -> bool {
     }
     // Enable data reporting only after the id probe: the probe itself does not
     // produce movement packets, and enabling first lets a wheel packet race the
-    // id response.
     let ack2 = mouse_write(0xF4);
 
     let ok = ack1 == 0xFA && ack2 == 0xFA;
@@ -226,8 +192,6 @@ pub fn init(screen_w: usize, screen_h: usize) -> bool {
     if ok {
         crate::info!("[PS2MOUSE] mouse enabled ({}x{})", screen_w, screen_h);
         // Serial-only: a boot-screen line for a diagnostics feature would push
-        // the console one row for every user, so the wheel report goes to the
-        // log stream the E2E harness reads.
         crate::kprintln!(
             "[PS2MOUSE] wheel: {}",
             if wheel {
@@ -247,32 +211,17 @@ pub fn init(screen_w: usize, screen_h: usize) -> bool {
 }
 
 /// IRQ12 handler — read one byte from the mouse stream and queue it.
-///
-/// Пакет собирает поток `inputd`, а не IRQ: сборщик трогает `MOUSE` и зовёт
-/// `evdev::feed_mouse`, то есть у него есть потребители, которых в IRQ-контексте
-/// быть не должно. Здесь остаётся ровно чтение порта и запись байта в очередь.
 pub fn irq_handler() {
     // Общий выходной буфер 8042 выгребает `i8042`: все готовые байты за один
-    // заход, маршрутизация по AUXDATA. Читать здесь один байт — и терять
-    // остальные, пока распаковка держит прерывания, — и было причиной
-    // «замерзшего» курсора под `ppkg install`.
     crate::drivers::i8042::irq_drain();
 }
 
 /// Inject a complete PS/2-format packet from another pointing device (USB HID).
-///
-/// The USB boot mouse report is `[buttons, dx, dy]` — the same information the
-/// 8042 aux stream carries — so it is converted by the caller into this packet
-/// shape. The packet is QUEUED for `inputd`; the decoder itself is
-/// [`commit_packet`], shared by both sources, so cursor clamping, button state and
-/// `seq` semantics stay identical.
 pub fn inject_packet(packet: [u8; 3]) {
     crate::drivers::inputd::push_mouse_packet(packet);
 }
 
 /// Декодировать готовый пакет (диспетчер `inputd`; также USB-путь до разделения
-/// на очередь). Сброс `index` намеренный: пакет неделим и не продолжает
-/// недособранный поток 8042.
 pub(crate) fn commit_packet(packet: [u8; 3]) {
     let mut m = MOUSE.lock();
     m.packet = [packet[0], packet[1], packet[2], 0];
@@ -302,8 +251,6 @@ fn decode_packet(m: &mut MouseInner) {
     m.right = flags & 0x02 != 0;
     m.middle = flags & 0x04 != 0;
     // IntelliMouse wheel: the fourth byte carries the vertical delta as a signed
-    // 4-bit value in its low nibble (the high nibble is button/sign state that
-    // this driver does not use). Sign-extend before accumulating.
     let mut dz = 0i32;
     if m.packet_len >= 4 {
         let nibble = m.packet[3] & 0x0F;
@@ -316,8 +263,6 @@ fn decode_packet(m: &mut MouseInner) {
     }
     m.seq = m.seq.wrapping_add(1);
     // Тот же пакет — в evdev (`/dev/input/event0`): кнопки как BTN_*, движение
-    // как REL_X/REL_Y в screen-координатах (PS/2 dy положителен вверх, а Linux
-    // REL_Y — вниз, поэтому знак переворачивается), колесо как REL_WHEEL.
     crate::drivers::evdev::feed_mouse(dx, -dy, dz, flags & 0x07);
 }
 
@@ -331,7 +276,6 @@ fn decode_byte(byte: u8) {
     let mut m = MOUSE.lock();
 
     // Resync: the first byte of a packet always has bit 3 set. If we are at
-    // index 0 and that bit is clear, the byte is spurious — drop it.
     if m.index == 0 && (byte & 0x08) == 0 {
         return;
     }

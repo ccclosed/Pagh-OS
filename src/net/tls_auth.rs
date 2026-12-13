@@ -1,57 +1,5 @@
 //! Одноразовая TLS 1.3 server authentication (серия issue #14) — слой решения,
-//! связывающий предыдущие PR в один ответ «можно ли говорить с этим peer'ом?».
 //! Чистый `core` + `alloc`, panic-free, самодостаточный: без сервисов ядра, RNG и
-//! типов embedded-tls. Kernel call site (`net::tls`) адаптирует заимствованные
-//! записи сертификатов handshake и согласованную `SignatureScheme` на небольшие
-//! собственные типы ниже, а host-property P49 гоняет тот же исходник на
-//! синтетических цепочках.
-//!
-//! Три решения, все fail-closed, все обязательные, в этом порядке:
-//!
-//!   1. **Цепочка** — [`tls_chain::verify_chain`] связывает сертификаты сервера с
-//!      настроенными trust anchor'ами (байт-равные имена, каждая подпись
-//!      проверена, `cA=TRUE` у каждого эмитента, окна валидности плюс clock gate
-//!      2025 против переданного вызывающим `now`).
-//!   2. **Hostname** — авторизация цели соединения по RFC 6125 только по
-//!      SAN-записям LEAF: dNSName через [`hostname::hostname_matches`] для
-//!      DNS-цели, iPAddress через [`hostname::ip_matches`] для IP-литерала.
-//!      CN-fallback намеренно ОТСУТСТВУЕТ (CN-матчинг был deprecated CA/B Forum
-//!      в 2017; каждый текущий сертификат зеркала несёт SAN), и нет
-//!      cross-type-матчинга (IP-host никогда не совпадает с dNSName и наоборот).
-//!      Отсутствующее или битое SAN-расширение — отказ, не pass; отсутствующий
-//!      host (`None`) — тоже отказ: верификатору без имени нечего авторизовать.
-//!   3. **Экспорт leaf-ключа** — `CertificateVerify` (TLS 1.3: подпись над
-//!      транскриптом handshake, посылаемая ПОСЛЕ сертификата) должна проверяться
-//!      публичным ключом LEAF. [`authenticate_server`] копирует leaf SPKI в
-//!      owned [`LeafKey`]; leaf, чей алгоритм вне поддерживаемой поверхности,
-//!      валит handshake здесь, а не на шаге подписи (та же fail-closed
-//!      поверхность, что [`super::x509::SpkiKey::Unsupported`]).
-//!
-//! Сама проверка `CertificateVerify` тоже здесь: [`certificate_verify_message`]
-//! строит точное подписываемое сообщение (RFC 8446 §4.4.3: 64 пробела +
-//! context string + транскрипт-хеш), а [`verify_certificate_verify`]
-//! диспетчеризует по согласованной [`Tls13Scheme`]. В отличие от подписей
-//! X.509-цепочки — где RSA-PSS отвергается сразу (OID с параметрами, см. docs
-//! `tls_verify`) — TLS 1.3 ТРЕБУЕТ RSA `CertificateVerify` в PSS
-//! (`rsa_pss_rsae_*`, RFC 8446 §4.2.3): схема полностью определена согласованным
-//! идентификатором (hash = суффикс, salt length = длина хеша, trailer
-//! фиксирован), так что поверхности параметров для downgrade нет. Цепочка,
-//! подписанная PKCS1-v1_5 с RSA-leaf, поэтому проверяет цепочку в PKCS1-v1_5, а
-//! `CertificateVerify` в PSS — ровно такую комбинацию отдают реальные Debian-
-//! зеркала.
-//!
-//! ## Два хеша RFC 8446 §4.4.3
-//!
-//! Транскрипт-хеш в этом сообщении берётся из согласованного CIPHER SUITE
-//! (`Aes128GcmSha256` => SHA-256 => 32 байта на этом пути), а схема подписи
-//! выбирает только дайджест, которым подписывает peer. Ширины у них в общем
-//! случае НЕ одинаковые — и RFC 8446 это намеренно допускает:
-//! `ecdsa_secp384r1_sha384` означает «SHA-384 дайджест *от* 32-байтового
-//! транскрипт-хеша». [`verify_certificate_verify`] поэтому принимает длину хеша
-//! suite явным параметром и гейтит транскрипт-хеш только по ней; он никогда не
-//! сравнивает этот хеш с шириной дайджеста схемы. Именно это было багом: каждый
-//! P-384 / RSA-PSS-384 / RSA-PSS-512 leaf отвергался, будто подпись плоха, и три
-//! бэкенда модуля были недостижимы.
 
 use alloc::vec::Vec;
 
@@ -61,19 +9,10 @@ use super::tls_verify::{verify_certificate_verify_signature, SigVerifyError, TLS
 use super::x509::{find_extension, parse_certificate, san_names, SpkiKey, OID_EXT_SAN};
 
 // The scheme enum lives in `tls_verify`, next to the backends it dispatches to,
-// and is re-exported here so callers see one TLS-auth surface. There is
-// deliberately no second declaration (nor a second copy of its docs): the
 // accepted set must not be able to drift between the layers.
 pub use super::tls_verify::Tls13Scheme;
 
 /// The leaf certificate's public key, copied into owned memory.
-///
-/// `verify_certificate` receives the certificate entries as borrows of the
-/// handshake's record buffers; the `CertificateVerify` step happens later in
-/// the same handshake, and the verifier struct outlives neither — but the
-/// borrow checker cannot see that. Copying the (small) key material into
-/// owned bytes at decision time keeps the verifier's state self-owned and
-/// lets the pure layer run on the host without borrowed-state juggling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeafKey {
     /// rsaEncryption: modulus and exponent (big-endian, sign-stripped).
@@ -107,7 +46,6 @@ impl LeafKey {
     }
 
     /// Borrow back as a [`SpkiKey`] (for the signature backends, which speak
-    /// the borrowed form).
     pub fn as_spki(&self) -> SpkiKey<'_> {
         match self {
             LeafKey::Rsa { n, e } => SpkiKey::Rsa { n, e },
@@ -122,45 +60,24 @@ impl LeafKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerAuth {
     /// The verified leaf's public key — the only key allowed to sign the
-    /// handshake's `CertificateVerify` message.
     pub leaf_key: LeafKey,
 }
 
 /// Why the server failed authentication. Every variant is a hard reject.
-/// `PartialEq`/`Eq` so the host property tests can assert exact classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthError {
     /// The certificate chain did not validate (wraps the chain builder's
-    /// exact error class — [`ChainError::Clock`] here means the RTC was
-    /// unset, exactly as it does at the chain layer).
     Chain(ChainError),
     /// No connection-target hostname was configured — nothing to authorize
-    /// the certificate against, so the handshake is refused.
     NoHostname,
     /// The certificate does not authorize the connection target: no SAN
-    /// extension, a malformed one, or no dNSName/iPAddress entry matching
-    /// the host. Includes the missing-CN-fallback policy (see module docs).
     HostnameMismatch,
     /// The leaf's key algorithm is outside the supported verification
-    /// surface, so the `CertificateVerify` step could never succeed.
     UnsupportedLeafKey,
 }
 
 /// Authenticate a TLS 1.3 server: chain validation + hostname authorization
-/// + leaf-key export, in one fail-closed decision.
-///
-/// * `entries` — the raw DER of each certificate in the server's
-///   `Certificate` message, leaf first (exactly the entry order the peer
-///   sent; non-X.509 entries make the caller refuse before this layer).
-/// * `host` — the connection target as configured (`Some` for DNS names and
-///   IPv4 literals alike; [`None`] is a hard [`AuthError::NoHostname`]).
-/// * `anchors` — the configured trust roots (raw subject `Name` DER + key).
-/// * `now` — current Unix seconds (`rtc::now_unix() as i64` at the kernel
-///   call site; the clock gate inside [`verify_chain`] applies regardless).
-///
-/// On success the leaf's key is returned for the `CertificateVerify` step;
 /// the caller MUST still run that step (a valid chain with a bogus
-/// `CertificateVerify` is an incomplete handshake, not a pass).
 pub fn authenticate_server(
     entries: &[&[u8]],
     host: Option<&str>,
@@ -168,16 +85,12 @@ pub fn authenticate_server(
     now: i64,
 ) -> Result<ServerAuth, AuthError> {
     // Empty entry list: nothing to authenticate (the chain layer would also
-    // reject, but be explicit — an empty message is its own failure class).
     let first = match entries.first() {
         Some(e) => e,
         None => return Err(AuthError::Chain(ChainError::IncompleteChain)),
     };
 
     // 1. CHAIN. Concatenate the entries into the layout verify_chain expects
-    // (leaf followed by intermediates — the TLS Certificate message layout)
-    // and let the chain builder make every decision about signatures, CA
-    // flags, validity and the clock.
     let mut der = Vec::with_capacity(entries.iter().map(|e| e.len()).sum());
     for entry in entries {
         der.extend_from_slice(entry);
@@ -185,7 +98,6 @@ pub fn authenticate_server(
     verify_chain(anchors, &der, now).map_err(AuthError::Chain)?;
 
     // 2. HOSTNAME. The leaf (first entry) must authorize the connection
-    // target through its SAN entries — never through the CommonName.
     let host = match host {
         Some(h) => h,
         None => return Err(AuthError::NoHostname),
@@ -193,7 +105,6 @@ pub fn authenticate_server(
     authorize_hostname(first, host.as_bytes())?;
 
     // 3. LEAF KEY. Copy the verified leaf's public key for the
-    // CertificateVerify step; an unsupported algorithm fails here.
     let (leaf, _) =
         parse_certificate(first).map_err(|_| AuthError::Chain(ChainError::IncompleteChain))?;
     let leaf_key = LeafKey::from_spki(&leaf.spki.key).ok_or(AuthError::UnsupportedLeafKey)?;
@@ -202,23 +113,14 @@ pub fn authenticate_server(
 }
 
 /// RFC 6125 authorization of `host` against the leaf's SAN entries.
-///
-/// An IP-literal host is matched ONLY against `iPAddress` entries and a DNS
-/// host ONLY against `dNSName` entries (no cross-type matching, no CN
-/// fallback); a missing or unparseable SAN extension is a mismatch. The
-/// return is boolean rather than an error because the caller has exactly one
-/// policy for "not authorized": reject the handshake.
 fn authorize_hostname(leaf_der: &[u8], host: &[u8]) -> Result<(), AuthError> {
     let (leaf, _) =
         parse_certificate(leaf_der).map_err(|_| AuthError::Chain(ChainError::IncompleteChain))?;
     // Collect the SAN GeneralNames; a missing extension or a malformed one
-    // both leave `entries` empty below → HostnameMismatch (fail closed).
     let mut entries: Vec<super::x509::San<'_>> = Vec::new();
     if let Ok(Some(octets)) = find_extension(&leaf, OID_EXT_SAN) {
         if let Ok(iter) = san_names(octets) {
             // A malformed individual GeneralName stops the walk: the peer
-            // sent broken authorization material and does not get to have
-            // the well-formed prefix of it considered.
             for item in iter {
                 match item {
                     Ok(san) => entries.push(san),
@@ -233,8 +135,6 @@ fn authorize_hostname(leaf_der: &[u8], host: &[u8]) -> Result<(), AuthError> {
 
     let matched = if is_ip_literal(host) {
         // An IPv4 target compares as raw octets against iPAddress entries.
-        // (An IPv6 target cannot be resolved by this stack's DNS path yet;
-        // `parse_ipv4_literal` returns None and the match fails closed.)
         match parse_ipv4_literal(host) {
             Some(octets) => entries.iter().any(|san| match san {
                 super::x509::San::Ip(raw) => ip_matches(&octets, raw),
@@ -257,8 +157,6 @@ fn authorize_hostname(leaf_der: &[u8], host: &[u8]) -> Result<(), AuthError> {
 }
 
 /// Build the exact message a TLS 1.3 server signs in its `CertificateVerify`
-/// (RFC 8446 §4.4.3): 64 spaces, the context string
-/// ([`TLS13_CTX_SERVER_CV`], NUL-terminated) and the transcript hash.
 pub fn certificate_verify_message(transcript_hash: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(64 + TLS13_CTX_SERVER_CV.len() + transcript_hash.len());
     msg.extend_from_slice(&[0x20u8; 64]);
@@ -268,32 +166,9 @@ pub fn certificate_verify_message(transcript_hash: &[u8]) -> Vec<u8> {
 }
 
 /// Verify the handshake's `CertificateVerify` against the authenticated leaf
-/// key.
-///
-/// * `scheme` — the scheme the peer announced in its `CertificateVerify`;
-/// * `cipher_suite_hash_len` — the hash width of the NEGOTIATED CIPHER SUITE
-///   (32 for this kernel's only suite, `Aes128GcmSha256`). This is the width
 ///   `transcript_hash` must have: the transcript hash comes from the suite,
-///   not from the scheme (RFC 8446 §4.4.3, "the hash function is the one from
-///   the cipher suite"). Callers derive it from the suite they configured —
-///   see `net::tls`;
-/// * `transcript_hash` — the handshake transcript hash at the certificate;
-/// * `signature` — the raw `CertificateVerify` signature bytes;
-/// * `key` — the leaf key exported by [`authenticate_server`].
-///
-/// The scheme is NOT compared against the suite here: RFC 8446 lets a peer
-/// sign the suite's transcript hash with any advertised scheme, so
-/// `EcdsaSecp384r1Sha384` over a 32-byte SHA-256 transcript hash is verified
-/// (with a SHA-384 digest of those bytes), not rejected. Which schemes are
-/// acceptable at all is the kernel's decision (`net::tls::tls13_scheme`), and
-/// the signature backends enforce scheme/key agreement
-/// ([`SigVerifyError::KeyTypeMismatch`]) — one fail-closed path per concern.
-///
-/// Two fail-closed gates, in order, before the signature is checked: the
 /// transcript hash must have the negotiated suite's width (otherwise the
-/// caller handed us bytes the peer never signed — a structural refusal), and
 /// the signature must verify over the exact RFC 8446 §4.4.3 message. No path
-/// returns `Ok(())` without a successful signature check.
 pub fn verify_certificate_verify(
     scheme: Tls13Scheme,
     cipher_suite_hash_len: usize,
@@ -303,8 +178,6 @@ pub fn verify_certificate_verify(
 ) -> Result<(), SigVerifyError> {
     if transcript_hash.len() != cipher_suite_hash_len {
         // Structural: hash of the wrong width for the suite that was
-        // negotiated. Fail rather than "verifying" over bytes the peer never
-        // signed; nothing is trusted on this path either way.
         return Err(SigVerifyError::MalformedSignature);
     }
     let msg = certificate_verify_message(transcript_hash);
@@ -318,7 +191,6 @@ mod tests {
     use super::*;
 
     /// The RFC 8446 §4.4.3 message layout: 64 spaces + context string +
-    /// transcript hash, built byte-exactly.
     #[test]
     fn certificate_verify_message_layout() {
         let hash = [0xabu8; 32];
@@ -330,9 +202,6 @@ mod tests {
     }
 
     /// The transcript hash is gated on the NEGOTIATED CIPHER SUITE's hash
-    /// width (32 here), never on the scheme's — the two are independent in
-    /// RFC 8446 §4.4.3. A hash of the wrong width for the suite is refused
-    /// before any cryptography runs.
     #[test]
     fn hash_length_gated_by_cipher_suite() {
         let key = LeafKey::Ed25519 { key: vec![0u8; 32] };
@@ -344,11 +213,7 @@ mod tests {
     }
 
     /// A SHA-384/512-*scheme* is NOT refused for being wider than the
-    /// negotiated suite's SHA-256 hash: RFC 8446 signs the suite's transcript
     /// hash with the scheme's digest, so such a leaf must reach the signature
-    /// check. What comes back here is the backend's verdict on the (bogus)
-    /// signature — never a scheme/width rejection, which is what made those
-    /// backends unreachable.
     #[test]
     fn wide_scheme_reaches_signature_check() {
         let key = LeafKey::EcP384 {

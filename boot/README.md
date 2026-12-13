@@ -21,7 +21,4 @@
   без неё Limine не видит валидных kernel-записей; higher-half база `0xffffffff80000000`.
 - `limine.py` (`tools/`) — версионно-независимый локатор/установщик загрузчика
   (`BOOTX64.EFI`): автопоиск или скачивание последнего релиза в `limine/`.
-- `run.cmd` и фоновые `.cmd`-скрипты (`boot_qemu_bg.cmd`, `boot_net_bg.cmd`,
-  `boot_virtio_bg.cmd`) генерируют собственный inline-конфиг и канонический файл не читают:
-  `run.cmd` пишет `timeout: 5`/`verbose: yes`/`serial: yes` прямо в `iso_root\limine.conf`,
-  фоновые — `timeout: 0`.
+

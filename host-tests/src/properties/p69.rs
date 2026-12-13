@@ -1,169 +1,305 @@
-// Feature: mouse selection wash + Area policy in the kernel console, property P69.
+// Feature: hybrid IPC stage S1 (`src/ipc/abi.rs`), property P69.
 //
-// Два класса ошибок здесь не падают, а портят именно то, что пользователь
-// выделяет: (1) выделение заливает клетку одним цветом вместо подмешивания
-// акцента в её собственный фон — цветные `#` fastfetch становятся тёмными
-// блоками, ANSI-полоса палитры сливается в один прямоугольник; (2) протяжка
-// сверху донизу остаётся символьной и копирует обрезанные края визуально
-// выделенной целой области. Свойства фиксируют законы, на которые опираются
-// `framebuffer::paint_cell_selected` и `shell::selection::extend`.
+// Это ABI между ядром и userspace-схемами, но на этапе S1 — только раскладка
+// записей и чистый кодек. Ошибка здесь не падает сразу: сдвинутое поле `args`
+// или принятый от пользователя `tag`/`caller` всплывёт позже как чужой запрос
+// или потерянный аргумент. Поэтому свойство фиксирует ровно контракт спеки §4.2
+// и §4.7: размеры/выравнивание, little-endian round trip, доверие только ядру
+// (`decode_sqe` обнуляет `tag`/`caller`), `EINVAL` на неизвестное и отсутствие
+// паник на произвольных байтах.
 
 use proptest::prelude::*;
 
-use crate::cell_wash::{wash_color, MIX_DEN, MIX_NUM};
-use crate::selection_math::{covers_visible_rows, promoted_columns, ACCENT};
+use crate::ipc_abi::{
+    bind_caller, decode_cqe, decode_dma_req, decode_irq_req, decode_map_req, decode_sqe, encode_cqe,
+    encode_dma_req, encode_irq_req, encode_map_req, encode_sqe, validate_cqe, validate_dma_req,
+    validate_irq_req, validate_map_req, validate_sqe, CallerCtx, Cqe, DmaReq, IrqReq, MapReq, Sqe,
+    CALLER_CTX_SIZE, CQE_OP_REGULAR, CQE_SIZE, DMA_CACHE_UC, DMA_CACHE_WB, DMA_CACHE_WC,
+    DMA_REQ_SIZE, EINVAL, IRQ_EDGE, IRQ_LEVEL, IRQ_REQ_SIZE, MAP_FLAGS_KNOWN, MAP_REQ_SIZE,
+    PROT_KNOWN, SQE_FLAGS_KNOWN, SQE_OP_CALL, SQE_OP_CLOSE, SQE_OP_DUP, SQE_OP_FEVENT,
+    SQE_OP_IRQ_ACK, SQE_OP_MMAP_PREP, SQE_OP_OPENAT, SQE_OP_READ, SQE_OP_SEND_FD, SQE_OP_WRITE,
+    SQE_SIZE,
+};
 
-/// Любой цвет 0x00RRGGBB (альфа в модели консоли не участвует).
-fn rgb() -> impl Strategy<Value = u32> {
-    0u32..=0x00FF_FFFF
-}
-
-fn channel(color: u32, shift: u32) -> u32 {
-    (color >> shift) & 0xFF
-}
-
-/// Протяжка внутри реальной сетки: строки/колонки упорядочены, как их отдаёт
-/// `cell_at` (обе точки уже в пределах сетки).
-fn drag() -> impl Strategy<Value = (usize, usize, usize, usize, usize, usize)> {
-    (1usize..80, 1usize..200).prop_flat_map(|(rows, cols)| {
-        (
-            Just(rows),
-            Just(cols),
-            0usize..rows,
-            0usize..rows,
-            0usize..cols,
-            0usize..cols,
-        )
-            .prop_map(|(rows, cols, r1, r2, c1, c2)| {
-                let (a_row, b_row) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
-                let (a_col, b_col) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
-                (rows, cols, a_row, b_row, a_col, b_col)
-            })
+fn caller() -> impl Strategy<Value = CallerCtx> {
+    (any::<u32>(), any::<u32>(), any::<u32>(), any::<u32>()).prop_map(|(pid, uid, gid, pad)| {
+        CallerCtx {
+            pid,
+            uid,
+            gid,
+            _pad: pad,
+        }
     })
 }
 
+fn sqe_opcode() -> impl Strategy<Value = u16> {
+    prop_oneof![
+        Just(SQE_OP_OPENAT),
+        Just(SQE_OP_READ),
+        Just(SQE_OP_WRITE),
+        Just(SQE_OP_CLOSE),
+        Just(SQE_OP_DUP),
+        Just(SQE_OP_MMAP_PREP),
+        Just(SQE_OP_IRQ_ACK),
+        Just(SQE_OP_CALL),
+        Just(SQE_OP_FEVENT),
+        Just(SQE_OP_SEND_FD),
+    ]
+}
+
+fn known_sqe_flags() -> impl Strategy<Value = u16> {
+    0u16..=SQE_FLAGS_KNOWN
+}
+
+fn sqe() -> impl Strategy<Value = Sqe> {
+    (
+        sqe_opcode(),
+        known_sqe_flags(),
+        any::<u32>(),
+        (
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
+        ),
+        caller(),
+    )
+        .prop_map(|(opcode, flags, tag, args, caller)| Sqe {
+            opcode,
+            flags,
+            tag,
+            args: [args.0, args.1, args.2, args.3, args.4, args.5],
+            caller,
+        })
+}
+
+fn cqe() -> impl Strategy<Value = Cqe> {
+    (
+        any::<u32>(),
+        prop_oneof![
+            Just(1u16),
+            Just(2u16),
+            Just(3u16),
+            Just(4u16),
+        ],
+        Just(0u16),
+        any::<i64>(),
+        (any::<u64>(), any::<u64>()),
+    )
+        .prop_map(|(tag, opcode, flags, result, extra)| Cqe {
+            tag,
+            opcode,
+            flags,
+            result,
+            extra: [extra.0, extra.1],
+        })
+}
+
+fn known_prot() -> impl Strategy<Value = u32> {
+    0u32..=PROT_KNOWN
+}
+
+fn known_map_flags() -> impl Strategy<Value = u32> {
+    0u32..=MAP_FLAGS_KNOWN
+}
+
+fn map_req() -> impl Strategy<Value = MapReq> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        known_prot(),
+        known_map_flags(),
+        any::<u64>(),
+        any::<u64>(),
+    )
+        .prop_map(|(offset, len, prot, flags, addr_hint, out_addr)| MapReq {
+            offset,
+            len,
+            prot,
+            flags,
+            addr_hint,
+            out_addr,
+        })
+}
+
+fn dma_cache() -> impl Strategy<Value = u32> {
+    prop_oneof![Just(DMA_CACHE_WB), Just(DMA_CACHE_UC), Just(DMA_CACHE_WC)]
+}
+
+fn dma_align() -> impl Strategy<Value = u64> {
+    prop_oneof![Just(0u64), (0u32..=20).prop_map(|n| 1u64 << n)]
+}
+
+fn dma_req() -> impl Strategy<Value = DmaReq> {
+    (
+        any::<u64>(),
+        dma_align(),
+        dma_cache(),
+        any::<u64>(),
+        any::<u64>(),
+    )
+        .prop_map(|(len, align, cache, out_virt, out_phys)| DmaReq {
+            len,
+            align,
+            cache,
+            out_virt,
+            out_phys,
+        })
+}
+
+fn irq_req() -> impl Strategy<Value = IrqReq> {
+    (any::<u32>(), 0u32..=(IRQ_EDGE | IRQ_LEVEL), any::<u64>(), any::<u64>()).prop_map(
+        |(irq, flags, out_fd, out_count)| IrqReq {
+            irq,
+            flags,
+            out_fd,
+            out_count,
+        },
+    )
+}
+
+#[test]
+fn layout_is_pinned() {
+    use core::mem::{align_of, size_of};
+
+    assert_eq!(size_of::<CallerCtx>(), CALLER_CTX_SIZE);
+    assert_eq!(align_of::<CallerCtx>(), 4);
+    assert_eq!(size_of::<Sqe>(), SQE_SIZE);
+    assert_eq!(align_of::<Sqe>(), 8);
+    assert_eq!(size_of::<Cqe>(), CQE_SIZE);
+    assert_eq!(align_of::<Cqe>(), 8);
+    assert_eq!(size_of::<MapReq>(), MAP_REQ_SIZE);
+    assert_eq!(align_of::<MapReq>(), 8);
+    assert_eq!(size_of::<DmaReq>(), DMA_REQ_SIZE);
+    assert_eq!(align_of::<DmaReq>(), 8);
+    assert_eq!(size_of::<IrqReq>(), IRQ_REQ_SIZE);
+    assert_eq!(align_of::<IrqReq>(), 8);
+}
+
 proptest! {
-    /// Wash — это доля акцента в фоне: каждый канал результата лежит между
-    /// своим значением в фоне и в акценте. Именно это делает подсветку
-    /// «полупрозрачной»: она не может выйти за пределы двух цветов и потому не
-    /// превращает произвольную заливку в плоскую.
     #[test]
-    fn wash_stays_between_base_and_accent(base in rgb(), accent in rgb()) {
-        let washed = wash_color(base, accent);
-        // Никакой альфы/мусора в старших битах: модель цвета — 24 бита.
-        prop_assert!(washed <= 0x00FF_FFFF);
-        for shift in [16u32, 8, 0] {
-            let b = channel(base, shift);
-            let a = channel(accent, shift);
-            let w = channel(washed, shift);
-            prop_assert!(
-                w >= b.min(a) && w <= b.max(a),
-                "channel >>{}: washed {} outside [{}, {}]",
-                shift, w, b.min(a), b.max(a)
-            );
-        }
+    fn sqe_round_trip_restores_all_fields(s in sqe()) {
+        let mut bytes = [0u8; SQE_SIZE];
+        encode_sqe(&s, &mut bytes).unwrap();
+        let mut decoded = decode_sqe(&bytes).unwrap();
+        // `tag`/`caller` from the wire are never trusted; the kernel rebinds them.
+        bind_caller(&mut decoded, s.tag, s.caller);
+        prop_assert_eq!(decoded, s);
     }
 
-    /// `base == accent` — неподвижная точка: выделенный фон, уже равный акценту,
-    /// не должен «дрожать» на единицу от округления.
     #[test]
-    fn wash_identity(base in rgb()) {
-        prop_assert_eq!(wash_color(base, base), base);
+    fn decode_sqe_does_not_trust_tag_or_caller(s in sqe()) {
+        let mut bytes = [0u8; SQE_SIZE];
+        encode_sqe(&s, &mut bytes).unwrap();
+        let decoded = decode_sqe(&bytes).unwrap();
+        prop_assert_eq!(decoded.tag, 0);
+        prop_assert_eq!(decoded.caller, CallerCtx::ZERO);
+        prop_assert_eq!(decoded.opcode, s.opcode);
+        prop_assert_eq!(decoded.flags, s.flags);
+        prop_assert_eq!(decoded.args, s.args);
     }
 
-    /// Округление не ломает монотонность: более светлый фон остаётся более
-    /// светлым и после подмешивания. Без этого две соседние клетки палитры
-    /// могли бы поменяться местами после выделения.
     #[test]
-    fn wash_is_monotone(base1 in rgb(), base2 in rgb(), accent in rgb()) {
-        let w1 = wash_color(base1, accent);
-        let w2 = wash_color(base2, accent);
-        for shift in [16u32, 8, 0] {
-            let b1 = channel(base1, shift);
-            let b2 = channel(base2, shift);
-            if b1 <= b2 {
-                prop_assert!(
-                    channel(w1, shift) <= channel(w2, shift),
-                    "washing broke channel >>{} order: {} > {}",
-                    shift, channel(w1, shift), channel(w2, shift)
-                );
-            } else {
-                prop_assert!(channel(w1, shift) >= channel(w2, shift));
-            }
-        }
+    fn cqe_round_trip_restores_all_fields(c in cqe()) {
+        let mut bytes = [0u8; CQE_SIZE];
+        encode_cqe(&c, &mut bytes).unwrap();
+        prop_assert_eq!(decode_cqe(&bytes).unwrap(), c);
     }
 
-    /// Видимо разные фоны остаются разными: если хотя бы один канал двух
-    /// заливок отличается на 3 и больше (шаг, который переживает 40%-сжатие),
-    /// выделение не может склеить их в один цвет. Это и есть «полоса палитры не
-    /// превращается в один плоский бар».
     #[test]
-    fn visibly_different_backgrounds_stay_distinct(
-        base in rgb(),
-        other in rgb(),
-        accent in rgb(),
+    fn map_req_round_trip_restores_all_fields(req in map_req()) {
+        let mut bytes = [0u8; MAP_REQ_SIZE];
+        encode_map_req(&req, &mut bytes).unwrap();
+        prop_assert_eq!(decode_map_req(&bytes).unwrap(), req);
+    }
+
+    #[test]
+    fn dma_req_round_trip_restores_all_fields(req in dma_req()) {
+        let mut bytes = [0u8; DMA_REQ_SIZE];
+        encode_dma_req(&req, &mut bytes).unwrap();
+        prop_assert_eq!(decode_dma_req(&bytes).unwrap(), req);
+    }
+
+    #[test]
+    fn irq_req_round_trip_restores_all_fields(req in irq_req()) {
+        let mut bytes = [0u8; IRQ_REQ_SIZE];
+        encode_irq_req(&req, &mut bytes).unwrap();
+        prop_assert_eq!(decode_irq_req(&bytes).unwrap(), req);
+    }
+
+    #[test]
+    fn unknown_sqe_opcode_is_einval(opcode in 0u16..=u16::MAX) {
+        prop_assume!(!crate::ipc_abi::sqe_opcode_known(opcode));
+        let req = Sqe { opcode, ..Sqe::default() };
+        prop_assert_eq!(validate_sqe(&req), Err(EINVAL));
+        let mut bytes = [0u8; SQE_SIZE];
+        encode_sqe(&req, &mut bytes).unwrap();
+        prop_assert_eq!(decode_sqe(&bytes), Err(EINVAL));
+    }
+
+    #[test]
+    fn unknown_sqe_flags_are_einval(flags in 0u16..=u16::MAX) {
+        prop_assume!(flags & !SQE_FLAGS_KNOWN != 0);
+        let req = Sqe { opcode: SQE_OP_OPENAT, flags, ..Sqe::default() };
+        prop_assert_eq!(validate_sqe(&req), Err(EINVAL));
+    }
+
+    #[test]
+    fn unknown_cqe_opcode_is_einval(opcode in 0u16..=u16::MAX) {
+        prop_assume!(!crate::ipc_abi::cqe_opcode_known(opcode));
+        let c = Cqe { opcode, ..Cqe::default() };
+        prop_assert_eq!(validate_cqe(&c), Err(EINVAL));
+    }
+
+    #[test]
+    fn unknown_map_bits_are_einval(prot in any::<u32>(), flags in any::<u32>()) {
+        prop_assume!(prot & !PROT_KNOWN != 0 || flags & !MAP_FLAGS_KNOWN != 0);
+        let req = MapReq { prot, flags, ..MapReq::default() };
+        prop_assert_eq!(validate_map_req(&req), Err(EINVAL));
+    }
+
+    #[test]
+    fn malformed_dma_align_or_cache_is_einval(
+        align in any::<u64>(),
+        cache in any::<u32>(),
     ) {
-        let visibly_different = [16u32, 8, 0]
-            .into_iter()
-            .any(|shift| channel(base, shift).abs_diff(channel(other, shift)) >= 3);
-        if visibly_different {
-            prop_assert_ne!(
-                wash_color(base, accent),
-                wash_color(other, accent),
-                "two visibly different backgrounds washed to the same colour"
-            );
-        }
+        let bad_align = align != 0 && !align.is_power_of_two();
+        let bad_cache = cache > DMA_CACHE_WC;
+        prop_assume!(bad_align || bad_cache);
+        let req = DmaReq { align, cache, ..DmaReq::default() };
+        prop_assert_eq!(validate_dma_req(&req), Err(EINVAL));
     }
 
-    /// Протяжка сверху донизу — Area (полная ширина всех строк), и ровно она:
-    /// любая другая сохраняет колонки якоря и указателя. Свойство проверяет обе
-    /// стороны на произвольной протяжке внутри сетки.
     #[test]
-    fn only_top_to_bottom_drag_is_a_full_area(
-        (rows, cols, a_row, b_row, a_col, b_col) in drag()
-    ) {
-        let (from, to) = promoted_columns(a_col, b_col, a_row, b_row, rows, cols);
-        let full_height = covers_visible_rows(a_row, b_row, rows);
-        let expected_area = a_row == 0 && b_row == rows - 1;
-        prop_assert_eq!(full_height, expected_area);
-        if full_height {
-            prop_assert_eq!((from, to), (0, cols - 1));
-        } else {
-            prop_assert_eq!((from, to), (a_col, b_col));
-        }
-        // В любом случае результат — упорядоченный диапазон внутри сетки.
-        prop_assert!(from <= to);
-        prop_assert!(to < cols);
+    fn unknown_irq_bits_are_einval(flags in any::<u32>()) {
+        prop_assume!(flags & !(IRQ_EDGE | IRQ_LEVEL) != 0);
+        let req = IrqReq { flags, ..IrqReq::default() };
+        prop_assert_eq!(validate_irq_req(&req), Err(EINVAL));
     }
 
-    /// Повышение идемпотентно: Area, уже растянутая на всю ширину, не меняется.
-    /// Иначе повторный `extend` на каждом движении мыши сдвигал бы подсветку.
     #[test]
-    fn area_promotion_is_idempotent(
-        (rows, cols, a_row, b_row, a_col, b_col) in drag()
-    ) {
-        let (from, to) = promoted_columns(a_col, b_col, a_row, b_row, rows, cols);
-        let again = promoted_columns(from, to, a_row, b_row, rows, cols);
-        prop_assert_eq!(again, (from, to));
+    fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
+        let _ = decode_sqe(&bytes);
+        let _ = decode_cqe(&bytes);
+        let _ = decode_map_req(&bytes);
+        let _ = decode_dma_req(&bytes);
+        let _ = decode_irq_req(&bytes);
     }
 
-    /// Пустая сетка ничего не повышает и ничего не underflow-ит: у неё нет
-    /// «полной ширины». Это путь serial-only загрузки, где framebuffer не поднят.
     #[test]
-    fn empty_grid_never_promotes(a_col in 0usize..200, b_col in 0usize..200) {
-        let (from, to) = promoted_columns(a_col, b_col, 0, 0, 0, 0);
-        prop_assert_eq!((from, to), (a_col, b_col));
-        prop_assert!(!covers_visible_rows(0, 0, 0));
+    fn wrong_length_is_einval(len in 0usize..300) {
+        prop_assume!(len != SQE_SIZE);
+        let bytes = vec![0u8; len];
+        prop_assert_eq!(decode_sqe(&bytes), Err(EINVAL));
     }
 
-    /// Акцент клиента и ядра — один и тот же цвет: окно блитит поверхность
-    /// пиксель-в-пиксель, и расхождение акцентов было бы видно как два разных
-    /// выделения в одном окне.
     #[test]
-    fn accent_matches_the_client_theme(_unused in 0u8..1) {
-        prop_assert_eq!(ACCENT, 0x003D_AEE9);
-        // Доля подмешивания совпадает с `SELECTION_BG_MIX = 0.6` клиента.
-        prop_assert_eq!(MIX_NUM * 100 / MIX_DEN, 60);
-        prop_assert!(MIX_NUM < MIX_DEN);
+    fn valid_cqe_opcode_accepts(tag in any::<u32>(), result in any::<i64>()) {
+        let c = Cqe { tag, opcode: CQE_OP_REGULAR, flags: 0, result, extra: [1, 2] };
+        let mut bytes = [0u8; CQE_SIZE];
+        encode_cqe(&c, &mut bytes).unwrap();
+        prop_assert_eq!(decode_cqe(&bytes).unwrap(), c);
     }
 }

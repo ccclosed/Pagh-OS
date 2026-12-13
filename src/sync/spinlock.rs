@@ -1,12 +1,10 @@
 // sync/spinlock.rs — Spinlock with interrupt-safe locking
-// 64-bit x86_64 OS kernel in Rust (#![no_std])
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A spinlock that disables interrupts on the current CPU while held.
-///
 /// This prevents deadlocks when an interrupt handler tries to acquire
 /// the same lock — since interrupts are disabled, the handler cannot
 /// preempt the lock holder on the same core.
@@ -37,7 +35,6 @@ impl<T> Spinlock<T> {
     }
 
     /// Acquire the spinlock, disabling interrupts.
-    ///
     /// Spins until the lock is available. Returns a guard that
     /// automatically releases the lock and restores the interrupt state.
     pub fn lock(&self) -> SpinlockGuard<'_, T> {
@@ -77,7 +74,6 @@ impl<T> Spinlock<T> {
             })
         } else {
             // Restore interrupt state on failure: we disabled them above,
-            // so re-enable only if they were enabled before.
             if were_enabled {
                 crate::arch::cpu::enable_interrupts();
             }
@@ -86,18 +82,9 @@ impl<T> Spinlock<T> {
     }
 
     /// Аварийно снять блокировку, не дожидаясь `Drop` guard'а.
-    ///
-    /// Нужен ТОЛЬКО путям восстановления после отказа, которые покидают
-    /// прерванное замыкание навсегда (ядро уже не вернётся в код, удерживавший
     /// лок, — например, страница user-памяти отказала внутри
-    /// `with_current_compat`, а задача убивается). Обычный `Drop` такого guard'а
-    /// уже не выполнится, и без этого вызова нереентерабельный спинлок остался
-    /// бы занятым навсегда.
-    ///
     /// # Safety
     /// Вызывающий гарантирует, что прерванный владелец больше никогда не
-    /// выполнится и не продолжит работу с защищаемыми данными; вызывать до
-    /// любого нового `lock()` этого же лока.
     pub unsafe fn force_unlock(&self) {
         self.locked.store(false, Ordering::Release);
     }

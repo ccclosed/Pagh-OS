@@ -1,18 +1,7 @@
 //! Декодирование сканкодов: `KeyEvent` и state machine расширенных сканкодов
-//! с префиксом `0xE0`.
-//!
 //! Модуль владеет декодированием PS/2 Set 1 для shell. Базовая таблица
-//! make-code → ASCII (`scancode_to_ascii`) живёт здесь, а stateful [`Decoder`]
-//! добавляет поверх неё отслеживание Shift и навигационные клавиши с префиксом
-//! `0xE0`. Decoder потребляет интерактивный цикл чтения; до подключения он
-//! считается мёртвым кодом.
 
 /// Декодированное событие клавиатуры.
-///
-/// Закрытый enum клавиш, которые понимает построчный редактор. Печатный ввод
-/// несёт [`KeyEvent::Char`]; остальное — действия редактирования/навигации.
-/// Расширенные (с префиксом `0xE0`) сканкоды декодируются только в
-/// навигационные варианты — никогда в `Char` (R1.7).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
@@ -34,16 +23,8 @@ pub enum KeyEvent {
 }
 
 /// Stateful-декодер сканкодов PS/2 Set 1.
-///
-/// Держит минимальное состояние для интерпретации сырого потока байт:
-/// `extended` ставится на один байт после одиночного префикса `0xE0`, а `shift`
-/// отслеживает текущий модификатор Shift через make/break-коды. Decoder никогда
-/// не паникует ни на каком входном байте (свойства 25 и 27).
 #[allow(dead_code)]
 /// Ставится любым декодером, увидевшим Ctrl+C (и построчным редактором shell,
-/// и kernel-side raw-mode декодером stdin). Foreground-ожидание `lxrun`
-/// опрашивает и забирает эту защёлку, чтобы завершить ребёнка — классическая
-/// семантика ^C для ядра без доставки сигналов.
 pub static CTRL_C_LATCH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -52,11 +33,6 @@ pub static CTRL_Z_LATCH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Защёлки ^C/^Z по консольным сессиям (индекс 0 — публичные статики выше).
-///
-/// Каретка/редактор/`nano` одного окна не должны видеть Ctrl+C, набранный в
-/// другом: защёлка — свойство ТЕРМИНАЛА, как и foreground-группа. Декодер
-/// ставит её для сессии текущей задачи ([`crate::drivers::session::current`]),
-/// `foreground_wait` забирает для своей сессии.
 static SESSION_CTRL_C_LATCH: [core::sync::atomic::AtomicBool;
     crate::drivers::session_route::MAX_SESSIONS] = [const { core::sync::atomic::AtomicBool::new(false) };
     crate::drivers::session_route::MAX_SESSIONS];
@@ -93,7 +69,6 @@ pub fn take_ctrl_z_latch() -> bool {
 }
 
 /// Сбросить обе защёлки текущей консольной сессии (перед передачей терминала
-/// заданию).
 pub fn clear_ctrl_latches() {
     let session = crate::drivers::session::current();
     match latch_slot(session) {
@@ -164,14 +139,8 @@ impl Decoder {
     }
 
     /// Подать один сырой байт сканкода.
-    ///
-    /// Возвращает `Some(event)` для полной клавиши или `None` посреди префикса
-    /// либо для поглощённого модификатора/break-кода. Функция тотальна по всем
-    /// `u8` и никогда не паникует.
     pub fn feed(&mut self, scancode: u8) -> Option<KeyEvent> {
         // Ctrl make/break отслеживается, чтобы модальные приложения могли
-        // получать сокращения, не разбирая сырые сканкоды. Правый Ctrl идёт с
-        // префиксом E0; поглотить его здесь, чтобы он не утёк в следующую клавишу.
         if self.extended && matches!(scancode, 0x1D | 0x9D) {
             self.extended = false;
             self.ctrl = scancode == 0x1D;
@@ -190,7 +159,6 @@ impl Decoder {
         }
 
         // CapsLock make: переключить постоянное состояние, событие не выдавать.
-        // Break (0xBA) игнорируется, как LED-only ответ реальной клавиатуры.
         if scancode == 0x3A {
             self.caps = !self.caps;
             CAPS_LOCK_STATE.store(self.caps, core::sync::atomic::Ordering::Relaxed);
@@ -198,7 +166,6 @@ impl Decoder {
         }
 
         // Shift make/break: отслеживать модификатор, событие не выдавать. Обработан
-        // до расширенного пути, потому что коды Shift здесь никогда не с E0.
         match scancode {
             0x2A | 0x36 => {
                 self.shift = true;
@@ -219,7 +186,6 @@ impl Decoder {
 
         if self.extended {
             // Всегда сбрасывать флаг префикса после байта за 0xE0, чтобы
-            // случайный префикс не мог заклинить decoder (R11.2).
             self.extended = false;
 
             // Расширенный break-код (отпускание клавиши): поглотить и игнорировать.
@@ -257,8 +223,6 @@ impl Decoder {
             0x0F => Some(KeyEvent::Tab),
             _ => {
                 // Отобразить оставшиеся базовые make-коды через таблицу ASCII Set 1.
-                // Enter ('\n') и Tab ('\t') обработаны выше как отдельные события,
-                // поэтому защититься от того, что таблица тоже их выдаст.
                 match scancode_to_ascii(scancode, self.shift) {
                     Some(ch) if ch != '\n' && ch != '\t' && self.ctrl => {
                         if ch.to_ascii_lowercase() == 'c' {
@@ -271,12 +235,6 @@ impl Decoder {
                     }
                     Some(mut ch) if ch != '\n' && ch != '\t' => {
                         // `scancode_to_ascii` уже применил Shift, поэтому
-                        // единший оставшийся флип регистра — CapsLock: он
-                        // переворачивает букву *относительно того, что выдал
-                        // Shift*, — стандартное правило caps-XOR-shift. Сравнение
-                        // двух модификаторов здесь (`caps != shift`) дважды
-                        // учитывало Shift и делало Shift+букву строчной при
-                        // выключенном CapsLock — противоположность клавиатуре.
                         if ch.is_ascii_alphabetic() && self.caps {
                             ch = if ch.is_ascii_lowercase() {
                                 ch.to_ascii_uppercase()
@@ -301,7 +259,6 @@ impl Default for Decoder {
 
 /// Простое отображение сканкод → ASCII (раскладка US, базовые make-коды PS/2
 /// Set 1). Живёт здесь, так как `keys.rs` владеет декодированием сканкодов;
-/// цикл чтения shell вызывает его через `keys::scancode_to_ascii`.
 pub(super) fn scancode_to_ascii(scancode: u8, shift: bool) -> Option<char> {
     match scancode {
         0x02 => Some(if shift { '!' } else { '1' }),

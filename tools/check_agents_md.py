@@ -154,7 +154,7 @@ PATH_PREFIXES = ("src/", "tools/", "docs/", "host-tests/", "vendor/", "third_par
                  ".github/")
 BARE_PATHS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "linker.ld",
               ".gitattributes", "AGENTS.md", "README.md", "CONTRIBUTING.md",
-              "SECURITY.md", "HARDENING.md")
+              "SECURITY.md", "docs/HARDENING.md")
 PATH_TOKEN = re.compile(
     r"(?<![\w/.-])(\.?/?(?:" + "|".join(p.rstrip("/") for p in PATH_PREFIXES) + r")/"
     r"[A-Za-z0-9_./*<>-]+|" + "|".join(re.escape(b) for b in BARE_PATHS) + r")"
@@ -1279,7 +1279,7 @@ def copy_tree(root: str, dest: str) -> None:
     index = _git_index(root)
     if index is None:  # not a checkout: at least bring the names the checks read
         index = {"AGENTS.md", "Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml",
-                 "tools/check_safety.py", "build.sh", "run.sh", "run.cmd", "Makefile",
+                 "tools/check_safety.py", "build.sh", "run.sh", "Makefile",
                  "src/vfs/procfs.rs", "docs/procfs.md", "tools/e2e.py",
                  "src/pkg/apt.rs", "src/pkg/openpgp.rs", "src/selftest_lx.rs"}
     for rel in sorted(index):

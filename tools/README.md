@@ -134,9 +134,15 @@
   `ps -ef`, `id`, `id -un`, `groups`, `ls -la /mnt`, `disk list`, `clear`, `help`,
   `nano` (открыть → текст → `Ctrl+S` → `Ctrl+Q`), затем (если нет `--no-distro`)
   `ppkg update`, `ppkg install nano fastfetch ncurses-base`, `lxrun nano -I`
-  (`Ctrl+O`/Enter/`Ctrl+X`) и голое `fastfetch` (PATH-fallback, без `lxrun`). Утверждения: пара
+  (`Ctrl+O`/Enter/`Ctrl+X`) и голое `fastfetch` (PATH-fallback, без `lxrun`); перед
+  `fastfetch` отправляется `clear`, чтобы compat-VT начинал с верхней строки и кадр
+  evidence показывал логотип `PAGH` в левом верхнем углу (как neofetch) — сам
+  `fastfetch` печатает от текущего курсора, то есть без `clear` от приглашения внизу.
+  Утверждения: пара
   `[DIAG] window session=1 command=…/done=…` на каждую команду (ядро печатает её мимо
-  фильтра сессии) + PNG кадра (`.cache/termwindow-*.png`), отсутствие вывода команд окна
+  фильтра сессии) + PNG кадра (`.cache/termwindow-*.png`), идентичность `fastfetch`
+  (строки `OS:`/`Kernel:` называют `Pagh-OS`, а не `Linux`; `Disk (/)` — ёмкость ext2,
+  а не объём RAM — сравнивается с `Memory`), отсутствие вывода команд окна
   в serial (`1K-blocks`/`STAT COMMAND`/`uid=0(root)` — иначе команда исполнилась в
   boot-shell), сохранённые `nano` файлы, прочитанные обратно из ext2 через `debugfs`, и
   отсутствие `PANIC`/`[EXC`. Диск по умолчанию 256 МиБ (`--disk-mb`; 64 МиБ хватает
@@ -148,8 +154,7 @@
   (если заданы и файл существует — берутся они; иначе `OVMF.fd` из корня репо; иначе системный
   `OVMF_CODE.fd`, напр. `/usr/share/edk2/ovmf/`), `PAGH_DISK` (дефолт `disk.img`),
   `PAGH_QEMU_CPU` (дефолт `max` — **только для `build.py`**: три `e2e_*.ps1` жёстко передают
-  `-cpu max`, `run.sh` читает другое имя `PAGH_CPU`, а `run.cmd` `-cpu` не передаёт вообще,
-  поэтому на Windows-пути живой HTTPS-чек упадёт в `stage=entropy`).
+  `-cpu max`, а `run.sh` читает другое имя `PAGH_CPU`).
 
 ## mkimage.py — загрузочный носитель для реального ПК
 
@@ -382,7 +387,7 @@ python3 tools/worktrees.py --self-test          # доказать класси�
 - `build.py` даёт диск 64 MiB и `-m 1024M`, а `run.sh` — 1 GiB диск и `-m 1024M` (куче нужно
   ≥1 GiB RAM; см. `src/memory/README.md`; на машинах с меньшей RAM ядро само капит кучу
   с `[WARN]` вместо паники).
-- NIC расходится: e1000 (`build.py`, `run.sh`) против virtio-net-pci (`run.cmd`, bg-скрипты).
+- NIC: e1000 в `build.py` и `run.sh`.
 
 ## Грабли: «не тот cargo»
 

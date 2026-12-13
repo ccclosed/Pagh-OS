@@ -1,22 +1,4 @@
 //! `paint` — framebuffer-приложение рисования, работающее в окне.
-//!
-//! Управляемое напрямую PS/2 мышью ([`crate::drivers::ps2_mouse`]) и
-//! клавиатурой, `paint` рисует себя как desktop-окно с title bar
-//! (кнопки minimize / maximize / close) и соответствующей кнопкой taskbar, так
-//! что его можно скрыть, растянуть на весь экран или закрыть. Приложение держит
-//! авторитетный backing-canvas в heap (один `u32` на пиксель), чтобы предлагать
-//! функции, которым нужно читать изображение обратно: preview фигур
-//! (rubber-banding), flood fill, undo и save/load на диск.
-//!
-//! Раскладка (сверху вниз):
-//!   * title bar окна (полоса перетаскивания + кнопки окна),
-//!   * полоса toolbar (палитра + текущий инструмент / цвет / размер кисти),
-//!   * canvas (поверхность рисования) и
-//!   * taskbar в самом низу (метка ОС + кнопка "Paint" + живая информация).
-//!
-//! Инструменты: карандаш, ластик, линия, прямоугольник, залитый прямоугольник,
-//! окружность, диск, заливка и пипетка. Текущий цвет берётся из палитры на 16
-//! записей; левая кнопка мыши рисует им, правая — белым (быстрое стирание).
 
 use alloc::format;
 use alloc::string::String;
@@ -49,7 +31,6 @@ const TITLE_BG: u32 = 0x1B3A5B;
 const WIN_BTN_W: usize = 18;
 
 /// Состояние размещения окна. `paint` — одно модальное окно; это описывает,
-/// занимает ли оно плавающий прямоугольник, весь экран или скрыто в taskbar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WinMode {
     /// Плавающее окно по центру рабочего стола.
@@ -80,7 +61,6 @@ const TOOLS: [Tool; 9] = [
 ];
 
 /// Вычислить `(tool, x, width)`-раскладку строки кнопок инструментов. Общая для
-/// рендерера и hit-test кликов, чтобы они не могли разойтись.
 fn tool_buttons() -> impl Iterator<Item = (Tool, usize, usize)> {
     let mut x = 4usize;
     TOOLS.iter().map(move |&t| {
@@ -112,7 +92,6 @@ fn tools_end_x() -> usize {
 }
 
 /// Раскладка для `-`, метки размера и `+` кисти. Общая для рендерера и
-/// hit-test кликов.
 fn brush_ui() -> BrushUi {
     let minus_x = tools_end_x() + 16;
     let label_x = minus_x + BRUSH_BTN_W + 6;
@@ -255,8 +234,6 @@ pub fn run() {
     }
 
     // Начать плавающим окном по центру рабочего стола. `apply_layout` выводит
-    // геометрию canvas из прямоугольника окна и аллоцирует backing-буферы, так
-    // что сначала заполнить поля заглушками.
     let mut app = PaintApp {
         screen_w: w,
         screen_h: h,
@@ -303,18 +280,11 @@ pub fn run() {
     app.run_loop();
 
     // Восстановить экран shell: очистить в чёрный и сбросить текстовый курсор,
-    // чтобы следующий промпт рисовался сверху.
     cursor::hide();
     framebuffer::clear_screen();
 }
 
 /// Прочитать один сырой сканкод с устройства клавиатуры, если доступно.
-///
-/// Идёт через общий per-task helper (как `nano`), а не напрямую в
-/// `get_char("keyboard")`: клавиатура принадлежит **консоли текущей задачи** —
-/// boot-сессия читает физическое PS/2-кольцо, окно терминала — своё кольцо
-/// `/dev/vtinput1`. Логика редактора от этого не меняется; меняется только
-/// источник I/O, поэтому `paint` работает в обеих сессиях.
 fn read_scancode() -> Option<u8> {
     super::try_read_scancode()
 }
@@ -327,8 +297,6 @@ impl PaintApp {
         let init = ps2_mouse::poll();
         self.redraw_all(&init);
         // Консоль рисует в RAM shadow-буфер; курсор — часть кадра и рисуется
-        // до flush, так что один push показывает оба. Без flush окно было бы
-        // правильным в RAM, а устройство всё ещё показывало экран shell под ним.
         cursor::move_to(init.x, init.y);
         framebuffer::flush();
 
@@ -339,7 +307,6 @@ impl PaintApp {
             crate::arch::cpu::halt();
 
             // Клавиатура: Esc (сырой 0x01) выходит; всё остальное идёт через
-            // общий decoder, чтобы работали сокращения инструментов/цветов.
             let mut quit = false;
             while let Some(sc) = read_scancode() {
                 if sc == 0x01 {
@@ -365,10 +332,6 @@ impl PaintApp {
             }
 
             // Пушить кадр один раз за проход. `flush` — no-op, когда ничего не
-            // нарисовано (`dirty` пуст), так что idle на `halt` остаётся бесплатным;
-            // каждая правка canvas, перерисовка toolbar и обновление taskbar
-            // попадают на устройство здесь. Это paint-эквивалент flush'а shell раз
-            // за проход — без него приложение рисовало бы целиком в RAM.
             framebuffer::flush();
 
             // Кнопка close в title bar асинхронно запрашивает выход.
@@ -499,7 +462,6 @@ impl PaintApp {
                 }
                 None => {
                     // Нажатие на title bar (не на кнопку) начинает перетаскивание.
-                    // Максимизированные окна закреплены, так что drag только в оконном режиме.
                     if self.mode == WinMode::Windowed && self.in_titlebar(mx, my) {
                         self.win_drag = true;
                         self.win_drag_dx = mx - self.win_x as i32;
@@ -559,7 +521,6 @@ impl PaintApp {
             let canvas_x0 = self.canvas_left as i32;
             let canvas_y0 = self.canvas_top as i32;
             // Реагировать на canvas, только когда указатель внутри него. (Клики по
-            // title bar, рамке или рабочему столу проходят мимо и игнорируются.)
             let in_canvas = mx >= canvas_x0
                 && mx < canvas_x0 + self.cw as i32
                 && my >= canvas_y0
@@ -574,9 +535,6 @@ impl PaintApp {
         self.commit_input_state(ms);
 
         // Перерисовка taskbar сравнительно медленная (заливка во всю ширину + текст
-        // в некэшированную память framebuffer), поэтому throttle до нескольких
-        // обновлений в секунду. Курсор всё равно двигается на каждое событие, так
-        // как move_to дёшев.
         let now = crate::task::scheduler::ticks();
         if now.wrapping_sub(self.last_info_tick) >= 6 {
             self.draw_bottom_bar(ms);
@@ -1106,8 +1064,6 @@ impl PaintApp {
     }
 
     /// Пересчитать геометрию окна + размеры canvas из `self.mode`. На первом
-    /// вызове backing-буферы аллоцируются заново; после canvas меняется на месте
-    /// (сохраняя перекрывающиеся пиксели).
     fn apply_layout(&mut self, initial: bool) {
         let (x, y, w, h) = self.window_rect_for(self.mode);
         self.win_x = x;
@@ -1130,7 +1086,6 @@ impl PaintApp {
     }
 
     /// Изменить размер canvas на `new_w × new_h`, скопировав перекрывающуюся
-    /// верхне-левую область, чтобы рисунок выжил maximize/restore.
     fn resize_canvas(&mut self, new_w: usize, new_h: usize) {
         if new_w == self.cw && new_h == self.ch {
             return;
@@ -1181,7 +1136,6 @@ impl PaintApp {
     // ─── Chrome окна ──────────────────────────────────────────────────────
 
     /// Перерисовать весь экран: фон рабочего стола, окно (если не скрыто) и
-    /// taskbar.
     fn redraw_all(&self, ms: &ps2_mouse::MouseState) {
         self.draw_desktop();
         if !self.minimized {
@@ -1238,7 +1192,6 @@ impl PaintApp {
     }
 
     /// Двигать окно так, чтобы его начало следовало за указателем, с клампом по
-    /// рабочему столу, затем перерисовать. No-op, когда позиция не изменилась.
     fn drag_window_to(&mut self, mx: i32, my: i32, ms: &ps2_mouse::MouseState) {
         let avail_h = self.screen_h.saturating_sub(framebuffer::STATUS_BAR_HEIGHT);
         let max_x = self.screen_w.saturating_sub(self.win_w) as i32;

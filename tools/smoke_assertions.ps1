@@ -11,7 +11,7 @@
            interactive shell ("Welcome to pagh OS Shell!" / "pagh:/>") in a
            captured serial log.
     R4.2 - debug build loads the full index functionally: a quick debug-build link
-           (run.cmd build debug) proves the debug profile compiles+links; the
+           (python tools/build.py build) proves the debug profile compiles+links; the
            deterministic local-mirror e2e (serial_e2e.log) exercises the same
            index pipeline functionally.
     R7.4 - HTTPS server authentication is exercised with concrete serial evidence:
@@ -32,7 +32,7 @@
 .PARAMETER LiveLog
   Path to the live-update serial log (default serial_live.log; optional).
 .PARAMETER SkipDebugBuild
-  Skip the run.cmd build debug link check (use only captured evidence).
+  Skip the debug-build link check (use only captured evidence).
 #>
 [CmdletBinding()]
 param(
@@ -69,15 +69,15 @@ if ($r41) {
 Write-Host "`n[R4.2] debug build loads the full index functionally:" -ForegroundColor Cyan
 $r42link = $false
 if (-not $SkipDebugBuild) {
-    Write-Host "  Running 'run.cmd build debug' link check ..."
+    Write-Host "  Running 'python tools/build.py build' link check ..."
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $out = cmd /c "run.cmd build debug 2>&1"
+    $out = python tools/build.py build 2>&1
     $ErrorActionPreference = $prevEAP
-    $r42link = ($out -match 'Link OK')
+    $r42link = ($out -match 'linked:')
     if ($r42link) {
         Write-Host "  PASS (link) - debug profile compiles + links." -ForegroundColor Green
-        ($out | Select-String 'Link OK') | ForEach-Object { Write-Host ("    evidence: " + $_.Line.Trim()) }
+        ($out | Select-String 'linked:') | ForEach-Object { Write-Host ("    evidence: " + $_.Line.Trim()) }
     } else {
         Write-Host "  FAIL (link) - debug build did not link." -ForegroundColor Red
     }
