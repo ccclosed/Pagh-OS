@@ -414,6 +414,12 @@ pub enum OpenObject {
     /// Capability на userspace-схему (гибридный IPC, S5). Владеет объектом
     /// `Scheme`; реестр держит только `Weak`.
     Scheme(Arc<crate::ipc::scheme::Scheme>),
+    /// Схемный «файл»: открытый через namespace-префикс `<name>:<number>`
+    /// номер внутри схемы (гибридный IPC, S5d).
+    SchemeLocal {
+        scheme: Arc<crate::ipc::scheme::Scheme>,
+        number: u64,
+    },
 }
 
 /// Linux `O_RDONLY` (режим доступа 0).
@@ -450,6 +456,7 @@ fn default_object_flags(obj: &OpenObject) -> u64 {
         | OpenObject::Eventfd { .. }
         | OpenObject::Epoll { .. }
         | OpenObject::Scheme(_) => O_RDWR,
+        OpenObject::SchemeLocal { .. } => O_RDWR,
     }
 }
 
@@ -468,6 +475,10 @@ impl OpenObject {
             OpenObject::InetTcp(t) => OpenObject::InetTcp(Arc::clone(t)),
             OpenObject::InetUdp(u) => OpenObject::InetUdp(Arc::clone(u)),
             OpenObject::Scheme(s) => OpenObject::Scheme(Arc::clone(s)),
+            OpenObject::SchemeLocal { scheme, number } => OpenObject::SchemeLocal {
+                scheme: Arc::clone(scheme),
+                number: *number,
+            },
             OpenObject::PipeRead(e) => OpenObject::PipeRead(Arc::clone(e)),
             OpenObject::PipeWrite(e) => OpenObject::PipeWrite(Arc::clone(e)),
             OpenObject::File { node, path, offset } => OpenObject::File {
@@ -738,6 +749,7 @@ impl FdTable {
             Some(OpenObject::Dir { .. }) => "dir",
             Some(OpenObject::Epoll { .. }) => "epoll",
             Some(OpenObject::Scheme(_)) => "scheme",
+            Some(OpenObject::SchemeLocal { .. }) => "scheme-local",
         }
     }
 

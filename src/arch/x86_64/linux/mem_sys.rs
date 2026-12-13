@@ -672,8 +672,54 @@ pub fn sys_munmap(addr: u64, len: u64) -> Result<u64, Errno> {
     if pages == 0 {
         return Ok(0);
     }
+    // Долгоживущий fmap-маппинг схемы живёт в IPC-окне, а не в mmaps.
+    if unmap_ipc_window(addr, len)? {
+        return Ok(0);
+    }
     compat::with_current_compat(|cs| munmap_impl(&mut cs.vm.lock(), addr, len))
         .unwrap_or(Err(Errno::EINVAL))
+}
+
+/// Снять диапазон, выданный IPC-окну (`SYS_FMAP`-маппинг схемы).
+///
+/// `Ok(false)` — диапазон не в окне, обычный `munmap` продолжает. `EINVAL`
+/// для диапазона в окне, который не был выдан (двойной `munmap`).
+pub fn unmap_ipc_window(base: u64, len: u64) -> Result<bool, Errno> {
+    let pages = len
+        .checked_add(PAGE_SIZE - 1)
+        .map(|n| n / PAGE_SIZE)
+        .ok_or(Errno::EINVAL)?;
+    let span = pages.checked_mul(PAGE_SIZE).ok_or(Errno::EINVAL)?;
+    let Some(end) = base.checked_add(span) else {
+        return Ok(false);
+    };
+    if base < crate::memory::layout::IPC_WINDOW_BASE || end > crate::memory::layout::IPC_WINDOW_END
+    {
+        return Ok(false);
+    }
+    let freed = compat::with_current_compat(|cs| {
+        for i in 0..pages {
+            let va = base + i * PAGE_SIZE;
+            // Не `release_user_leaf`: кадр принадлежит серверу и остаётся
+            // отображённым в его пространстве. Снять PTE и отпустить только
+            // взятую при fmap ссылку, никогда не освобождая кадр здесь.
+            if let Some(pte) = vmm::walk_pte(va) {
+                let flags = pte.flags();
+                let frame = pte.addr().as_u64();
+                let _ = vmm::unmap(va);
+                if !flags.contains(vmm::MMIO_BIT) {
+                    let _ = pmm::cow_unref(frame);
+                }
+            }
+        }
+        cs.ipc_window.lock().free(base, span)
+    })
+    .ok_or(Errno::ESRCH)?;
+    if freed {
+        Ok(true)
+    } else {
+        Err(Errno::EINVAL)
+    }
 }
 
 /// `mremap` (25): изменить размер анонимного приватного отображения. `realloc`

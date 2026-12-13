@@ -6,15 +6,19 @@
 //! и CQE-слот клиента).
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::x86_64::linux::errno::Errno;
 use crate::arch::x86_64::linux::validate::{check_user_range, PtrCheck};
 use crate::ipc::abi::{self, bind_caller, CallerCtx, Cqe, Sqe, CQE_SIZE, SQE_SIZE};
 use crate::ipc::capture::{capture_user, CapturedRange};
-use crate::ipc::pin::CaptureAccess;
+use crate::ipc::pin::{CaptureAccess, PAGE_SIZE};
+use crate::memory::{pmm, vmm};
 use crate::sync::spinlock::Spinlock;
 use crate::task::fd::OpenObject;
 use crate::task::{compat, scheduler};
@@ -32,6 +36,8 @@ struct Call {
     cqe: Option<CapturedRange>,
     /// Payload-диапазон клиента, если опкод его несёт.
     payload: Option<CapturedRange>,
+    /// `MMAP_PREP`: (длина, prot) запрошенного долгоживущего маппинга.
+    mmap: Option<(u64, u32)>,
 }
 
 /// Userspace-схема: сервер владеет ею через fd, ядро маршрутизирует вызовы.
@@ -193,6 +199,7 @@ pub fn submit(
             cqe_va: cqe_ptr,
             cqe: None,
             payload: None,
+            mmap: None,
         },
     );
     Ok(tag)
@@ -223,6 +230,18 @@ pub fn recv(scheme: &Arc<Scheme>, sqe_out: &mut Sqe) -> Result<u32, Errno> {
             }
         }
     }
+    if sqe.opcode == abi::SQE_OP_MMAP_PREP {
+        // args[1] = bytes, args[2] = prot. Нулевая длина бессмысленна для fmap.
+        if sqe.args[1] == 0 {
+            if let Some(payload) = call.payload.take() {
+                payload.release();
+            }
+            scheme.calls.lock().insert(tag, call);
+            scheme.sq.lock().push_front(sqe);
+            return Err(Errno::EINVAL);
+        }
+        call.mmap = Some((sqe.args[1], sqe.args[2] as u32));
+    }
     match capture_user(
         call.client,
         call.cqe_va,
@@ -244,11 +263,135 @@ pub fn recv(scheme: &Arc<Scheme>, sqe_out: &mut Sqe) -> Result<u32, Errno> {
     Ok(tag)
 }
 
+/// Отобразить страницы сервера `[server_va, server_va + pages*4096)` клиенту
+/// `client` в его IPC-окно как долгоживущий shared-маппинг.
+///
+/// Кадры берутся из PML4 сервера (не активного для клиента), мапятся под
+/// временным CR3 клиента и учитываются `cow_ref`: их держат оба адресных
+/// пространства до `munmap` клиента. Возвращает базовый VA клиента.
+fn map_server_pages_into_client(
+    client: u64,
+    server_va: u64,
+    pages: u64,
+    writable: bool,
+) -> Result<u64, Errno> {
+    if server_va & (PAGE_SIZE - 1) != 0 || pages == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let server_pid = scheduler::current_pid();
+    let server_pml4 = compat::compat_pml4(server_pid).ok_or(Errno::ESRCH)?;
+    let client_pml4 = compat::compat_pml4(client).ok_or(Errno::ESRCH)?;
+    let window =
+        compat::with_pid_compat(client, |cs| Arc::clone(&cs.ipc_window)).ok_or(Errno::ESRCH)?;
+    let span = pages.checked_mul(PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+    let base = window.lock().alloc(span, PAGE_SIZE).ok_or(Errno::ENOMEM)?;
+
+    let mut flags = PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE
+        | vmm::SHARED_BIT;
+    if writable {
+        flags |= PageTableFlags::WRITABLE;
+    }
+
+    let mut done: u64 = 0;
+    let mut fail: Option<Errno> = None;
+    let caller_cr3 = vmm::current_pml4_phys();
+    crate::arch::cpu::without_interrupts(|| {
+        for i in 0..pages {
+            let Some(phys) = vmm::virt_to_phys_in(server_pml4, server_va + i * PAGE_SIZE) else {
+                fail = Some(Errno::EFAULT);
+                break;
+            };
+            let frame = phys & !(PAGE_SIZE - 1);
+            let mmio = vmm::leaf_flags_in(server_pml4, server_va + i * PAGE_SIZE)
+                .map(|f| f.contains(vmm::MMIO_BIT))
+                .unwrap_or(false);
+            if !mmio {
+                pmm::cow_ref(frame);
+            }
+            let page_flags = if mmio { flags | vmm::MMIO_BIT } else { flags };
+            // SAFETY: client_pml4 принадлежит живущему клиенту (он блокирован
+            // в ожидании ответа), верхняя половина таблиц ядерная; прерывания
+            // замаскированы, исходный CR3 восстанавливается ниже.
+            let mapped = unsafe {
+                vmm::load_cr3(client_pml4);
+                let r = vmm::map(frame, base + i * PAGE_SIZE, page_flags);
+                vmm::load_cr3(caller_cr3);
+                r
+            };
+            if mapped.is_err() {
+                // Кадр остаётся за сервером: отпускаем только нашу ссылку.
+                if !mmio {
+                    let _ = pmm::cow_unref(frame);
+                }
+                fail = Some(Errno::ENOMEM);
+                break;
+            }
+            done += 1;
+        }
+    });
+    if let Some(e) = fail {
+        // Откат: снять уже установленные маппинги, не освобождая кадры сервера.
+        crate::arch::cpu::without_interrupts(|| {
+            // SAFETY: та же дисциплина, что выше.
+            unsafe {
+                vmm::load_cr3(client_pml4);
+                for i in 0..done {
+                    drop_borrowed_mapping(base + i * PAGE_SIZE);
+                }
+                vmm::load_cr3(caller_cr3);
+            }
+        });
+        window.lock().free(base, span);
+        return Err(e);
+    }
+    Ok(base)
+}
+
+/// Снять временное IPC-отображение, отпустив только ссылку, взятую при fmap:
+/// кадр принадлежит серверу и не может быть освобождён здесь.
+fn drop_borrowed_mapping(va: u64) {
+    if let Some(pte) = vmm::walk_pte(va) {
+        let flags = pte.flags();
+        let frame = pte.addr().as_u64();
+        let _ = vmm::unmap(va);
+        if !flags.contains(vmm::MMIO_BIT) {
+            let _ = pmm::cow_unref(frame);
+        }
+    }
+}
+
 /// Серверная половина: ответить по tag, скопировать CQE в слот клиента и
 /// отпустить захваты.
 pub fn respond(scheme: &Arc<Scheme>, cqe: &Cqe) -> Result<(), Errno> {
     let call = scheme.calls.lock().remove(&cqe.tag).ok_or(Errno::EINVAL)?;
     let cqe_map = call.cqe.ok_or(Errno::EINVAL)?;
+    let mut cqe = *cqe;
+    if let Some((len, prot)) = call.mmap {
+        if cqe.opcode != abi::CQE_OP_PROVIDE_MMAP {
+            if let Some(payload) = call.payload {
+                payload.release();
+            }
+            cqe_map.release();
+            return Err(Errno::EINVAL);
+        }
+        let pages = len.div_ceil(PAGE_SIZE);
+        let writable = prot & abi::PROT_WRITE != 0;
+        match map_server_pages_into_client(call.client, cqe.extra[0], pages, writable) {
+            Ok(va) => {
+                cqe.result = va as i64;
+                cqe.extra[1] = pages;
+            }
+            Err(e) => {
+                if let Some(payload) = call.payload {
+                    payload.release();
+                }
+                cqe_map.release();
+                return Err(e);
+            }
+        }
+    }
     // Payload первым: для write-направления release копирует данные клиенту.
     if let Some(payload) = call.payload {
         payload.release();
@@ -258,7 +401,7 @@ pub fn respond(scheme: &Arc<Scheme>, cqe: &Cqe) -> Result<(), Errno> {
     // пространстве, удерживаемое захватом; CQE пишется целиком в 32 байта,
     // которые покрывает диапазон.
     unsafe {
-        core::ptr::copy_nonoverlapping(cqe as *const Cqe as *const u8, ptr as *mut u8, CQE_SIZE);
+        core::ptr::copy_nonoverlapping(&cqe as *const Cqe as *const u8, ptr as *mut u8, CQE_SIZE);
     }
     cqe_map.release();
     scheme.completed.lock().insert(cqe.tag);
@@ -342,22 +485,129 @@ fn checked_user_bytes(ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     Ok(crate::arch::x86_64::linux::io_sys::copy_in_pub(ptr, len))
 }
 
-/// `SYS_SCHEME_CREATE(flags, out_scheme_id)`: создать схему текущего процесса,
-/// вернуть capability-fd и (если `out != 0`) записать id по указателю.
+/// Namespace схем: имя (`net`, `display`, …) → `SchemeId`.
 ///
-/// `flags` пока не определены: ненулевое значение — `EINVAL`, а не «на будущее».
-pub fn sys_scheme_create(flags: u64, out: u64) -> Result<u64, Errno> {
-    if flags != 0 {
+/// Привязка живёт, пока имя не перепривязано: запись не держит схему, а
+/// `lookup` вычищает мёртвые id.
+static NAMESPACE: Spinlock<BTreeMap<String, SchemeId>> = Spinlock::new(BTreeMap::new());
+
+/// Максимальная длина имени схемы.
+pub const NAME_MAX: u64 = 64;
+
+/// Допустимое имя схемы: `[A-Za-z0-9_-]{1,64}`.
+pub fn name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() as u64 <= NAME_MAX
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Привязать имя схемы в namespace; `false` для недопустимого имени.
+pub fn bind_name(name: &str, scheme: &Arc<Scheme>) -> bool {
+    if !name_is_valid(name) {
+        return false;
+    }
+    NAMESPACE.lock().insert(name.to_string(), scheme.id());
+    true
+}
+
+/// Найти схему по имени (мёртвые id вычищаются через [`lookup`]).
+pub fn lookup_name(name: &str) -> Option<Arc<Scheme>> {
+    let id = *NAMESPACE.lock().get(name)?;
+    let scheme = lookup(id);
+    if scheme.is_none() {
+        NAMESPACE.lock().remove(name);
+    }
+    scheme
+}
+
+/// Снять привязку имени.
+pub fn unbind_name(name: &str) {
+    NAMESPACE.lock().remove(name);
+}
+
+/// Число привязанных имён (диагностика/self-test).
+pub fn bound_names() -> usize {
+    NAMESPACE.lock().len()
+}
+
+/// `SYS_OPENAT(dirfd, path*, flags, mode)`: namespace-префикс перед VFS.
+///
+/// Путь вида `<name>:<number>[/…]` с привязанным `<name>` открывает «файл»
+/// схемы: дескриптор несёт `(scheme, number)`, а не узел VFS. Любой другой путь
+/// (в том числе неизвестный префикс) идёт обычным `openat`.
+pub fn sys_ipc_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
+    let path = crate::arch::x86_64::linux::io_sys::read_user_cstr(path_ptr)?;
+    if let Some((name, rest)) = path.split_once(':') {
+        if let Some(scheme) = lookup_name(name) {
+            let number = rest
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .parse::<u64>()
+                .map_err(|_| Errno::ENOENT)?;
+            let fd = compat::with_current_compat(|cs| {
+                cs.fds.alloc_with_flags(
+                    OpenObject::SchemeLocal { scheme, number },
+                    crate::task::fd::O_RDWR,
+                )
+            })
+            .ok_or(Errno::ESRCH)??;
+            if flags & crate::task::fd::O_CLOEXEC != 0 {
+                compat::with_current_compat(|cs| cs.fds.set_cloexec(fd, true));
+            }
+            return Ok(fd as u64);
+        }
+    }
+    crate::arch::x86_64::linux::io_sys::sys_openat(dirfd, path_ptr, flags, mode)
+}
+
+/// `SYS_SCHEME_CREATE(flags, out_scheme_id, name*, name_len)`: создать схему
+/// текущего процесса, вернуть capability-fd и (если `out != 0`) записать id.
+///
+/// `SCHEME_CREATE_BIND` дополнительно привязывает имя (`name*`, `name_len`) в
+/// namespace. Неизвестные флаги, недопустимое имя и невалидный `out`
+/// отвергаются; fd откатывается на любой ошибке после установки.
+pub fn sys_scheme_create(flags: u64, out: u64, name_ptr: u64, name_len: u64) -> Result<u64, Errno> {
+    if flags & !abi::SCHEME_CREATE_FLAGS_KNOWN != 0 {
         return Err(Errno::EINVAL);
     }
+    let bind = flags & abi::SCHEME_CREATE_BIND != 0;
+    let name = if bind {
+        if name_ptr == 0 || name_len == 0 || name_len > NAME_MAX {
+            return Err(Errno::EINVAL);
+        }
+        let bytes = checked_user_bytes(name_ptr, name_len)?;
+        let name = String::from_utf8(bytes).map_err(|_| Errno::EINVAL)?;
+        if !name_is_valid(&name) {
+            return Err(Errno::EINVAL);
+        }
+        Some(name)
+    } else {
+        if name_ptr != 0 || name_len != 0 {
+            return Err(Errno::EINVAL);
+        }
+        None
+    };
     let owner = scheduler::current_pid();
     let scheme = create(owner);
     let id = scheme.id() as u64;
-    let fd = compat::with_current_compat(|cs| cs.fds.alloc(OpenObject::Scheme(scheme)))
-        .ok_or(Errno::ESRCH)??;
+    let fd =
+        compat::with_current_compat(|cs| cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme))))
+            .ok_or(Errno::ESRCH)??;
+    if let Some(name) = name.as_deref() {
+        if !bind_name(name, &scheme) {
+            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            return Err(Errno::EINVAL);
+        }
+    }
     if out != 0 {
         if let Err(e) = crate::arch::x86_64::linux::io_sys::copy_out_checked(out, &id.to_ne_bytes())
         {
+            if let Some(name) = name.as_deref() {
+                unbind_name(name);
+            }
             let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
             return Err(e);
         }

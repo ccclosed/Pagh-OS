@@ -186,7 +186,7 @@ fn resolve_fd(fd: u32) -> Option<Resolved> {
             OpenObject::Epoll { .. } => Resolved::Epoll,
             // S5a: схема — non-byte-stream, как epoll; доступ к ней идёт через
             // SYS_CALL, а не read/write.
-            OpenObject::Scheme(_) => Resolved::Epoll,
+            OpenObject::Scheme(_) | OpenObject::SchemeLocal { .. } => Resolved::Epoll,
         })
     })
     .flatten()
@@ -296,7 +296,7 @@ fn copy_out(ptr: u64, src: &[u8]) -> Result<(), Errno> {
 }
 
 /// Прочитать NUL-терминированную строку пути из памяти пользователя, проверяя
-fn read_user_cstr(ptr: u64) -> Result<String, Errno> {
+pub(crate) fn read_user_cstr(ptr: u64) -> Result<String, Errno> {
     const PATH_MAX: usize = 4096;
     let mut bytes: Vec<u8> = Vec::new();
     let mut addr = ptr;
@@ -1188,7 +1188,7 @@ const O_TRUNC_FL: u64 = 0o1000;
 const O_NOFOLLOW_FL: u64 = 0o400000;
 
 /// Разрешить пользовательский путь (относительно cwd, если относительный) и
-fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
+pub(crate) fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno> {
     let abs = resolve_path(path);
     let trimmed = abs.trim_end_matches('/');
     let lookup_target = if trimmed.is_empty() { "/" } else { trimmed };

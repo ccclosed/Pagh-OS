@@ -1,14 +1,15 @@
 # `ipc/` — гибридный IPC (kernel ↔ userspace-схемы)
 
-Этапы **S2–S5c**: ABI и чистая валидация из S1 подключены к диспетчеру
+Этапы **S2–S5d**: ABI и чистая валидация из S1 подключены к диспетчеру
 сисколлов, обход чужого PML4 получил `memory::vmm::page_flags_in`,
 `CompatState` публикует PML4 клиента (`task::space`, `compat::compat_pml4`),
 `capture::capture_user` пинит и временно мапит диапазон клиента в адресное
 пространство сервера, `scheme.rs` добавил объект схемы, реестр
 `SchemeId → Weak<Scheme>`, `OpenObject::Scheme`, реальные `SYS_SCHEME_CREATE`
 и `SYS_CALL` (доставка SQE серверу, захват payload, ответ CQE клиенту,
-блокирующий клиентский submit). Namespace-хук и `Channel`-объект — следующие
-шаги `docs/hybrid-integration-plan.md`.
+блокирующий клиентский submit), а также namespace-префиксы и долгоживущий
+fmap. Реестр схем полноценно работает через гибридный IPC; следующие шаги —
+`docs/hybrid-integration-plan.md`.
 
 ## Что лежит
 
@@ -19,7 +20,7 @@
 | `pin.rs` | `core`-only план страниц/head/tail и политика прав листа (S4) |
 | `window.rs` | first-fit аллокатор VA IPC-окна сервера (S4) |
 | `capture.rs` | ядерный `capture_user`/`CapturedRange`: populate, пиннинг, bounce, release (S4) |
-| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE, `SYS_SCHEME_CREATE` и `SYS_CALL` (S5a–S5b) |
+| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE, `SYS_SCHEME_CREATE`, `SYS_CALL`, namespace и fmap (S5a–S5d) |
 
 `abi.rs` — `core`-only модуль без аллокаций и без разыменования пользовательских
 указателей. Он общий с крейтом `host-tests` (подключается через `#[path]`), поэтому
@@ -124,6 +125,20 @@ capability-fd (`OpenObject::Scheme`), а не глобальная таблиц�
 обратно), `WRITE` — сервер читает. Пустая очередь — `EAGAIN`, неизвестный tag
 — `EINVAL`.
 
+## Namespace и fmap (S5d)
+
+`SYS_SCHEME_CREATE` с `SCHEME_CREATE_BIND` привязывает имя (`[A-Za-z0-9_-]{1,64}`)
+в namespace (`name → SchemeId`, запись не держит схему). `SYS_OPENAT` с путём
+`<name>:<number>[/…]` находит схему и возвращает `OpenObject::SchemeLocal
+{ scheme, number }`; неизвестный префикс уходит в обычный VFS-`openat`.
+
+`SYS_CALL` с `SQE_OP_MMAP_PREP` (`args[1]` = байты, `args[2]` = prot) резервирует
+fmap-вызов. Сервер отвечает `CQE_OP_PROVIDE_MMAP`, где `extra[0]` — его VA; ядро
+мапит эти кадры в IPC-окно клиента как `SHARED_BIT`-листья (MMIO-кадры не
+пиннятся и не освобождаются) и возвращает клиентский VA в `result`. `munmap`
+этого диапазона снимает PTE и отпускает взятую ссылку, но никогда не освобождает
+кадр сервера: его отображение в сервере остаётся.
+
 ## Проверка
 
 * Host-свойство `host-tests/src/properties/p69.rs`: round-trip SQE/CQE и
@@ -156,6 +171,10 @@ capability-fd (`OpenObject::Scheme`), а не глобальная таблиц�
   клиентский `submit_and_wait` блокируется, поток-сервер в другом адресном
   пространстве принимает вызов, пишет payload и отвечает; клиент видит запись
   и CQE в своём слоте.
+* In-QEMU рутины `ipc: namespace prefix routes NAME:NUMBER to a scheme (S5d)` и
+  `ipc: fmap shares server pages into the client (S5d)`: привязка/резолв имени,
+  `SchemeLocal`-дескриптор, откат на VFS, маппинг кадров сервера клиенту,
+  двусторонняя видимость записи и `munmap` без освобождения серверного кадра.
 * In-QEMU `selftest`: рутина `ipc: CompatState publishes the client PML4 (S3)`
   проверяет публикацию, отказ на невыровненном/ядерном адресе и наследование
   fork/clone; рутина `ipc: capture_user pins, maps and releases a client range
