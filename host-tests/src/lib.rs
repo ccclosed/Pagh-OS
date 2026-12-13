@@ -53,6 +53,52 @@ pub mod io;
 #[path = "../../src/arch/x86_64/linux/abi.rs"]
 pub mod abi;
 
+// Маршрут «задача → консольная сессия» и арифметика offscreen-поверхности:
+// чистые (`core`-only) половины второй shell-сессии терминального окна. Ядро
+// компилирует ровно эти файлы, host-тесты исполняют их же.
+#[path = "../../src/drivers/session_route.rs"]
+pub mod session_route;
+
+#[path = "../../src/drivers/fb_surface.rs"]
+pub mod fb_surface;
+
+// ABI пиксельной поверхности `/dev/vtfb1` (24-байтный `VTFBIOGET_INFO` и план
+// `read(2)`-снимка): кодирование/декодирование и раскладка «заголовок + пиксели».
+#[path = "../../src/drivers/vtfb_abi.rs"]
+pub mod vtfb_abi;
+
+// ABI указателя терминальной сессии `/dev/vtmouse{N}`: 16-байтная запись
+// (x/y/кнопки/колесо) и сборщик потока, переживающий разрыв `write(2)`. Ядро
+// компилирует ровно этот файл; host-свойство P68 проверяет round trip, маску
+// кнопок, кламп координат и склейку произвольно нарезанного потока.
+#[path = "../../src/drivers/vt_mouse_abi.rs"]
+pub mod vt_mouse_abi;
+
+// Плоский ABI гибридного IPC (этап S1): `#[repr(C)]`-раскладка SQE/CQE и
+// Map/Dma/Irq-запросов, константы опкодов/флагов и чистая валидация. Ядро
+// компилирует ровно этот файл (`src/ipc/abi.rs`); host-свойство P69 проверяет
+// round trip, размеры/выравнивание и отказ на неизвестном/произвольном входе.
+// Никаких сисколлов и `unsafe` здесь нет — это граница шага 1.
+#[path = "../../src/ipc/abi.rs"]
+pub mod ipc_abi;
+
+// План захвата пользовательского диапазона для `capture_user` (этап S4):
+// арифметика страниц/головы/хвоста и матрица прав листа. `core`-only, ядро
+// компилирует ровно этот файл (`src/ipc/pin.rs`); host-свойство P72.
+#[path = "../../src/ipc/pin.rs"]
+pub mod ipc_pin;
+
+// First-fit аллокатор IPC-окна сервера (`src/ipc/window.rs`, этап S4):
+// `core`+`alloc`, общий с ядром; host-свойство P73 сверяет его с постраничной
+// моделью.
+#[path = "../../src/ipc/window.rs"]
+pub mod ipc_window;
+
+// Учёт пиннинга кадров (`src/memory/pin_table.rs`, этап S4): отложенное
+// освобождение кадра, пока на него есть пинн. Host-свойство P74.
+#[path = "../../src/memory/pin_table.rs"]
+pub mod pin_table;
+
 // Ancillary data (`cmsg`) AF_UNIX SCM_RIGHTS: разметка msghdr/cmsghdr,
 // разбор control-буфера отправки и план доставки fd на приёме. Модуль
 // `core`+`alloc`-only, поэтому host-свойства исполняют ровно тот исходник,
@@ -76,6 +122,21 @@ pub mod shadow;
 // only, so property P58 exercises the exact source the kernel compiles.
 #[path = "../../src/shell/identity_db.rs"]
 pub mod identity_db;
+
+// `lxpath` — чистый поиск программы по PATH для `lxrun <program>` и
+// shell-fallback'а голого имени: каталоги PATH (env поверх default), кандидаты
+// `dir/name` и список для диагностики. `core`+`alloc`-only, без VFS/консоли,
+// поэтому host-свойство `lxpath_paths` исполняет ровно тот исходник, который
+// компилирует ядро; проба VFS живёт в `shell/commands.rs`.
+#[path = "../../src/shell/lxpath.rs"]
+pub mod lxpath;
+
+// `getopt` — чистый POSIX/GNU-парсер опций: группировка `-la`, `--`, длинные
+// опции, опция с аргументом (`-n5`/`-n 5`), честная ошибка на неизвестную
+// опцию. `core`+`alloc`-only; host-свойство `getopt_args` проверяет правила на
+// случайных кластерах/операндах.
+#[path = "../../src/shell/getopt.rs"]
+pub mod getopt;
 
 #[path = "../../src/arch/x86_64/linux/rand_clock.rs"]
 pub mod rand_clock;
@@ -203,6 +264,13 @@ pub mod cow;
 // property-tested here (`pat_wc_flags`) and unit-tested inline.
 #[path = "../../src/memory/pat.rs"]
 pub mod pat;
+
+// `pte_walk` is the pure half of the x86_64 page-table walk (hybrid IPC S2):
+// leaf level for a 4 KiB/2 MiB/1 GiB entry, page base/offset masks, and the
+// `AND` across the path. The unsafe HHDM dereference stays in
+// `memory/vmm.rs::page_flags_in`; this side is property-tested as P70.
+#[path = "../../src/memory/pte_walk.rs"]
+pub mod pte_walk;
 
 // `dirent` is the pure `getdents64` record packer (Feature: linux-binary-compat).
 // `core` + `alloc` only and self-contained, so the standalone `#[path]` include
@@ -385,8 +453,16 @@ pub mod nvme_prp;
 #[path = "../../src/drivers/scrollback.rs"]
 pub mod scrollback;
 
+// Текстовая сетка консоли (qbug2): сколько клеток 8×18 помещается на экране.
+// Геометрия выводится из реального разрешения framebuffer'а, а не из прежней
+// константы 100×37, из-за которой на 2560×1440 mouse-выделение консоли доходило
+// только до 46% высоты («до середины»). `core`-only, без состояния — host-cвойства
+// гоняют ровно тот исходник, который компилирует ядро.
+#[path = "../../src/drivers/console_layout.rs"]
+pub mod console_layout;
+
 // `ext2::symlink` is the pure symlink-layout + hard-link accounting core of the
-// ext2 writer (issue #18, contract `EXT2-LINKS.md` §2/§3): which targets stay
+// ext2 writer (issue #18, contract `docs/EXT2-LINKS.md` §2/§3): which targets stay
 // inline in the inode's `i_block` (≤ 59 bytes) and which need a data block, how
 // an inline image is reshaped into `i_block`'s words and back, and what `unlink`
 // must do with an inode that has N names pointing at it. `core`-only and
@@ -410,6 +486,13 @@ pub mod ext2_bounds;
 #[path = "../../src/task/as_refs.rs"]
 pub mod as_refs;
 
+// Гибридный IPC, этап S3: чистая политика адресного пространства
+// `Compat_Process` (`src/task/space.rs`) — публикация физического PML4 и
+// переходы launch/fork/clone/exec. `core`-only и самодостаточна, поэтому
+// host-свойство P71 исполняет точный исходник, который компилирует ядро.
+#[path = "../../src/task/space.rs"]
+pub mod space;
+
 // Политика boot/report USB HID и разбор configuration descriptor. Оба модуля
 // только `core`+`alloc` и самодостаточны, поэтому host-тесты исполняют точный
 // исходник ядра: размер буфера из `wMaxPacketSize` (4-байтный буфер против
@@ -431,6 +514,14 @@ pub mod fb_abi;
 #[path = "../../src/drivers/input_event.rs"]
 pub mod input_event;
 
+// Кольцо сырого ввода `inputd` (`src/drivers/input_ring.rs`): FIFO фиксированной
+// ёмкости с политикой «переполнение отвергает НОВЫЙ элемент». `core`-only и без
+// зависимостей, поэтому свойство `p66` исполняет ровно тот исходник, который
+// компилирует ядро, и модель (VecDeque) доказывает отсутствие потерь/дублей и
+// сохранение порядка на любых последовательностях push/pop.
+#[path = "../../src/drivers/input_ring.rs"]
+pub mod input_ring;
+
 // Shared VT surface ABI (`/dev/vtconsole0`) и перевод VT-байтов в PS/2
 // scancodes (`/dev/vtinput`). Оба модуля `core`-only: host-тесты проверяют
 // байтовую раскладку/валидатор/seqlock и таблицу ввода без QEMU.
@@ -445,6 +536,21 @@ pub mod vt_keys;
 // ему усечённые/лживые ответы устройства.
 #[path = "../../src/drivers/usb_rndis_proto.rs"]
 pub mod usb_rndis_proto;
+
+// BOT (USB Bulk-Only Transport): CBW 31 B / CSW 13 B — кодирование, подпись,
+// тег, остаток и три статуса. `core`-only; host-тесты исполняют тот же файл.
+#[path = "../../src/drivers/usb_msc_proto.rs"]
+pub mod usb_msc_proto;
+
+// SCSI Phase 1: CDB-билдеры (6/10/16), INQUIRY/READ CAPACITY/REQUEST SENSE,
+// sense-матрица и явный отказ 4K/>2TiB. `core`-only.
+#[path = "../../src/drivers/usb_scsi.rs"]
+pub mod usb_scsi;
+
+// `/dev/uevent` ABI v2: 144-байтовая запись, смещения `mount`/`uuid`, все
+// flags/error/fs_class и отказ v1. `core`-only.
+#[path = "../../src/drivers/usb_uevent_abi.rs"]
+pub mod usb_uevent_abi;
 
 // Политика сброса корневого порта xHCI. Только `core`, самодостаточна: state
 // machine порта для USB2 debounce/training, ожиданий PRC/PED+U0, стабильности и
@@ -499,6 +605,13 @@ pub mod release_file;
 // wiring; its properties live in the `procfs_*` files under `properties/`.
 #[path = "../../src/vfs/procfs_format.rs"]
 pub mod procfs_format;
+
+// `os_identity` — канонические строки идентичности (`Pagh-OS` / `pagh`) и
+// форматтеры `/etc/os-release`, `/etc/pagh-release`, `/etc/motd`. `core`+`alloc`
+// only, поэтому host-свойство `os_identity` исполняет ровно тот исходник,
+// который компилирует ядро; `uname(2)` берёт UTS-константы отсюда же.
+#[path = "../../src/os_identity.rs"]
+pub mod os_identity;
 
 // `task_stat` is the tick/event accounting behind `/proc/stat` (issue #11,
 // slice 2): the pure user/system/idle classification plus the monotonic
@@ -606,6 +719,11 @@ mod properties {
     mod procfs_status;
     mod procfs_task;
 
+    // Идентичность ОС (`docs/os-identity.md`): `/etc/os-release` называет
+    // систему `Pagh-OS`/`pagh` и несёт реальную версию; `uname(2)` остаётся
+    // Linux-совместимым UTS-идентификатором, и свойство это фиксирует.
+    mod os_identity;
+
     // Boot-time device safety (issue #33): only a genuinely blank device is
     // formatted; GPT/MBR/foreign/ext2-like layouts are refused.
     mod p50;
@@ -617,7 +735,7 @@ mod properties {
     // merge that resolves it the wrong way drops properties silently. The test
     // FUNCTIONS keep their `p51_*` names — numbers inside a file are harmless.
     mod at_random;
-    // ext2 symbolic links + hard links (issue #18, contract `EXT2-LINKS.md`
+    // ext2 symbolic links + hard links (issue #18, contract `docs/EXT2-LINKS.md`
     // §2/§3/§8): the fast/slow layout boundary and inline image round-trip, the
     // `i_block` word reshape, and the link-count accounting that `unlink` and
     // `link` must obey (a name is only freed at the last link).
@@ -650,7 +768,7 @@ mod properties {
     // RNDIS: разбор пары интерфейсов (RNDIS/wireless/ACM) и конвертов данных —
     // батчи, смещения от 8-байтного префикса, границы полей длины.
     mod usb_rndis;
-    // Symbolic-link path resolution (issue #18, contract `EXT2-LINKS.md` §4.6,
+    // Symbolic-link path resolution (issue #18, contract `docs/EXT2-LINKS.md` §4.6,
     // §7.4): Linux-verified cases plus a randomized comparison against an
     // independent restart-based oracle.
     mod link_walk_paths;
@@ -662,7 +780,7 @@ mod properties {
     // `trap_frame::pf_registry_must_refuse`.
     mod pf_guard_reentry;
     // Tar members that carry links and the pure install plan built from them
-    // (issue #18, contract `EXT2-LINKS.md` §5): `'1'` vs `'2'`, GNU `'L'`/`'K'`,
+    // (issue #18, contract `docs/EXT2-LINKS.md` §5): `'1'` vs `'2'`, GNU `'L'`/`'K'`,
     // ustar `prefix`, pax records, and the hard-link ordering rules.
     mod tar_links;
     // apt-fast W1: the incremental `TarWalker`/`scan_tar_meta` path must agree
@@ -681,8 +799,22 @@ mod properties {
     // percent/speed/size/ETA widgets, the 10 FPS redraw gate, the ANSI repaint
     // sequence and the carriage-return/plain fallbacks.
     mod ppkg_progress_ui;
+    // Текстовая сетка консоли (qbug2): сетка выводится из реального разрешения
+    // экрана (in-QEMU это доказано live-PNG выделения), поэтому mouse-выделение
+    // из угла в угол покрывает весь экран, а не верхние 37·18 px. Свойства
+    // закрепляют приёмочные разрешения 1280×720/1920×1080/1280×800, «половинный»
+    // случай 2560×1440 и кламп клетки под указателем в сетку.
+    mod console_layout;
+    // Поиск программы по PATH (lxrun-волна): env поверх default, кандидаты
+    // `dir/name`, отсутствие поиска для путей со `/`, и префиксный ELF-тест,
+    // которым поиск отбирает кандидата (сверен с `classify_elf`).
+    mod lxpath_paths;
+    // POSIX/GNU getopt: эквивалентность кластера и отдельных флагов, `--`,
+    // длинные опции, аргументы опций, неизвестные опции и отсутствие паники на
+    // произвольных строках.
+    mod getopt_args;
     // OpenPGP repository-metadata verification (issue #32), contract
-    // OPENPGP-VERIFY-CONTRACT.md §2/§3/§7.
+    // docs/OPENPGP-VERIFY-CONTRACT.md §2/§3/§7.
     //   P51 — armor/packet framing: bounded, panic-free parsing of hostile bytes.
     //   P52 — signature policy: real GnuPG signatures accept, every tamper class
     //         (data, signature, foreign signer, expired key, clock) refuses.
@@ -720,7 +852,7 @@ mod properties {
     // time out. Direct regression guard for `default_action_is_silent`.
     mod signal_dfl;
 
-    // The apt trust chain (issue #32, contract OPENPGP-VERIFY-CONTRACT.md
+    // The apt trust chain (issue #32, contract docs/OPENPGP-VERIFY-CONTRACT.md
     // §5/§6): P54 covers the `Release` parser that binds `Packages` to the
     // signed metadata, P55 covers the per-record `.deb` digest on BOTH parser
     // paths (a missing or malformed digest must be `None`, never a zero digest
@@ -807,6 +939,11 @@ mod properties {
     // next free number after the non-root phase-2 properties P61–P64).
     mod p65;
 
+    // Кольцо сырого ввода `inputd` (порядок/ёмкость/переполнение): модель
+    // `VecDeque` против точной реализации ядра. Следующий свободный номер после
+    // P61–P65 — P66.
+    mod p66;
+
     // NVMe PRP lists + queue-depth arithmetic (PRP1/PRP2/list page, LBA chunk
     // planning, polled CQ phase tags, CAP.MQES clamping). The driver itself is
     // MMIO/PMM code and cannot run on the host; this is the half that decides
@@ -846,6 +983,52 @@ mod properties {
     // that `PROT_NONE`/out-of-region stay refused. The end-to-end half is the
     // in-QEMU `userbuf::lazy_anon_read_write` routine.
     mod user_buffer_paging;
+
+    // Терминальная kernel-сессия (desktop-вариант B, второй shell): маршрут
+    // «задача → консоль» (владелец окна сильнее привязки compat-ребёнка),
+    // арифметика offscreen-поверхности (шаг/размер/страницы, кусок никогда не
+    // пересекает границу кадра PMM) и ABI `/dev/vtfb1`. Номер P67: P66 занят
+    // очередью `inputd` из `dev` (свойство сессии пришло с номером P66 на
+    // ветке, которая ответвилась раньше).
+    mod p67;
+
+    // Указатель терминальной сессии: ABI `/dev/vtmouse{N}` (P68). Запись
+    // 16 байт несёт координаты поверхности, абсолютные кнопки и дельту колеса;
+    // ошибка декодирования здесь — «щелчок не туда» или потерянное колесо, а не
+    // паника, поэтому свойства фиксируют round trip, маску, кламп и склейку
+    // потока через границу `write(2)`.
+    mod p68;
+
+    // Плоский ABI гибридного IPC (этап S1, `src/ipc/abi.rs`): round trip
+    // SQE/CQE и Map/Dma/Irq-запросов, размеры/выравнивание, отказ на неизвестных
+    // опкодах/флагах и отсутствие паник на произвольных байтах.
+    mod p69;
+
+    // Чистая половина обхода таблиц страниц для чужого PML4 (этап S2,
+    // `src/memory/pte_walk.rs`, используемая `vmm::page_flags_in`): уровень
+    // листа 4 КиБ/2 МиБ/1 ГиБ, границы страницы и `AND`-семантика флагов вдоль
+    // пути. Номер P70 — следующий свободный после P69.
+    mod p70;
+
+    // Политика адресного пространства `Compat_Process` (этап S3,
+    // `src/task/space.rs`): публикуется только ненулевой выровненный PML4,
+    // fork/exec заменяют слот свежим адресом, а `CLONE_VM`-поток делит ровно
+    // активный PML4 создателя. Номер P71 — следующий свободный после P70.
+    mod p71;
+
+    // План захвата пользовательского диапазона (этап S4,
+    // `src/ipc/pin.rs`): разбиение на страницы, голова/хвост, сумма байт и
+    // политика прав листа. Номер P72.
+    mod p72;
+
+    // Аллокатор IPC-окна (этап S4, `src/ipc/window.rs`): first-fit,
+    // выравнивание, слияние соседей и отсутствие утечки против постраничной
+    // модели. Номер P73.
+    mod p73;
+
+    // Учёт пиннинга кадров (этап S4, `src/memory/pin_table.rs`): освобождение
+    // откладывается, пока есть пинны, и происходит ровно один раз. Номер P74.
+    mod p74;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the

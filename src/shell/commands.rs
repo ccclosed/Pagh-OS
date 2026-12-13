@@ -1,32 +1,21 @@
 //! Обработчики команд (`help`, `clear`, `echo`, ...), построенные на реестре.
-//!
-//! У каждого обработчика сигнатура `fn(ctx: &mut ShellCtx, args: &[&str])`,
-//! где `args` — токены после имени команды (для строки `write /mnt/f hi`
-//! обработчик `write` получает `["/mnt/f", "hi"]`). Обработчики регистрируются
-//! в [`super::registry::COMMANDS`] и вызываются диспетчером из `mod.rs` через
-//! [`super::registry::lookup`].
-//!
-//! Пути по-прежнему абсолютные; разрешение относительно CWD идёт отдельно.
-//! Двойные хелперы вывода ([`shell_println`] / [`shell_print_bytes`]) и
-//! path/сетевые хелперы живут здесь, чтобы обработчики их делили.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::getopt::{self, Item as GetoptItem, OptSpec};
 use super::identity;
 use super::registry::ShellCtx;
 use crate::arch::x86_64::linux::cred::{Creds, GROUPS_CAP};
 
 /// Напечатать строку в serial и framebuffer, соблюдая двойное соглашение shell
-/// о выводе.
 pub(super) fn shell_println(text: &str) {
     crate::kprintln!("{}", text);
     crate::fb_println!("{}", text);
 }
 
 /// Напечатать сырые байты как текст в serial и framebuffer. Валидный UTF-8
-/// печатается как есть; невалидные байты заменяются, чтобы процедура оставалась
 /// panic-free.
 pub(super) fn shell_print_bytes(bytes: &[u8]) {
     let mut start = 0;
@@ -55,21 +44,11 @@ pub(super) fn shell_print_bytes(bytes: &[u8]) {
 }
 
 /// Разрешить путь пользователя относительно текущего рабочего каталога shell,
-/// вернув абсолютный нормализованный путь.
-///
-/// Абсолютный вход (начинается с `/`) игнорирует CWD, так что `/mnt/...` работает
-/// как раньше; относительные пути и `.`/`..` сворачиваются относительно CWD
-/// (R4.6, R9.5). Все обработчики, принимающие путь, пропускают аргумент через
-/// это, чтобы относительные пути работали везде.
 pub(super) fn resolve_arg(arg: &str) -> String {
     super::path::resolve(&super::path::cwd(), arg)
 }
 
 /// Разбить абсолютный путь на `(parent_path, leaf_name)`.
-///
-/// `"/mnt/foo"` -> `("/mnt", "foo")`, `"/mnt/a/b"` -> `("/mnt/a", "b")`,
-/// `"/foo"` -> `("/", "foo")`. Возвращает `None` для путей без листа
-/// (`"/"`, `""` или путь только с завершающим слэшем).
 fn split_path(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.trim_end_matches('/');
     let idx = trimmed.rfind('/')?;
@@ -82,9 +61,6 @@ fn split_path(path: &str) -> Option<(&str, &str)> {
 }
 
 /// `help` (R6.2/6.3/6.4): без аргумента перечислить все зарегистрированные
-/// команды и их однострочные описания; с аргументом напечатать usage и описание
-/// команды либо внятное «no such command». Генерируется целиком из реестра, чтобы
-/// список не расходился с таблицей.
 pub(super) fn cmd_help(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         shell_println("Available commands:");
@@ -138,19 +114,7 @@ pub(super) fn cmd_uptime(_ctx: &mut ShellCtx, _args: &[&str]) {
 }
 
 /// `date`: напечатать wall-clock CMOS RTC в UTC.
-///
-/// `uptime` сообщает монотонные тики с загрузки; у shell не было способа увидеть
-/// реальное время, хотя тот же читатель RTC уже питает `clock_gettime(2)` и
-/// проверку TLS-сертификатов. `date` печатает эти часы в ISO-форме плюс
-/// Unix-секунды и день недели, чтобы строку лога или транскрипт можно было
-/// пометить временем без userspace-программы.
-///
-/// Поля приходят из [`crate::arch::x86_64::linux::rtc::read_date`], то есть из
-/// того же защищённого двойным чтением снимка, что использует ядро, так что они
-/// относятся к одной согласованной секунде. Ядро считает, что RTC везде хранит
 /// UTC (NTP ещё не реализован); машина с локальным временем в RTC покажет его
-/// как `UTC` — команда не может угадать, и неверный часовой пояс лучше выдуманной
-/// поправки.
 pub(super) fn cmd_date(_ctx: &mut ShellCtx, _args: &[&str]) {
     let d = crate::arch::x86_64::linux::rtc::read_date();
     let secs = crate::arch::x86_64::linux::timeconv::civil_to_unix(
@@ -172,11 +136,6 @@ pub(super) fn cmd_pwd(_ctx: &mut ShellCtx, _args: &[&str]) {
 }
 
 /// `cd [path]`: сменить текущий рабочий каталог shell.
-///
-/// Без аргумента сбросить CWD в домашний дефолт `/` (R4.4). С путём — разрешить
-/// его относительно текущего CWD, проверить, что это существующий каталог, и
-/// сохранить (R4.3). Отсутствующий путь или не-каталог печатает внятную ошибку и
-/// оставляет CWD неизменным (R4.5).
 pub(super) fn cmd_cd(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         // Нет аргумента: сбросить в домашний дефолт `/` (R4.4).
@@ -199,25 +158,39 @@ pub(super) fn cmd_cd(_ctx: &mut ShellCtx, args: &[&str]) {
     }
 }
 
-/// `ls [path]`: перечислить записи каталога (каталоги с завершающим `/`) или
-/// напечатать имя самого файла. По умолчанию `/`, если путь не задан.
+/// Опции `ls`: `-l` длинная форма, `-a` совместимость.
+const LS_OPTIONS: &[OptSpec] = &[getopt::short('l'), getopt::short('a')];
+
+/// `ls [-l] [-a] [path]`: перечислить записи каталога (каталоги с завершающим
+/// `-l` — режим, ссылки, владелец/группа, размер, имя. `-a` принимается ради
 pub(super) fn cmd_ls(_ctx: &mut ShellCtx, args: &[&str]) {
-    // `-l`: длинная форма — режим, ссылки, владелец/группа, размер, имя.
-    // Остальное — путь. Нет пути: CWD (R9.2); относительный путь разрешается
-    // относительно CWD, чтобы работали `.`/`..` (R4.6).
     let mut long = false;
     let mut path_arg: Option<&str> = None;
-    for a in args {
-        if *a == "-l" {
-            long = true;
-        } else if a.starts_with('-') && a.len() > 1 && path_arg.is_none() {
-            shell_println(&alloc::format!("ls: unknown option: {}", a));
+    let parsed = match getopt::parse(args, LS_OPTIONS) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            shell_println(&alloc::format!("ls: {}", e));
+            shell_println("ls: usage: ls [-l] [-a] [path]");
             return;
-        } else if path_arg.is_none() {
-            path_arg = Some(a);
-        } else {
-            shell_println("ls: too many operands");
-            return;
+        }
+    };
+    for item in parsed {
+        match item {
+            GetoptItem::Opt { spec, .. } => match spec.short {
+                Some('l') => long = true,
+                // `-a`: единственный режим листинга — «все записи»; см. doc выше.
+                Some('a') => {}
+                _ => {}
+            },
+            GetoptItem::Operand(p) => {
+                if path_arg.is_none() {
+                    path_arg = Some(p);
+                } else {
+                    shell_println("ls: too many operands");
+                    shell_println("ls: usage: ls [-l] [-a] [path]");
+                    return;
+                }
+            }
         }
     }
     let path = match path_arg {
@@ -258,12 +231,6 @@ pub(super) fn cmd_ls(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Слово режима в стиле `-rw-r--r--` для `ls -l`: буква типа, девять бит прав и
-/// маркеры setuid/setgid/sticky в слоте execute (`s`/`S`/`t`/`T`), как в coreutils.
-///
-/// У ядра нет доступа к `mtime`/`ctime` на `VfsNode`, поэтому длинный листинг
-/// намеренно ограничивается mode/links/owner/size, а не печатает время, которое
-/// VFS не может дать (фальшивая колонка `Jan 1 1970` читалась бы как реальные
-/// данные).
 fn ls_mode_string(node: &dyn crate::vfs::VfsNode) -> alloc::string::String {
     let mode = node.mode();
     let type_char = if node.is_directory() {
@@ -299,7 +266,6 @@ fn ls_mode_string(node: &dyn crate::vfs::VfsNode) -> alloc::string::String {
 }
 
 /// Одна строка `ls -l`: режим, число ссылок, владелец, группа, размер, имя (плюс
-/// `-> target` для симлинков).
 fn ls_long_line(node: &dyn crate::vfs::VfsNode) -> alloc::string::String {
     let (uid, gid) = node.owner();
     let mut line = alloc::format!(
@@ -321,18 +287,6 @@ fn ls_long_line(node: &dyn crate::vfs::VfsNode) -> alloc::string::String {
 }
 
 /// `tree [-L N] [path]`: рекурсивный листинг каталога.
-///
-/// `ls` показывает один уровень; сайдбар редактора показывает дерево только при
-/// редактировании. Эта команда печатает всё дерево ниже `path` (отсортировано,
-/// два пробела отступа на уровень) — то, что нужно человеку, осматривающему
-/// `/mnt` или свежераспакованный пакет.
-///
-/// Рендеринг намеренно ASCII: шрифт консоли покрывает ASCII 0x20..0x7E и не имеет
-/// glyph'ов рисования рамок, так что `|--`/backtick-арт печатался бы пустотой.
-///
-/// Глубина ограничена `-L` (по умолчанию 4), и каждый каталог читается через
-/// `readdir`, так что цикл симлинков не может рекурсировать бесконечно. Счётчики
-/// в трейлере покрывают всё ниже напечатанного корня, не сам корень.
 pub(super) fn cmd_tree(_ctx: &mut ShellCtx, args: &[&str]) {
     let mut limit = 4usize;
     let mut path_arg: Option<&str> = None;
@@ -377,8 +331,6 @@ pub(super) fn cmd_tree(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Depth-first половина [`cmd_tree`]: напечатать детей `node` по имени, затем
-/// рекурсивно войти в каталоги. Ребёнок, чей `readdir` упал, печатается, но не
-/// обходится (ради листинга диагностический шум не стоит того).
 fn tree_walk(
     node: &dyn crate::vfs::VfsNode,
     prefix: &str,
@@ -413,8 +365,6 @@ fn tree_walk(
 }
 
 /// `cat <path>`: напечатать содержимое файла, ограничив суммарно прочитанные
-/// байты, чтобы бесконечное устройство не крутилось вечно, и завершить вывод на
-/// свежей строке, чтобы следующий промпт не приклеился к последней строке файла.
 pub(super) fn cmd_cat(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         shell_println("cat: missing operand");
@@ -427,8 +377,6 @@ pub(super) fn cmd_cat(_ctx: &mut ShellCtx, args: &[&str]) {
                 shell_println(&alloc::format!("cat: {}: is a directory", path));
             } else {
                 // Правила streaming/переводов строк живут в `shell::cat`, чтобы
-                // in-kernel набор свойств проверял те же байты, что получает
-                // пользователь; этот обработчик — только VFS-чтение + приёмник консоли.
                 let out = super::cat::stream(
                     |offset, buf| node.read(offset, buf).map_err(|_| ()),
                     shell_print_bytes,
@@ -546,8 +494,6 @@ pub(super) fn cmd_rm(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Удалить один операнд. Каталоги требуют `-r`; удаление post-order (сначала
-/// дети) с ограничением глубины, чтобы некорректное дерево не рекурсировало
-/// бесконечно.
 fn rm_path(path: &str, recursive: bool, depth: u8) -> Result<(), &'static str> {
     if depth > 24 {
         return Err("tree too deep");
@@ -581,7 +527,6 @@ fn rm_path(path: &str, recursive: bool, depth: u8) -> Result<(), &'static str> {
 /// `sync`: сбросить смонтированную файловую систему.
 pub(super) fn cmd_sync(_ctx: &mut ShellCtx, _args: &[&str]) {
     // Сбросить смонтированную ФС. Каждая мутация уже журналируется на коммите,
-    // так что в v1 это no-op-подтверждение.
     match crate::vfs::lookup_path("/mnt") {
         Ok(node) => {
             node.sync();
@@ -621,40 +566,126 @@ pub(super) fn cmd_pci(_ctx: &mut ShellCtx, _args: &[&str]) {
 }
 
 /// `id [user]`: идентичность сессии или запись `/etc/passwd`.
-///
-/// Без аргумента — сессионные креденшелы shell (то, с чем `lxrun` запускает
-/// Linux-программы; `su` меняет именно их). С аргументом — пользователь из
-/// `/etc/passwd` и его группы из `/etc/group`; это чисто справочный вывод и он
-/// не требует, чтобы пользователь был текущим. Формат повторяет coreutils
-/// (`uid=1000(oleg) gid=1000(oleg) groups=…`), чтобы привычные скрипты/глаза
-/// не удивлялись.
+const ID_OPTIONS: &[OptSpec] = &[
+    getopt::short('u'),
+    getopt::short('g'),
+    getopt::short('G'),
+    getopt::short('n'),
+];
+
+/// `id [-u|-g|-G] [-n] [user]`: идентичность сессии или запись `/etc/passwd`.
 pub(super) fn cmd_id(_ctx: &mut ShellCtx, args: &[&str]) {
-    if args.len() > 1 {
-        shell_println("id: usage: id [user]");
+    let mut selectors: Vec<char> = Vec::with_capacity(3);
+    let mut names = false;
+    let mut user_arg: Option<&str> = None;
+    let parsed = match getopt::parse(args, ID_OPTIONS) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            shell_println(&alloc::format!("id: {}", e));
+            shell_println("id: usage: id [-u|-g|-G] [-n] [user]");
+            return;
+        }
+    };
+    for item in parsed {
+        match item {
+            GetoptItem::Opt { spec, .. } => match spec.short {
+                Some(ch @ ('u' | 'g' | 'G')) => {
+                    if !selectors.contains(&ch) {
+                        selectors.push(ch);
+                    }
+                }
+                Some('n') => names = true,
+                _ => {}
+            },
+            GetoptItem::Operand(name) => {
+                if user_arg.is_none() {
+                    user_arg = Some(name);
+                } else {
+                    shell_println("id: too many operands");
+                    shell_println("id: usage: id [-u|-g|-G] [-n] [user]");
+                    return;
+                }
+            }
+        }
+    }
+    if names && selectors.is_empty() {
+        shell_println("id: -n requires -u, -g or -G");
+        shell_println("id: usage: id [-u|-g|-G] [-n] [user]");
         return;
     }
-    if let Some(name) = args.first() {
-        let Some(user) = identity::lookup_user(name) else {
-            shell_println(&alloc::format!("id: '{}': no such user", name));
-            return;
-        };
-        let groups = identity::display_groups_for_user(name).unwrap_or_else(|| {
-            let mut v = alloc::vec::Vec::new();
-            v.push(user.gid);
-            v
-        });
+
+    // Идентичность либо запрошенного пользователя, либо сессии.
+    let (uid, gid, groups) = match user_arg {
+        Some(name) => {
+            let Some(user) = identity::lookup_user(name) else {
+                shell_println(&alloc::format!("id: '{}': no such user", name));
+                return;
+            };
+            let groups = identity::display_groups_for_user(name).unwrap_or_else(|| {
+                let mut v = alloc::vec::Vec::new();
+                v.push(user.gid);
+                v
+            });
+            (user.uid, user.gid, groups)
+        }
+        None => {
+            // Для селекторов `-u`/`-g` — effective id, как `id(1)` coreutils;
+            let creds = identity::current();
+            (creds.euid, creds.egid, identity::session_groups())
+        }
+    };
+
+    if !selectors.is_empty() {
+        for selector in selectors {
+            let line = match selector {
+                'u' => {
+                    if names {
+                        identity::user_label(uid)
+                    } else {
+                        alloc::format!("{}", uid)
+                    }
+                }
+                'g' => {
+                    if names {
+                        identity::group_label(gid)
+                    } else {
+                        alloc::format!("{}", gid)
+                    }
+                }
+                // `-G`: все группы через пробел, как coreutils.
+                _ => {
+                    let mut out = String::new();
+                    for (i, gid) in groups.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(&if names {
+                            identity::group_label(*gid)
+                        } else {
+                            alloc::format!("{}", gid)
+                        });
+                    }
+                    out
+                }
+            };
+            shell_println(&line);
+        }
+        return;
+    }
+
+    // Формат по умолчанию: для пользователя — одна справочная строка;
+    if user_arg.is_some() {
         shell_println(&alloc::format!(
             "uid={}({}) gid={}({}) groups={}",
-            user.uid,
-            user.name,
-            user.gid,
-            identity::group_label(user.gid),
+            uid,
+            identity::user_label(uid),
+            gid,
+            identity::group_label(gid),
             identity::format_gids(&groups)
         ));
         return;
     }
     let creds = identity::current();
-    let groups = identity::session_groups();
     let mut line = alloc::format!(
         "uid={}({}) gid={}({})",
         creds.uid,
@@ -683,13 +714,36 @@ pub(super) fn cmd_id(_ctx: &mut ShellCtx, args: &[&str]) {
     shell_println(&line);
 }
 
-/// `groups [user]`: имена групп сессии (или пользователя из `/etc/group`).
+/// Опции `groups`: своих флагов нет, но `--` и отказ на `-x` — часть
+/// getopt-контракта (иначе `groups -x` выглядел бы как имя пользователя).
+const GROUPS_OPTIONS: &[OptSpec] = &[];
+
+/// `groups [--] [user]`: имена групп сессии (или пользователя из `/etc/group`).
 pub(super) fn cmd_groups(_ctx: &mut ShellCtx, args: &[&str]) {
-    if args.len() > 1 {
-        shell_println("groups: usage: groups [user]");
-        return;
+    let mut user_arg: Option<&str> = None;
+    let parsed = match getopt::parse(args, GROUPS_OPTIONS) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            shell_println(&alloc::format!("groups: {}", e));
+            shell_println("groups: usage: groups [user]");
+            return;
+        }
+    };
+    for item in parsed {
+        match item {
+            GetoptItem::Operand(name) => {
+                if user_arg.is_none() {
+                    user_arg = Some(name);
+                } else {
+                    shell_println("groups: too many operands");
+                    shell_println("groups: usage: groups [user]");
+                    return;
+                }
+            }
+            GetoptItem::Opt { .. } => {}
+        }
     }
-    let gids = match args.first() {
+    let gids = match user_arg {
         Some(name) => match identity::display_groups_for_user(name) {
             Some(gids) => gids,
             None => {
@@ -717,17 +771,6 @@ pub(super) fn cmd_groups(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `su [-p] [user]`: сменить сессионную идентичность shell.
-///
-/// Пароль требуется там, где он что-то доказывает: из **не-root** сессии
-/// (`su` без аргумента — возврат к root, `su <user>` — переход под другим
-/// именем). Root-сессия понижается без пароля, как `su` из root в Linux, а
-/// `-p` заставляет спросить пароль и там — это единственный способ проверить
-/// сохранённый хэш с консоли. Закрытая запись (`!`/`*`, как `oleg` на свежем
-/// диске) не пускает никого: fail-closed, пока root-сессия не задаст пароль
-/// через `passwd`.
-///
-/// Shell-встроенные команды по-прежнему исполняются kernel-кодом; меняется
-/// идентичность процессов, которые запускает `lxrun`.
 pub(super) fn cmd_su(_ctx: &mut ShellCtx, args: &[&str]) {
     let Some((target, require_password)) = parse_identity_args("su", args, true) else {
         return;
@@ -736,11 +779,6 @@ pub(super) fn cmd_su(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `login [-p] <user>`: установить сессионную идентичность пользователя.
-///
-/// В отличие от `su` (переключение) цель обязательна. Аутентификация — та же,
-/// что у `su`: из не-root сессии спрашивается пароль цели, `-p` спрашивает его
-/// и из root-сессии. `root` аутентифицируется своим паролем из `/etc/shadow`;
-/// пока он закрыт (`*`), `login root` из не-root невозможен.
 pub(super) fn cmd_login(_ctx: &mut ShellCtx, args: &[&str]) {
     let Some((target, require_password)) = parse_identity_args("login", args, false) else {
         return;
@@ -749,10 +787,6 @@ pub(super) fn cmd_login(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `whoami`: имя пользователя по **effective** uid из `/etc/passwd`.
-///
-/// Это ровно то, с чем `lxrun` запускает программы: сессионная идентичность
-/// (`su`/`login`/`/etc/pagh-session`). Если записи нет — печатается число,
-/// как `id`, а не выдуманное имя.
 pub(super) fn cmd_whoami(_ctx: &mut ShellCtx, args: &[&str]) {
     if !args.is_empty() {
         shell_println("whoami: usage: whoami");
@@ -763,10 +797,7 @@ pub(super) fn cmd_whoami(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Разбор аргументов `su`/`login`: `[-p|--password] <user>`.
-///
 /// `default_root` — `su` без цели переключает на root; `login` цель обязан
-/// назвать. `None` — сообщение об ошибке уже напечатано (вызывающий
-/// возвращается молча).
 fn parse_identity_args<'a>(
     command: &str,
     args: &'a [&'a str],
@@ -807,15 +838,6 @@ fn print_identity_usage(command: &str, default_root: bool) {
 }
 
 /// Общая часть `su`/`login`: доказать право (если нужно), построить
-/// идентичность цели и поставить её сессии.
-///
-/// Пароль спрашивается, когда сессия не root (иначе смена была бы эскалацией
-/// без аутентификации) или когда `require_password` выставлен явно (`-p`).
-/// Root-сессия понижается без пароля — как `su` из root в Linux.
-///
-/// Возвращает `None`, если переключение не состоялось (сообщение уже
-/// напечатано). Отдельная функция, чтобы `su` и `login` не расходились в
-/// правилах: обе идут через [`identity::login_creds`].
 fn switch_session(command: &str, target: &str, require_password: bool) -> Option<Creds> {
     let current = identity::current();
     let to_root = target == "root" || target == "0";
@@ -903,11 +925,6 @@ fn switch_session(command: &str, target: &str, require_password: bool) -> Option
 }
 
 /// Спросить пароль и проверить его против `/etc/shadow` (fail-closed).
-///
-/// Отсутствие записи, закрытый хэш (`!`/`*`), отсутствие клавиатуры и неверный
-/// пароль одинаково возвращают `false`: «не смогли проверить» не должно
-/// превращаться в «пустить». Сообщение печатается здесь, чтобы `su`/`login`
-/// не дублировали формулировки.
 fn authenticate(command: &str, user: &str) -> bool {
     if identity::lookup_user(user).is_none() {
         shell_println(&format!(
@@ -935,15 +952,7 @@ fn authenticate(command: &str, user: &str) -> bool {
 }
 
 /// `passwd [user]`: сменить пароль записи `/etc/shadow`.
-///
-/// root-сессия меняет пароль любой записи без старого пароля (как root в
-/// Linux). Не-root сессия может менять **только свой** пароль и доказывает
 /// владение: если хэш уже задан — вводится текущий пароль. Закрытая (`!`/`*`)
-/// запись — это «первый пароль» учётки (доказывать нечего), но root при этом
-/// остаётся закрытым: задать ему пароль может только root-сессия, поэтому
-/// `su root` из не-root по-прежнему невозможен.
-///
-/// Пароль читается с клавиатуры без эха и не попадает ни в history, ни в
 /// вывод. Пустой пароль отвергается: `passwd` не должен молча открыть учётку.
 pub(super) fn cmd_passwd(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() > 1 {
@@ -1013,12 +1022,7 @@ pub(super) fn cmd_passwd(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Прочитать строку с клавиатуры **без эха** (пароль).
-///
 /// `None` — нет клавиатуры (headless-прогон не должен висеть на промпте) или
-/// Ctrl+C/Esc. Введённое не печатается и не попадает в history: эхо выключено
-/// на уровне этого цикла, а строка живёт только в стеке. Backspace правит
-/// накопленный текст. В idle цикл уходит в `halt` с включёнными прерываниями
-/// (как основной цикл shell), поэтому не жжёт CPU и не спит вечно.
 fn read_secret(prompt: &str) -> Option<String> {
     if !crate::drivers::any_keyboard() {
         shell_println("no keyboard detected; cannot read a password");
@@ -1041,9 +1045,7 @@ fn read_secret(prompt: &str) -> Option<String> {
             }
             Some(super::keys::KeyEvent::Ctrl('c')) | Some(super::keys::KeyEvent::Escape) => {
                 // Защёлку ^C, которую ставит декодер, гасим: она предназначена
-                // для ожидания foreground-ребёнка `lxrun`, и оставлять её
-                // взведённой значило бы мгновенно завершить следующую программу.
-                super::keys::CTRL_C_LATCH.store(false, core::sync::atomic::Ordering::Relaxed);
+                let _ = super::keys::take_ctrl_c_latch();
                 crate::kprintln!();
                 crate::fb_println!();
                 return None;
@@ -1053,9 +1055,6 @@ fn read_secret(prompt: &str) -> Option<String> {
             }
             Some(super::keys::KeyEvent::Char(c)) => {
                 // Верхняя граница — в байтах (`shadow::PASSWORD_MAX`), поэтому
-                // проверяем длину будущей строки, а не число символов: иначе
-                // многобайтный символ на пределе дал бы «пароль слишком
-                // длинный» уже после двух одинаковых вводов.
                 if line.len() + c.len_utf8() <= super::shadow::PASSWORD_MAX {
                     line.push(c);
                 }
@@ -1068,8 +1067,6 @@ fn read_secret(prompt: &str) -> Option<String> {
 /// `exec`: запустить встроенный тестовый пользовательский процесс.
 pub(super) fn cmd_exec(_ctx: &mut ShellCtx, _args: &[&str]) {
     // create_user_process программирует TSS RSP0 и ненадолго переключает CR3;
-    // запускать с выключенными прерываниями, чтобы окно CR3 не вытеснилось
-    // на этом прерываемом потоке shell.
     let result =
         crate::arch::cpu::without_interrupts(crate::task::process::spawn_test_user_process);
     match result {
@@ -1133,13 +1130,6 @@ pub(super) fn cmd_ping(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `nc <ip> <port> [text]` (R15.2, R15.3): открыть TCP-соединение с endpoint и
-/// отзеркалить данные.
-///
-/// Упрощение v1 (задокументировано): shell построчный, поэтому вместо полностью
-/// интерактивной сессии команда соединяется, посылает одну строку (хвостовые
-/// `text`-аргументы или тестовую строку по умолчанию), собирает отзеркаленные
-/// байты в коротком ограниченном окне poll, печатает их и закрывается. Это
-/// проверяет гостевой TCP-клиент против echo-сервера.
 pub(super) fn cmd_nc(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("usage: nc <ip> <port> [text]");
@@ -1194,14 +1184,7 @@ pub(super) fn cmd_nc(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `selftest [passes]`: запустить набор self-test ядра (вывод в serial).
-///
-/// Каждая зарегистрированная процедура должна быть неразрушающей
-/// (восстанавливает свободные счётчики PMM, heap, состояние прерываний, VFS, …).
-/// `passes >= 2` превращает это утверждение в измеримое: ВТОРОЙ проход той же
 /// загрузки должен сообщить то же число процедур, ноль упавших проверок и ту же
-/// дельту `[selftest] PMM hygiene`, что и первый — процедура, удерживающая
-/// кадры, VFS-узлы или heap, заставит проходы разойтись, и именно так стенд был
-/// найден неидемпотентным (одна ELF-fuzz процедура когда-то съедала весь пул PMM).
 pub(super) fn cmd_selftest(_ctx: &mut ShellCtx, args: &[&str]) {
     let passes = args
         .first()
@@ -1222,17 +1205,9 @@ pub(super) fn cmd_selftest(_ctx: &mut ShellCtx, args: &[&str]) {
     }
     if passes > 1 {
         // Вердикт идемпотентности в ОДНОЙ строке: поздний проход не должен
-        // сообщить больше падений, чем первый (и другое число процедур).
-        // Процедура, удерживающая состояние — прежде всего кадры, — заставит
-        // проходы разойтись здесь, а строки `[selftest] PMM hygiene` выше
-        // показывают, в какую сторону двинулся пул. E2E ищет этот маркер.
         let (n0, f0, s0, d0) = results[0];
         let (nl, fl, sl, dl) = *results.last().expect("at least one pass");
         // Расхождение = любой проход сообщает больше падений или пропусков, чем
-        // первый, другое число процедур или БОЛЬШУЮ дельту кадров, чем первый.
-        // Постоянный остаток на проход (фиксированная warm-up аллокация, которая
-        // стабилизируется) — не расхождение; растущий — ровно то удержание,
-        // которое проверяется.
         let diverged = results
             .iter()
             .any(|(n, f, sk, d)| *n != n0 || *f > f0 || *sk > s0 || *d > d0);
@@ -1254,16 +1229,6 @@ pub(super) fn cmd_selftest(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `fscrash` demo: показать replay журнала + персистентность на реальном диске
-/// end-to-end.
-///
-/// Пишет `/mnt/crashtest.txt` известным содержимым через журналируемый путь
-/// записи, затем перемонтирует ext2 с того же блочного устройства — это
-/// запускает `journal.recover()` — и читает файл обратно, утверждая, что
-/// закоммиченная запись выжила. Печатает PASS/FAIL.
-///
-/// Настоящий power-cut посреди записи нельзя внедрить на живом железе;
-/// RAM-mock property-тесты P10/P11 покрывают атомарность краша. Эта команда
-/// показывает путь mount + recover + persist end-to-end на реальном устройстве.
 fn fscrash_demo() {
     use crate::fs::ext2::Ext2Fs;
 
@@ -1306,7 +1271,6 @@ fn fscrash_demo() {
     shell_println("fscrash: wrote /mnt/crashtest.txt (committed via journal)");
 
     // 2. Принудительно перемонтировать заново; это запускает journal recover()
-    //    до построения корня, имитируя путь монтирования после краша.
     shell_println("fscrash: remounting (triggers journal recover)...");
     let root2 = match Ext2Fs::mount(blk) {
         Ok(r) => r,
@@ -1346,14 +1310,12 @@ fn fscrash_demo() {
 }
 
 /// Скопировать все байты из `src` в `dst` чанками, ограничив суммарный объём,
-/// чтобы бесконечное устройство не крутилось вечно. Возвращает число скопированных байт.
 fn copy_bytes(
     src: &alloc::sync::Arc<dyn crate::vfs::VfsNode>,
     dst: &alloc::sync::Arc<dyn crate::vfs::VfsNode>,
 ) -> Result<u64, crate::vfs::VfsError> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
     // `cp` заменяет назначение: копирование более короткого файла поверх длинного
-    // раньше оставляло старый хвост. Сначала truncate, как `O_TRUNC`.
     dst.truncate(0)?;
     let mut buf = [0u8; 512];
     let mut offset: u64 = 0;
@@ -1373,7 +1335,6 @@ fn copy_bytes(
 }
 
 /// `cp <src> <dst>`: скопировать файл. Если `dst` — существующий каталог,
-/// исходный файл копируется в него под своим именем.
 pub(super) fn cmd_cp(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("cp: usage: cp <src> <dst>");
@@ -1395,7 +1356,6 @@ pub(super) fn cmd_cp(_ctx: &mut ShellCtx, args: &[&str]) {
     }
 
     // Разрешить назначение: в каталог (сохранить leaf-имя источника) или в явный
-    // путь файла (создать в родителе при необходимости).
     let dst_node = match crate::vfs::lookup_path(&dst) {
         Ok(node) if node.is_directory() => {
             let leaf = match split_path(&src) {
@@ -1513,14 +1473,7 @@ pub(super) fn cmd_stat(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `chmod <octal-mode> <path>…`: сменить биты прав.
-///
-/// Это те же девять бит прав плюс setuid/setgid/sticky, которые принимает
 /// `chmod(2)` (контракт `set_mode` VFS), поэтому восьмеричный аргумент
-/// проверяется против `0o7777` и ничего больше: режим с выставленными старшими
-/// битами — опечатка, а не просьба проставить file-type биты из userspace.
-/// ФС без on-disk метаданных (ramfs, `/dev`, `/proc`) отвечают `NotSupported`;
-/// команда сообщает это по пути, а не валит весь вызов, так что
-/// `chmod 600 /mnt/etc/hosts /tmp/x` всё равно исправит ext2-файл.
 pub(super) fn cmd_chmod(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("chmod: usage: chmod OCTAL-MODE PATH...");
@@ -1556,12 +1509,7 @@ pub(super) fn cmd_chmod(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `chown <uid>[:<gid>] <path>…`: сменить владельца и/или группу узла.
-///
-/// Спецификация в форме Linux: `1000:1000` ставит обоих, `1000` сохраняет
 /// группу, `:1000` сохраняет владельца. Принимаются только числовые id — в ядре
-/// нет базы пользователей для резолва имён, и ненастоящее имя должно падать, а не
-/// молча становиться uid 0. Как и [`cmd_chmod`], пути без on-disk метаданных
-/// отвечают `NotSupported` по пути, остальные пути всё равно пробуются.
 pub(super) fn cmd_chown(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("chown: usage: chown UID[:GID] PATH...");
@@ -1627,8 +1575,22 @@ pub(super) fn cmd_chown(_ctx: &mut ShellCtx, args: &[&str]) {
     }
 }
 
+/// `exit`: завершить терминальную сессию окна.
+pub(super) fn cmd_exit(_ctx: &mut ShellCtx, args: &[&str]) {
+    if !args.is_empty() {
+        shell_println("exit: usage: exit");
+        return;
+    }
+    let session = crate::drivers::session::current();
+    if session == crate::drivers::session_route::BOOT_SESSION {
+        shell_println("exit: this is the boot shell; close the terminal window instead");
+        return;
+    }
+    shell_println("logout");
+    crate::drivers::session::exit(session);
+}
+
 /// `sleep <seconds>`: заблокировать shell на заданное целое число секунд,
-/// засыпая между тиками таймера вместо busy-spin.
 pub(super) fn cmd_sleep(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         shell_println("sleep: usage: sleep <seconds>");
@@ -1640,25 +1602,52 @@ pub(super) fn cmd_sleep(_ctx: &mut ShellCtx, args: &[&str]) {
     }
 }
 
-/// `nano <path>`: запустить полноэкранный редактор nano+.
+/// Опции `nano`: единственная — существующая длинная `--settings`.
+const NANO_OPTIONS: &[OptSpec] = &[getopt::long("settings")];
+
+fn nano_usage() {
+    shell_println("nano: usage: nano [path] | nano --settings [show|reset|set <key> <value>]");
+}
+
+/// `nano [path]`, `nano --settings …`: полноэкранный редактор nano+.
 pub(super) fn cmd_nano(_ctx: &mut ShellCtx, args: &[&str]) {
-    if args.first() == Some(&"--settings") {
-        super::nano_config::command(&args[1..]);
+    let mut settings = false;
+    let mut operands: Vec<&str> = Vec::with_capacity(args.len());
+    let parsed = match getopt::parse(args, NANO_OPTIONS) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            shell_println(&alloc::format!("nano: {}", e));
+            nano_usage();
+            return;
+        }
+    };
+    for item in parsed {
+        match item {
+            GetoptItem::Opt { spec, .. } => {
+                if spec.long == Some("settings") {
+                    settings = true;
+                }
+            }
+            GetoptItem::Operand(operand) => operands.push(operand),
+        }
+    }
+    if settings {
+        super::nano_config::command(&operands);
         return;
     }
-    if args.is_empty() {
-        shell_println("usage: nano <path> | nano --settings [show|reset|set <key> <value>]");
+    if operands.is_empty() {
+        nano_usage();
         return;
     }
-    super::nano::run(args[0]);
+    if operands.len() > 1 {
+        shell_println("nano: only one file is supported");
+        nano_usage();
+        return;
+    }
+    super::nano::run(operands[0]);
 }
 
 /// `rust <path> [args...]`: запустить Linux ELF через слой совместимости.
-///
-/// Встроенный мини-Rust интерпретатор удалён: он разбирал и исполнял недоверенный
-/// `.rs`/`.pbc` прямо в ring 0, то есть парсер атакующего работал кодом ядра.
-/// Команда оставлена чистым алиасом `lxrun` для нативных Rust-userland бинарников
-/// (статических musl ELF); исходники и `.pbc`-пакеты отвергаются.
 pub(super) fn cmd_rust(ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         shell_println("usage: rust <static-elf> [args...]");
@@ -1703,8 +1692,6 @@ pub(super) fn cmd_lua(ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Найти установленный glibc CPython в /mnt/usr/bin (любое имя python3*),
-/// предпочитая самый конкретный/версионированный вход, чтобы алиас работал с
-/// тем, что поставил apt/provisioning (python3.13, 3.16, ...).
 fn find_python() -> Option<alloc::string::String> {
     let dir = crate::vfs::lookup_path("/mnt/usr/bin").ok()?;
     let entries = dir.readdir().ok()?;
@@ -1733,10 +1720,7 @@ pub(super) fn cmd_python(ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `settings`: интерактивная панель настройки терминала.
-///
 /// Намеренно модальная — владеет клавиатурой, пока пользователь не выйдет,
-/// потому что каждое нажатие там означает «поменяй и покажи», которое
-/// построчный редактор shell иначе проглотил бы. `paint` придерживается того же подхода.
 pub(super) fn cmd_settings(_ctx: &mut ShellCtx, _args: &[&str]) {
     crate::kprintln!("settings: theme/wallpaper/status/caret");
     crate::kprintln!("settings keys: arrows or hjkl, t=theme w=wallpaper r=reset q=quit");
@@ -1796,9 +1780,6 @@ pub(super) fn cmd_wallpaper(_ctx: &mut ShellCtx, args: &[&str]) {
             Some(w) => {
                 theme::with(|s| s.wallpaper = w);
                 // `repaint` заново выдаёт сетку, а ручка opaque/transparent
-                // консоли решает, штампует ли эта выдача её фон поверх картинки.
-                // Без `apply` ручка всё ещё говорит "opaque", и каждые обои были
-                // невидимы внутри текстовой сетки.
                 theme::apply();
                 theme::repaint();
                 shell_println(&format!("wallpaper: {}", w.name()));
@@ -1841,16 +1822,6 @@ pub(super) fn cmd_paint(_ctx: &mut ShellCtx, _args: &[&str]) {
 }
 
 /// `pkg <host> <path> [port]`: скачать `.deb` по HTTP и установить его файлы на
-/// смонтированную ext2 в `/mnt`.
-///
-/// Прогоняет полный конвейер Package_Fetcher -> Deb_Parser -> Tar_Reader ->
-/// Package_Installer: открыть TCP-соединение с `host:port` (порт по умолчанию 80),
-/// `GET` `.deb`, разобрать контейнер `ar`, распаковать `data.tar` (только gzip —
-/// `xz`/`zstd` Debian-пакеты отвергаются с внятным сообщением) и записать каждый
-/// безопасный regular file на ext2. Сеть должна быть поднята (см. `ifconfig`).
-///
-/// Пример:
-///   pkg 10.0.2.2 /pool/main/h/hello/hello-static_2.10.gz.deb
 pub(super) fn cmd_pkg(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("usage: pkg <host> <path> [port]");
@@ -1941,23 +1912,11 @@ pub(super) fn cmd_pkg(_ctx: &mut ShellCtx, args: &[&str]) {
             shell_println("pkg: done. Run an installed binary with: lxrun /mnt/<path>");
         }
         // `Display` называет отвергнутый путь и причину; installer уже выдал
-        // структурированную диагностику.
         Err(e) => shell_println(&alloc::format!("pkg: install failed: {}", e)),
     }
 }
 
-/// `lxrun <path> [args...]`: запустить установленный статически слинкованный
-/// Linux-бинарник как ring-3 `Compat_Process`.
-///
-/// Читает ELF по `path` из ext2, загружает через Linux ELF loader, строит
-/// начальный стек System V с переданными аргументами и ставит в очередь
-/// планировщика. Поддерживаются только статические `ET_EXEC` / static-PIE
-/// `ET_DYN` (динамически слинкованные отвергаются). Как и `exec`, запускается с
-/// выключенными прерываниями на время короткого переключения CR3, которое
-/// делают загрузчик/маппер стека.
-/// `warn` включает зеркалирование строк лога ядра `[WARN]` на
-/// framebuffer-консоль. Serial всегда получает каждую строку; это управляет
-/// только экранным спамом, который ломал полноэкранные TUI.
+/// `warn <on|off>`: зеркалирование строк лога ядра `[WARN]` на
 pub(super) fn cmd_warn(_ctx: &mut ShellCtx, args: &[&str]) {
     match args.first().copied() {
         Some("on") => {
@@ -1983,70 +1942,68 @@ pub(super) fn cmd_warn(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Дождаться foreground-задания, превращая ^C/^Z в SIGINT/SIGTSTP.
-///
-/// Возвращается, когда программа выходит или останавливается. Остановленная
-/// программа записывается в таблицу заданий shell; `fg`/`bg` возобновляют её
-/// позже.
-///
-/// Терминал принадлежит заданию на всё время: `pgid` — foreground process group
-/// терминала (`drivers::tty`), так что ^C/^Z доставляются ИМЕННО этой группе, а
-/// не только pid, которого ждёт shell, и shell забирает терминал обратно на
-/// каждом пути выхода (exit, stop). Это и делает остановку много-процессного
-/// foreground-задания (процесс, сделавший fork) единой.
 fn foreground_wait(pid: u64, pgid: u64, command: &str) {
     use crate::arch::x86_64::linux::signal::send_signal_to_pgid_all;
     use crate::arch::x86_64::linux::signal_frame::{SIGINT, SIGTSTP};
-    use core::sync::atomic::Ordering;
 
-    crate::shell::keys::CTRL_C_LATCH.store(false, Ordering::Relaxed);
-    crate::shell::keys::CTRL_Z_LATCH.store(false, Ordering::Relaxed);
-    crate::drivers::ps2_kbd::CTRL_C.store(false, Ordering::Relaxed);
-    crate::drivers::ps2_kbd::CTRL_Z.store(false, Ordering::Relaxed);
-    crate::drivers::ps2_kbd::FG_PID.store(pid, Ordering::Relaxed);
+    // Всё состояние — ЭТОЙ консольной сессии: её foreground-группа, её защёлки,
+    let session = crate::drivers::session::current();
+    crate::shell::keys::clear_ctrl_latches();
+    crate::drivers::ps2_kbd::set_ctrl_c(session, false);
+    crate::drivers::ps2_kbd::set_ctrl_z(session, false);
+    crate::drivers::ps2_kbd::set_fg_pid(session, pid);
     // Задание владеет терминалом, пока выполняется (также ставится `lxrun`
-    // внутри критической секции spawn; `fg` ставит его здесь перед возобновлением).
-    crate::drivers::tty::set_foreground_pgid(pgid);
+    crate::drivers::tty::set_foreground_pgid_for(session, pgid);
     let mut parked = false;
     while crate::task::compat::compat_exists(pid) && !parked {
-        let stopped = crate::shell::keys::CTRL_Z_LATCH.swap(false, Ordering::Relaxed)
-            | crate::drivers::ps2_kbd::CTRL_Z.swap(false, Ordering::Relaxed);
+        // Клавиатура, которую держит клиент окна, адресована ОКНУ, а не этой
+        let foreign_keys = crate::drivers::vtinput::client_active()
+            && session == crate::drivers::session_route::BOOT_SESSION;
+        if foreign_keys {
+            let _ = crate::shell::keys::take_ctrl_c_latch();
+            let _ = crate::shell::keys::take_ctrl_z_latch();
+            let _ = crate::drivers::ps2_kbd::take_ctrl_c(session);
+            let _ = crate::drivers::ps2_kbd::take_ctrl_z(session);
+            crate::task::scheduler::yield_current();
+            continue;
+        }
+        let stopped =
+            crate::shell::keys::take_ctrl_z_latch() | crate::drivers::ps2_kbd::take_ctrl_z(session);
         if stopped {
             // Остановить foreground-группу ТЕРМИНАЛА. Записанный pid — лишь
-            // собственный waiter shell: задание, сделавшее fork, имеет несколько
-            // thread groups, и все они должны встать, а не только лидер.
-            let target = crate::drivers::tty::foreground_pgid();
+            let target = crate::drivers::tty::foreground_pgid_for(session);
             match send_signal_to_pgid_all(target, SIGTSTP) {
                 Ok(()) => {
                     shell_println("^Z");
+                    // `^Z` мог быть набран уже после того, как сигнал от
                     crate::shell::jobs::record(pid, pgid, String::from(command), true);
                     parked = true;
                 }
                 Err(_) => shell_println("^Z: no live foreground job"),
             }
         }
-        let pressed = crate::shell::keys::CTRL_C_LATCH.swap(false, Ordering::Relaxed)
-            | crate::drivers::ps2_kbd::CTRL_C.swap(false, Ordering::Relaxed);
+        let pressed =
+            crate::shell::keys::take_ctrl_c_latch() | crate::drivers::ps2_kbd::take_ctrl_c(session);
         if pressed {
             // ^C — тоже сигнал терминала: SIGINT идёт foreground-группе.
             shell_println("^C");
-            if send_signal_to_pgid_all(crate::drivers::tty::foreground_pgid(), SIGINT).is_err() {
+            if send_signal_to_pgid_all(crate::drivers::tty::foreground_pgid_for(session), SIGINT)
+                .is_err()
+            {
                 let _ = crate::arch::x86_64::linux::signal::send_signal(pid, SIGINT);
             }
         }
         crate::task::scheduler::yield_current();
     }
-    crate::drivers::ps2_kbd::FG_PID.store(0, Ordering::Relaxed);
+    crate::drivers::ps2_kbd::set_fg_pid(session, 0);
     // Задание закончило с экраном: продолжить shell ниже его последней строки,
-    // а не затирать её (VT знает, где кончился его курсор, консоль — нет).
     crate::drivers::vt::cursor_to_console();
     if !parked {
         // Задание вышло: забыть его. Припаркованное задание остаётся в таблице
-        // для `jobs`/`fg`/`bg`.
         crate::shell::jobs::remove(pid);
     }
     // Вернуть терминал shell. Остановленное задание возобновляет `fg`,
-    // который заново вооружает его группу перед SIGCONT.
-    crate::drivers::tty::restore_shell_foreground();
+    crate::drivers::tty::restore_shell_foreground_for(session);
 }
 
 /// `jobs`: перечислить запомненные задания.
@@ -2070,13 +2027,12 @@ pub(super) fn cmd_jobs(_ctx: &mut ShellCtx, _args: &[&str]) {
 
 /// `bg`: возобновить самое свежее остановленное задание в фоне.
 pub(super) fn cmd_bg(_ctx: &mut ShellCtx, _args: &[&str]) {
+    // Таблица заданий и терминал — текущей консольной сессии.
     let Some((pid, pgid, command)) = crate::shell::jobs::last() else {
         shell_println("bg: no jobs");
         return;
     };
     // Возобновляются все thread groups задания (групповая остановка — на thread
-    // group), а терминал остаётся у shell — это и значит «фон»: следующее чтение
-    // терминала заданием снова остановит его через SIGTTIN.
     let _ = crate::arch::x86_64::linux::signal::send_signal_to_pgid_all(
         pgid,
         crate::arch::x86_64::linux::signal_frame::SIGCONT,
@@ -2092,9 +2048,8 @@ pub(super) fn cmd_fg(_ctx: &mut ShellCtx, _args: &[&str]) {
         return;
     };
     // Отдать терминал заданию ДО его возобновления: задание, пишущее сразу после
-    // SIGCONT, не должно быть остановлено как «фоновое» (оно снова foreground) —
-    // порядок и делает `fg` надёжным.
-    crate::drivers::tty::set_foreground_pgid(pgid);
+    let session = crate::drivers::session::current();
+    crate::drivers::tty::set_foreground_pgid_for(session, pgid);
     let _ = crate::arch::x86_64::linux::signal::send_signal_to_pgid_all(
         pgid,
         crate::arch::x86_64::linux::signal_frame::SIGCONT,
@@ -2104,22 +2059,12 @@ pub(super) fn cmd_fg(_ctx: &mut ShellCtx, _args: &[&str]) {
     foreground_wait(pid, pgid, &command);
 }
 
-pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
-    if args.is_empty() {
-        shell_println("usage: lxrun <path> [args...]");
-        return;
-    }
-    let path = resolve_arg(args[0]);
-    // argv[0] — имя программы как набрано; остальные токены следуют.
-    let argv: alloc::vec::Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
-
-    // Убедиться, что VT-эмулятор существует, чтобы ANSI-вывод nvim рендерился
-    // правильно. Он создаётся один раз и затем живёт: консоль и VT делят один
-    // framebuffer, а переинициализация на каждый запуск стирала экран и оставляла
-    // курсор shell позади (промпт уезжал вниз на каждом запуске).
-    crate::drivers::vt::ensure();
-    let env: [&[u8]; 12] = [
+/// Окружение, с которым `lxrun` запускает Linux-программу.
+fn lxrun_env() -> [&'static [u8]; 13] {
+    [
         b"TERM=xterm",
+        // Terminfo-база Debian (`ncurses-base`) живёт под /mnt, а ncurses ищет
+        b"TERMINFO=/mnt/usr/share/terminfo",
         b"PYTHON_BASIC_REPL=1",
         b"PATH=/mnt/usr/bin",
         b"LD_LIBRARY_PATH=/mnt/usr/lib/x86_64-linux-gnu:/mnt/usr/lib:/mnt/usr/lib64:/mnt/lib64",
@@ -2128,29 +2073,112 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
         b"RUSTUP_HOME=/mnt/usr/lib/rustlib",
         b"HOME=/mnt/home/user",
         // Git находит remote-хелперы (git-remote-https) через GIT_EXEC_PATH;
-        // без этого вкомпилированный префикс /usr/lib/git-core всё равно
-        // разрешался бы через маппинг /mnt, но явное значение держит поиск на
-        // ext2-дереве, даже когда cwd другой.
         b"GIT_EXEC_PATH=/mnt/usr/lib/git-core",
         b"GIT_TEMPLATE_DIR=/mnt/usr/share/git-core/templates",
         b"GIT_TRACE=1",
         // Nvim не может создать ~/.local/state/nvim/log; заглушить спам
-        // "failed to open $NVIM_LOG_FILE" в stderr, направив его в /dev/null.
         b"NVIM_LOG_FILE=/dev/null",
-    ];
+    ]
+}
+
+/// Значение `PATH` из окружения запуска, если оно задано.
+fn env_path(env: &[&'static [u8]]) -> Option<&'static str> {
+    for entry in env {
+        if let Some(value) = entry.strip_prefix(b"PATH=") {
+            return core::str::from_utf8(value).ok();
+        }
+    }
+    None
+}
+
+/// Каталоги, по которым `lxrun` ищет голое имя программы.
+/// shell-fallback в диспетчере — обязаны считать список этой функцией, чтобы
+fn lxrun_search_dirs() -> Vec<&'static str> {
+    let env = lxrun_env();
+    super::lxpath::search_dirs(env_path(&env))
+}
+
+/// Проверить, что `path` — не каталог и начинается с ELF64-заголовка Linux
+/// должен тянуть в память весь образ (несколько МиБ), который всё равно
+fn is_linux_elf(path: &str) -> bool {
+    let Ok(node) = crate::vfs::lookup_path_walk(path, true) else {
+        return false;
+    };
+    if node.is_directory() {
+        return false;
+    }
+    let mut header = [0u8; crate::vfs::elf_classify::HEADER_LEN];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match node.read(filled as u64, &mut header[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return false,
+        }
+    }
+    crate::vfs::elf_classify::looks_like_linux_elf(&header[..filled])
+}
+
+/// Найти Linux ELF по голому имени в каталогах `dirs` — поиск по PATH в
+pub(super) fn find_path_program(name: &str, dirs: &[&str]) -> Option<String> {
+    for candidate in super::lxpath::candidates(name, dirs) {
+        let abs = resolve_arg(&candidate);
+        if is_linux_elf(&abs) {
+            return Some(abs);
+        }
+        if abs != "/mnt" && !abs.starts_with("/mnt/") {
+            let mapped = alloc::format!("/mnt{}", abs);
+            if is_linux_elf(&mapped) {
+                return Some(mapped);
+            }
+        }
+    }
+    None
+}
+
+/// `lxrun [path|program] [args...]`: запустить Linux-бинарник как ring-3
+pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
+    if args.is_empty() {
+        shell_println("usage: lxrun [path|program] [args...]");
+        shell_println("  path     absolute/relative path to a Linux ELF, as before");
+        shell_println(&alloc::format!(
+            "  program  bare name searched in PATH (default {})",
+            super::lxpath::DEFAULT_PATH
+        ));
+        return;
+    }
+    let name = args[0];
+    let path = if super::lxpath::is_bare_name(name) {
+        let dirs = lxrun_search_dirs();
+        match find_path_program(name, &dirs) {
+            Some(path) => path,
+            None => {
+                shell_println(&alloc::format!(
+                    "lxrun: {}: not found in PATH (searched: {})",
+                    name,
+                    super::lxpath::display_dirs(&dirs)
+                ));
+                return;
+            }
+        }
+    } else {
+        // Путь (абсолютный/относительный) — прежнее поведение, без PATH-поиска.
+        resolve_arg(name)
+    };
+    run_lxrun(&path, args);
+}
+
+/// Общий запуск Linux-программы для `lxrun` и shell-fallback'а диспетчера.
+pub(super) fn run_lxrun(path: &str, args: &[&str]) {
+    // argv[0] — имя программы как набрано; остальные токены следуют.
+    let argv: alloc::vec::Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+
+    // Убедиться, что VT-эмулятор существует, чтобы ANSI-вывод nvim рендерился
+    crate::drivers::vt::ensure();
+    let env = lxrun_env();
     // Спавнить И опубликовать терминальное состояние ребёнка внутри ОДНОЙ
-    // секции `without_interrupts`. Ребёнок становится runnable сразу, как
-    // возвращаются прерывания, так что всё, что shell делает после, гонится с ним:
-    //   * поздняя пометка задания / установка foreground pgid оставила бы окно,
-    //     в котором новый процесс «фоновый» относительно shell — его read там
-    //     был бы отвергнут, а write остановлен;
-    //   * поздняя печать баннера и выравнивание курсора VT позволили бы быстрой
-    //     программе написать первую строку на позиции курсора ПРОШЛОГО задания,
-    //     так что её вывод лёг бы на строку промпта shell.
-    // Оба лечатся выполнением всей передачи до того, как ребёнок сможет
-    // исполниться. Вывод консоли здесь безопасен при замаскированных
     // прерываниях: он берёт локи framebuffer/serial, ни один не берётся дважды и
-    // ни один не блокирует.
+    let session = crate::drivers::session::current();
     let result = crate::arch::cpu::without_interrupts(|| {
         let r = crate::task::process::run_linux_binary_as(
             crate::shell::identity::current(),
@@ -2159,13 +2187,14 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
             &env,
         );
         if let Ok(pid) = r {
+            // Консоль ребёнка — консоль сессии, из которой его запустили:
+            crate::drivers::session::bind(pid, session);
             let child_pgid = crate::task::compat::pgid_of(pid).unwrap_or(pid);
             crate::task::compat::mark_tty_job(pid);
-            crate::drivers::tty::set_foreground_pgid(child_pgid);
+            // Терминал и вход этого задания — терминал СВОЕЙ сессии; ставим оба
+            crate::drivers::tty::set_foreground_pgid_for(session, child_pgid);
+            crate::drivers::ps2_kbd::set_fg_pid(session, pid);
             // Вывод задания идёт через VT, shell — через текстовую консоль: оба
-            // рисуют в один framebuffer, поэтому передать VT клетку, до которой
-            // дошла консоль. Без этого первая строка программы легла бы поверх
-            // строки "lxrun: started" выше.
             shell_println(&alloc::format!("lxrun: started Compat_Process pid {}", pid));
             crate::drivers::vt::cursor_from_console();
         }
@@ -2174,24 +2203,13 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
     match result {
         Ok(pid) => {
             // Ожидание foreground: процесс теперь владеет клавиатурой (его stdin
-            // читает поток PS/2 напрямую), поэтому немедленное возобновление
-            // промпта заставило бы shell красть каждое нажатие.
-            // Ctrl+C доставляет реальный SIGINT ребёнку (Phase-2 signals): защёлка
-            // отражает реальное намерение пользователя у клавиатуры, даже когда
-            // программа сама не декодирует модификаторы, а проверки EINTR в
-            // блокирующих ожиданиях будят ребёнка, чтобы сигнал доставился на
-            // следующем возврате из syscall. Программа, ставящая обработчик,
-            // может продолжать работу (каждый следующий ^C пересылает заново); без
-            // обработчика действие по умолчанию убивает её, завершая этот цикл.
-            // Ctrl+Z останавливает foreground-группу терминала (см.
-            // `foreground_wait`); shell забирает терминал обратно на выходе.
             let command = args.first().copied().unwrap_or("?").into();
             let child_pgid = crate::task::compat::pgid_of(pid).unwrap_or(pid);
             crate::shell::jobs::record(pid, child_pgid, command, false);
             foreground_wait(pid, child_pgid, args.first().copied().unwrap_or("?"));
         }
         Err(e) => {
-            crate::drivers::ps2_kbd::FG_PID.store(0, core::sync::atomic::Ordering::Relaxed);
+            crate::drivers::ps2_kbd::set_fg_pid(session, 0);
             let detail = match e {
                 crate::task::process::RunError::ArgsTooLarge => "argument list too large",
                 crate::task::process::RunError::NotFound => "file not found or unreadable",
@@ -2207,24 +2225,6 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `ppkg <subcommand> ...`: пакетный менеджер по именам.
-///
-/// В отличие от `pkg` (сырые host/path/port), `ppkg` работает по *имени пакета*
-/// против скачанного индекса репозитория, автоматически разрешая зависимости:
-///
-///   * `ppkg update`                  — скачать + разобрать индекс `Packages`.
-///   * `ppkg install <name> [name2…]` — разрешить зависимости и поставить каждый пакет.
-///   * `ppkg show <name>`             — напечатать метаданные пакета из индекса.
-///   * `ppkg list [substr]`           — перечислить (подходящие) имена доступных пакетов.
-///   * `ppkg setmirror <host> [base]` — направить apt на другое зеркало.
-///
-/// Транспорт: обычная dev-сборка pagh включает исходящий доступ к пакетам через
-/// дефолтную фичу `network_packages`. HTTPS шифруется, но остаётся
-/// неаутентифицированным, поэтому каждое обновление печатает предупреждение о
-/// доверии. Fail-closed ядро можно собрать с `--no-default-features`. `setmirror`
-/// принимает префикс схемы.
-///
-/// Индекс живёт только в RAM (64 MiB диска слишком мало для кэша), поэтому
-/// `ppkg update` надо повторять каждую загрузку до `install`/`show`/`list`.
 pub(super) fn cmd_apt(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         apt_usage();
@@ -2303,11 +2303,6 @@ fn cmd_apt_update() {
 }
 
 /// Parse the `ppkg install` progress flags.
-///
-/// `--quiet`/`-q` forces [`ProgressMode::Plain`] (no live UI at all);
-/// `--progress=ansi|cr|plain` picks a renderer explicitly; otherwise the mode is
-/// auto-detected from console capability ([`super::progress::auto_mode`]).
-/// Returns the names to install or `None` on a malformed flag.
 fn parse_install_args<'a>(
     args: &'a [&'a str],
 ) -> Option<(super::ppkg_progress::ProgressMode, Vec<&'a str>)> {
@@ -2342,7 +2337,6 @@ fn parse_install_args<'a>(
 }
 
 /// `ppkg install [--quiet] [--progress=ansi|cr|plain] <name> [name2 …]`: разрешить
-/// и установить каждый названный пакет, рисуя ход установки (DNF-style).
 fn cmd_apt_install(args: &[&str]) {
     let Some((mode, names)) = parse_install_args(args) else {
         shell_println(
@@ -2472,18 +2466,6 @@ fn cmd_apt_setmirror(args: &[&str]) {
 }
 
 /// `df`: ёмкость файловых систем из реестра монтирований VFS.
-///
-/// Заголовок и раскладка колонок следуют `df -k`; `1K-blocks` — это
-/// `blocks_total * block_size / 1024`. Синтетические ФС (`rootfs`, `devtmpfs`,
-/// `proc`) не имеют учёта ёмкости, поэтому их числовые колонки — `-`, а не
-/// выдуманный ноль. `ext2` сообщает реальные счётчики через `VfsNode::fs_stat`.
-/// `usb`: живое состояние xHCI-контроллера и что на каждом порту.
-///
-/// На реальной машине это первое, на что смотрят, когда USB-клавиатура не
-/// работает: порт с `ccs=false` при вставленном устройстве означает, что
-/// контроллер его не увидел (кабель, порт или устройство), а `ccs=true` без
-/// строки `HID device on port N` в логе означает, что перечисление (шаги в
-/// `drivers::xhci`) не прошло.
 pub(super) fn cmd_usb(_ctx: &mut ShellCtx, _args: &[&str]) {
     let summary = crate::drivers::xhci::summary();
     let (kb_reports, mouse_reports, unmapped) = crate::drivers::usb_hid::stats();
@@ -2513,9 +2495,6 @@ pub(super) fn cmd_usb(_ctx: &mut ShellCtx, _args: &[&str]) {
         unmapped
     ));
     // Восстановление endpoint: ненулевой счётчик сбросов — доказательство, что
-    // устройство прислало отчёт, не влезший в буфер, и драйвер восстановился,
-    // вместо того чтобы отключить ввод. `bad reports` считает отчёты короче, чем
-    // требует их layout (отброшены, логируются один раз на endpoint).
     shell_println(&alloc::format!(
         "usb: HID endpoint reset(s) {}, bad report(s) {}",
         summary.hid_recoveries,
@@ -2551,34 +2530,78 @@ pub(super) fn cmd_usb(_ctx: &mut ShellCtx, _args: &[&str]) {
 }
 
 /// `disk`: блочные устройства и осознанный путь к отформатированному `/mnt`.
-///
-/// Интерактивный мастер живёт в [`crate::shell::disk`]; это тонкий шим команды,
-/// так что REPL и мастер остаются независимыми.
 pub(super) fn cmd_disk(_ctx: &mut ShellCtx, args: &[&str]) {
     crate::shell::disk::cmd(args);
 }
 
+/// `mount …`: честная заглушка — операции в ядре ещё нет.
+pub(super) fn cmd_mount(_ctx: &mut ShellCtx, _args: &[&str]) {
+    shell_println("mount: not implemented: this kernel has no mount(2) yet (deferred to USB S1)");
+    shell_println("mount: use `disk list` / `disk mount <n>` for block devices");
+}
+
+/// `umount …`: та же заглушка, что [`cmd_mount`] — `umount2(2)` не реализован.
+pub(super) fn cmd_umount(_ctx: &mut ShellCtx, _args: &[&str]) {
+    shell_println(
+        "umount: not implemented: this kernel has no umount2(2) yet (deferred to USB S1)",
+    );
+    shell_println("umount: use `disk` to inspect the mounted ext2 volume");
+}
+
+/// Опции `df`: `-h` — двоичные единицы (KiB/MiB/…), `-H` — SI (KB/MB/…).
+const DF_OPTIONS: &[OptSpec] = &[getopt::short('h'), getopt::short('H')];
+
+/// Единицы `df`: блоки 1K (по умолчанию), двоичные `-h`, десятичные `-H`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DfUnits {
+    Blocks,
+    Human1024,
+    Human1000,
+}
+
 pub(super) fn cmd_df(_ctx: &mut ShellCtx, args: &[&str]) {
-    let mut human = false;
-    for a in args {
-        if *a == "-h" {
-            human = true;
-        } else {
-            shell_println(&alloc::format!("df: unknown option: {}", a));
-            shell_println("df: usage: df [-h]");
+    let mut units = DfUnits::Blocks;
+    let parsed = match getopt::parse(args, DF_OPTIONS) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            shell_println(&alloc::format!("df: {}", e));
+            shell_println("df: usage: df [-h] [-H]");
             return;
         }
+    };
+    for item in parsed {
+        match item {
+            GetoptItem::Opt { spec, .. } => match spec.short {
+                // Как coreutils: последний из -h/-H задаёт единицы.
+                Some('h') => units = DfUnits::Human1024,
+                Some('H') => units = DfUnits::Human1000,
+                _ => {}
+            },
+            GetoptItem::Operand(extra) => {
+                shell_println(&alloc::format!("df: unexpected operand: {}", extra));
+                shell_println("df: usage: df [-h] [-H]");
+                return;
+            }
+        }
     }
+    let human = units != DfUnits::Blocks;
     if human {
         shell_println("Filesystem       Size   Used  Avail Use% Mounted on");
     } else {
         shell_println("Filesystem     1K-blocks  Used Available Use% Mounted on");
     }
     let size_cell = |bytes: u64| -> alloc::string::String {
-        if human {
-            human_size(bytes.saturating_mul(1024))
-        } else {
-            alloc::format!("{}", bytes)
+        match units {
+            DfUnits::Blocks => alloc::format!("{}", bytes),
+            DfUnits::Human1024 => human_size(bytes.saturating_mul(1024)),
+            DfUnits::Human1000 => si_size(bytes.saturating_mul(1024)),
+        }
+    };
+    // Байты для строк без fs_stat (ramfs/rootfs `Used`): те же единицы, что у
+    let human_cell = |bytes: u64| -> alloc::string::String {
+        match units {
+            DfUnits::Human1000 => si_size(bytes),
+            _ => human_size(bytes),
         }
     };
     for mount in crate::vfs::mount_snapshot() {
@@ -2616,11 +2639,6 @@ pub(super) fn cmd_df(_ctx: &mut ShellCtx, args: &[&str]) {
                 }
             }
             // Ёмкости для отчёта нет (контракт VFS: `fs_stat() == None`). Ramfs
-            // всё равно знает, сколько байт он ДЕРЖИТ, и это стоит показать:
-            // колонки total/available остаются `-` (он ограничен только физической
-            // памятью), но `Used` перестаёт быть пожатием плеч. Чисто синтетические
-            // деревья (/dev, /proc) не имеют собственных байт и остаются целиком
-            // из прочерков, как и печатает Linux по той же причине.
             _ => {
                 let used = crate::vfs::lookup_path(point)
                     .ok()
@@ -2632,7 +2650,7 @@ pub(super) fn cmd_df(_ctx: &mut ShellCtx, args: &[&str]) {
                             "{:<12} {:>11} {:>9} {:>11} {:>3}% {}",
                             fs,
                             "-",
-                            human_size(used),
+                            human_cell(used),
                             "-",
                             "-",
                             point
@@ -2665,12 +2683,7 @@ pub(super) fn cmd_df(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Байты, удерживаемые `node` и всем под ним, в ramfs-дереве.
-///
 /// Используется `df` для ФС без учёта ёмкости (см. контракт VFS `fs_stat`): они
-/// не могут сказать, сколько места осталось, но могут сказать, сколько держат.
-/// Ограничено глубиной и циклобезопасно по построению — монтирования ищутся по
-/// пути, а дети каталога обходятся только через `readdir`, который в этих
-/// деревьях не может вернуться к предку.
 fn tree_bytes(node: &alloc::sync::Arc<dyn crate::vfs::VfsNode>, depth: usize) -> u64 {
     const MAX_DEPTH: usize = 8;
     if depth > MAX_DEPTH {
@@ -2689,8 +2702,6 @@ fn tree_bytes(node: &alloc::sync::Arc<dyn crate::vfs::VfsNode>, depth: usize) ->
 }
 
 /// Форматировать число байт как `-h`: двоичные единицы, один знак после точки
-/// для KiB и выше, целое `B` ниже 1 KiB — соглашение coreutils, посчитанное
-/// целочисленной арифметикой, так что вывод точен и без float-форматирования.
 pub(crate) fn human_size(bytes: u64) -> alloc::string::String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     if bytes < 1024 {
@@ -2713,22 +2724,29 @@ pub(crate) fn human_size(bytes: u64) -> alloc::string::String {
     }
 }
 
+/// Форматировать число байт как `-H` (`df --si`): десятичные единицы
+pub(crate) fn si_size(bytes: u64) -> alloc::string::String {
+    const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
+    if bytes < 1000 {
+        return alloc::format!("{} B", bytes);
+    }
+    let mut scale: u64 = 1000;
+    let mut unit = 0usize;
+    while unit + 1 < UNITS.len() && bytes / scale >= 1000 {
+        scale *= 1000;
+        unit += 1;
+    }
+    let whole = bytes / scale;
+    let remainder = bytes % scale;
+    let tenths = (remainder * 10 + scale / 2) / scale;
+    if tenths >= 10 {
+        alloc::format!("{}.0 {}", whole + 1, UNITS[unit])
+    } else {
+        alloc::format!("{}.{} {}", whole, tenths, UNITS[unit])
+    }
+}
+
 /// `free`: использование физической памяти и кучи ядра.
-///
-/// Раскладка — busybox `free` (одна строка заголовка, колонки KiB), но числа
-/// свои у Pagh: `Mem` берётся прямо из счётчиков кадров PMM (`total_frames` /
-/// `free_frames` × 4096), так что `total` — RAM, которую аллокатор получил при
-/// загрузке, `free` — что ещё доступно любому позднему пользователю PMM, а
-/// `used` — всё остальное (образ ядра, таблицы страниц, кадры кучи ядра и
-/// страницы живых пользовательских программ). Swap-устройства нет, поэтому эта
-/// строка — константный ноль, и block cache нет, поэтому `buffers` тоже ноль.
-///
-/// Строка `Heap` показывает фиксированный регион кучи ядра, а не класс памяти
-/// Linux: `used` — что выдал глобальный аллокатор, `free` — остаток региона. Она
-/// заслуживает своей строки, потому что регион мапится при загрузке и поэтому
-/// всегда входит в `Mem used`, а занята на самом деле лишь его часть —
-/// разросшаяся или текущая куча видна здесь задолго до исчерпания физической
-/// памяти.
 pub(super) fn cmd_free(_ctx: &mut ShellCtx, args: &[&str]) {
     let mut human = false;
     for a in args {
@@ -2748,7 +2766,6 @@ pub(super) fn cmd_free(_ctx: &mut ShellCtx, args: &[&str]) {
     let (heap_size, heap_used, heap_free) = (heap_size as u64, heap_used as u64, heap_free as u64);
 
     // Заголовок форматируется теми же ширинами, что строки, чтобы колонки не
-    // разъезжались, когда в строке появляется поле.
     shell_println(&format!(
         "{:<6} {:>13} {:>12} {:>12} {:>12} {:>12}",
         "", "total", "used", "free", "shared", "buffers"
@@ -2786,20 +2803,52 @@ pub(super) fn cmd_free(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `ps`: живая таблица compat-процессов, отрисованная из `/proc/<pid>/*`.
-///
-/// Заголовок и колонки имитируют `ps` (`PID PPID STAT COMMAND`), но буква
-/// состояния и имя команды берутся из тех же per-pid procfs-узлов, которые
-/// прочитала бы Linux-программа, так что это ещё и smoke-тест того дерева.
-/// Потоки перечисляются отдельно; `COMMAND` — basename argv[0] или `[comm]`,
-/// когда cmdline пуст.
-pub(super) fn cmd_ps(_ctx: &mut ShellCtx, _args: &[&str]) {
-    shell_println("  PID  PPID STAT COMMAND");
-    // Потоки ядра (сам shell, сетевой насос, gated selftest harness) — НЕ
-    // Linux compat-процессы и не имеют записи в /proc, поэтому таблица состояла
-    // из голого заголовка всякий раз, когда не было живого `lxrun`-процесса —
-    // что читается как «на машине вообще нет процессов», ровно наоборот от того,
-    // зачем нужен `ps`. Они перечисляются из таблицы имён планировщика, в
-    // скобках, как поток ядра Linux.
+const PS_OPTIONS: &[OptSpec] = &[getopt::short('e'), getopt::short('f')];
+
+/// Прочитать effective uid процесса из `/proc/<pid>/status` (`Uid:` — четыре
+fn proc_effective_uid(pid: u64) -> Option<u32> {
+    let mut buf = [0u8; 512];
+    let len = crate::vfs::lookup_path(&format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|node| node.read(0, &mut buf).ok())
+        .unwrap_or(0);
+    let text = core::str::from_utf8(&buf[..len]).ok()?;
+    let line = text.lines().find(|line| line.starts_with("Uid:"))?;
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// `ps [-e] [-f]`: процессы compat и потоки ядра.
+pub(super) fn cmd_ps(_ctx: &mut ShellCtx, args: &[&str]) {
+    let mut full = false;
+    let parsed = match getopt::parse(args, PS_OPTIONS) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            shell_println(&alloc::format!("ps: {}", e));
+            shell_println("ps: usage: ps [-e] [-f]");
+            return;
+        }
+    };
+    for item in parsed {
+        match item {
+            GetoptItem::Opt { spec, .. } => match spec.short {
+                // `-e` — «все процессы»: это и есть единственный режим.
+                Some('e') => {}
+                Some('f') => full = true,
+                _ => {}
+            },
+            GetoptItem::Operand(extra) => {
+                shell_println(&alloc::format!("ps: unexpected operand: {}", extra));
+                shell_println("ps: usage: ps [-e] [-f]");
+                return;
+            }
+        }
+    }
+    if full {
+        shell_println("  UID   PID  PPID STAT COMMAND");
+    } else {
+        shell_println("  PID  PPID STAT COMMAND");
+    }
+    // Потоки ядра (сам shell, диспетчер ввода `inputd`, сетевой насос `netd`,
     let kernel_tasks = crate::task::scheduler::task_names_snapshot();
     let mut pids = crate::task::compat::compat_pid_tgid_snapshot();
     pids.sort_by_key(|(pid, _tgid)| *pid);
@@ -2828,26 +2877,58 @@ pub(super) fn cmd_ps(_ctx: &mut ShellCtx, _args: &[&str]) {
             .ok()
             .and_then(|node| node.read(0, &mut cmdline).ok())
             .unwrap_or(0);
-        let argv0 = cmdline[..cmd_len].split(|b| *b == 0).next().unwrap_or(&[]);
+        let tokens = || {
+            cmdline[..cmd_len]
+                .split(|b| *b == 0)
+                .filter(|token| !token.is_empty())
+        };
+        let argv0 = tokens().next().unwrap_or(&[]);
         let command = if argv0.is_empty() {
             format!("[{comm}]")
+        } else if full {
+            // `-f`: вся командная строка, а не только имя программы.
+            let mut joined = String::new();
+            for (i, token) in tokens().enumerate() {
+                if i > 0 {
+                    joined.push(' ');
+                }
+                joined.push_str(core::str::from_utf8(token).unwrap_or("?"));
+            }
+            joined
         } else {
             let text = core::str::from_utf8(argv0).unwrap_or(comm);
             String::from(text.rsplit('/').next().unwrap_or(text))
         };
-        shell_println(&format!("{:>5} {:>5} {:>4} {}", pid, ppid, state, command));
+        if full {
+            let uid = proc_effective_uid(pid)
+                .map(|uid| alloc::format!("{}", uid))
+                .unwrap_or_else(|| String::from("-"));
+            shell_println(&format!(
+                "{:>5} {:>5} {:>5} {:>4} {}",
+                uid, pid, ppid, state, command
+            ));
+        } else {
+            shell_println(&format!("{:>5} {:>5} {:>4} {}", pid, ppid, state, command));
+        }
     }
     for (pid, name) in kernel_tasks {
         if compat_pids.contains(&pid) {
             continue; // a thread with compat state was already rendered from /proc
         }
         // `T` — остановленное состояние, точно как в /proc/<pid>/stat; всё
-        // остальное, что планировщик может исполнять, — `R` (running или runnable).
         let state = if crate::task::scheduler::is_stopped(pid) {
             "T"
         } else {
             "R"
         };
-        shell_println(&format!("{:>5} {:>5} {:>4} [{}]", pid, 0, state, name));
+        if full {
+            // У kernel-потока нет записи в /proc: uid честно неизвестен.
+            shell_println(&format!(
+                "{:>5} {:>5} {:>5} {:>4} [{}]",
+                "-", pid, 0, state, name
+            ));
+        } else {
+            shell_println(&format!("{:>5} {:>5} {:>4} [{}]", pid, 0, state, name));
+        }
     }
 }

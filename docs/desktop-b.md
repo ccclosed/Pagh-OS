@@ -43,9 +43,14 @@ glibc `fork()` идёт через `clone(SIGCHLD)`, и этот путь раб
 Rust-std `Command::spawn`) поддержана как COW-fork с явным `child_stack` и
 остановкой родителя до `execve`/выхода ребёнка: совместный стек vfork не
 нужен `posix_spawn` (статус идёт через pipe), а копия безопаснее. Поэтому
-`pagh-desktop --spawn-demo` и кнопки панели Files/Terminal запускают
-дочерний процесс (реальное приложение из `--launch-target`, иначе демо-клиент),
-а не падают с `Function not implemented (os error 38)`.
+Кнопки панели Files/Terminal и Ctrl+Alt+T запускают дочерний процесс —
+реальное приложение из `--launch-target`; демо-клиент `pagh-desktop-demo`
+остаётся только тестовым фолбэком (`--spawn-demo`, `--legacy-demo` в e2e) и в
+обычном рецепте образа не участвует. Так `posix_spawn`-путь композитора не
+падает с `Function not implemented (os error 38)`. Рецепт автозапуска обычного
+образа — `/mnt/etc/autorun` из `rust-apps/pagh-desktop/desktop-autorun`
+(ставится в образ `tools/mkimage.py --autorun`, см. README крейта); он задаёт
+`--launch-target files=`/`terminal=` и `--autostart files`, без demo-флагов.
 
 ---
 
@@ -697,9 +702,12 @@ Linux-поведение снято одноразовым пробником н
 * **Аппаратный курсор, KMS modeset, vt-switch, hotplug**: нет.
 * **EV_ABS/touch, EV_LED, автоповтор**: нет.
 * **fbdev modeset** (`FBIOPUT_VSCREENINFO`) и панорамирование: нет.
-* **PTY/терминал в окне**: окно запускает userspace shell за двумя pipe'ами
-  (без termios/job-control/размера окна), а kernel-shell остаётся особым случаем;
-  полноценный userspace PTY появится отдельно.
+* **PTY/терминал в окне**: `/dev/vtfb1` + `/dev/vtinput1` (§11) дают окну **kernel-shell
+  сессию**, то есть настоящий shell, но не userspace PTY: управляющий терминал по-прежнему
+  один (§11, ограничения), per-window job control нет, а окно, подключённое к VT-поверхности
+  сессии 0 (`/dev/vtconsole0` + `/dev/vtinput`), — read-only зеркало boot-VT. Привязка окна к
+  kernel-сессии по умолчанию — PR #147, в `dev` её ещё нет: обычный путь сегодня запускает
+  собственный shell-потомок за pipe'ами.
 
 ---
 
@@ -751,7 +759,9 @@ In-QEMU (`python3 tools/e2e.py selftest`) гоняет routines:
   обычные `write`/`read` на том же socketpair не изменились.
 
 Все проверки выполняются в свежем пользовательском PML4 и возвращают кадры в
-PMM (`SELFTEST SUMMARY: 106 routines, 0 failed checks`).
+PMM. Итог печатает сам прогон — `SELFTEST SUMMARY: N routines, 0 failed checks`; `N`
+растёт с каждым PR (routine добавляются вместе с фичами), поэтому здесь нет константы:
+сверяйтесь с выводом своей сборки, а не с числом из документа.
 
 ---
 
@@ -802,3 +812,32 @@ AF_UNIX без соединения (несвязанный, слушающий)
 * пробуждение уже заблокированного вызова проверяется host-политикой: в
   boot-selftest нет второго потока, которому можно сделать `shutdown` во время
   ожидания.
+
+---
+
+## 11. Терминальное окно: `/dev/vtfb1` + `/dev/vtinput1` (kernel-shell сессия)
+
+Второй shell desktop'а реализован на стороне ядра как **настоящая консольная
+сессия**, а не имитация: та же команда `shell_main` (полный реестр команд,
+`nano+`, `paint`, история, Tab, scrollback), но со своим экземпляром консоли,
+своим кольцом ввода и своим `cwd`. Композитору она видна двумя устройствами,
+которые дополняют §5 (текстовая сетка `vtconsole0` и ввод boot-консоли):
+
+| Устройство | Режим | Назначение |
+|---|---|---|
+| `/dev/vtfb1` | `O_RDONLY`, `root:tty 0660` | пиксельная поверхность сессии: `ioctl(VTFBIOGET_INFO = 0x4700)` (24 байта LE `width,height,stride,bpp,generation`), `mmap(PROT_READ, MAP_SHARED, 0)`, `read(2)` = заголовок + пиксели |
+| `/dev/vtinput1` | `O_WRONLY`, `root:input 0660` | VT-байты окна → `vt_keys::KeyParser` сессии → её кольцо ввода; `open`/запись защёлкивает **владельца физической клавиатуры** (`vtinput::client_active`), поэтому одно нажатие не доставляется второму терминалу (иначе `Ctrl+C`/`Ctrl+Z` из окна дублировались в boot-сессию) |
+
+`generation` инкрементируется на каждый flush сессии, поэтому композитор блитит
+кадр только при изменении. Первый `open` любого из двух устройств спавнит
+задачу `shell-term`, последний `close` — запрос выхода (задача выходит на границе
+цикла, без асинхронного kill), повторный `open` поднимает её заново. Пиксели —
+кадры PMM, запиненные как у `vtconsole0`; кадры не возвращаются, пока их держит
+отображение клиента.
+
+Полный дизайн, ABI, маршрутизация «задача → консоль/cwd/ввод», тесты и честные
+границы (job-control теперь per-session — `^C`/`^Z`/`fg`/`bg`/`jobs` и
+`TIOCGWINSZ`/`TIOCSWINSZ`+`SIGWINCH` работают внутри окна; чего всё ещё нет: PTY и
+`setsid`/`TIOCSCTTY`, два окна делят одну сессию, глобальная идентичность
+`su`/`login`, экранные координаты мыши) —
+**[`docs/terminal-session.md`](terminal-session.md)**.

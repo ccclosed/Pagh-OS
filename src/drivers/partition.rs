@@ -1,22 +1,4 @@
 //! Разбор таблицы разделов: вид одного раздела как собственного блочного устройства.
-//!
-//! Зачем: драйверы брали целые устройства — NVMe-драйвер забирал весь namespace,
-//! и ext2 форматировался поверх него. Это нормально для QEMU-образа, который есть
-//! просто файловая система, и неправильно на реальной машине — диск оператора уже
-//! имеет таблицу разделов, и «pagh хочет весь диск» означает, что pagh не может
-//! сосуществовать ни с чем. Модуль читает GPT (и MBR как fallback) и выставляет
-//! каждый раздел независимым `BlockDevice` (`nvme0p1`, `nvme0p2`, …), так что слой
-//! ФС может смонтировать один раздел и оставить остальной диск в покое.
-//!
-//! READ-ONLY ВИД. `PartitionSlice` переадресует родительскому устройству со
-//! смещением, проверенным на границы по длине самого раздела: чтение за концом
-//! раздела падает вместо молчаливого чтения данных следующего — что произошло бы,
-//! если бы срез просто переадресовал большие смещения.
-//!
-//! ЧТО РАЗБИРАЕТСЯ. GPT с валидным заголовком и массивом записей (LBA 1, сигнатура
-//! `EFI PART`), включая проверку backup-заголовка; MBR с четырьмя primary-записями
-//! иначе. Логические (extended) разделы НЕ разбираются — названо явно, а не
-//! подразумевается, потому что диск с такой раскладкой покажет только primary-записи.
 
 use alloc::format;
 use alloc::string::String;
@@ -90,21 +72,21 @@ impl BlockDevice for PartitionSlice {
     fn flush(&self) -> Result<(), ()> {
         self.parent.flush()
     }
+
+    fn is_dead(&self) -> bool {
+        self.parent.is_dead()
+    }
 }
 
 /// GPT header: 92 bytes at LBA 1.
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 /// Partition entry size every tool writes; the header also carries it, and the
-/// header's value wins when it differs.
 const GPT_ENTRY_SIZE: usize = 128;
 /// Maximum entries we will read (the header's count can claim more than the
 /// array holds, and a hostile/corrupt value must not make us read a disk's worth
-/// of entries).
 const GPT_MAX_ENTRIES: u32 = 256;
 
 /// Well-known GPT type GUIDs, first 8 bytes little-endian reversed, compared as
-/// raw on-disk byte order (mixed-endian GUIDs are a classic source of silent
-/// mismatch, so the comparison is on the bytes as stored).
 const GPT_TYPE_EFI: [u8; 16] = [
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
@@ -116,7 +98,6 @@ fn read_sectors(dev: &dyn BlockDevice, first: u64, bytes: usize) -> Option<alloc
     let sectors = bytes.div_ceil(512).max(1);
     let mut buf = alloc::vec![0u8; sectors * 512];
     // Read sector by sector: the trait is sector-addressed, and asking for a
-    // larger unit is not part of its contract.
     for i in 0..sectors as u64 {
         let off = (i * 512) as usize;
         dev.read_block(first + i, &mut buf[off..off + 512]).ok()?;
@@ -135,10 +116,6 @@ fn le64(b: &[u8], off: usize) -> u64 {
 }
 
 /// Parse `dev`'s partition table and register every usable partition.
-///
-/// Returns the number of partitions registered. An unreadable or absent table is
-/// not an error: a device that is nothing but a filesystem is exactly what the
-/// tooling produces, and its owner expects it to be usable as one.
 pub fn register_partitions(dev: &Arc<dyn BlockDevice>) -> usize {
     let total = dev.sector_count();
     if total == 0 {
@@ -189,9 +166,6 @@ fn parse_gpt(dev: &Arc<dyn BlockDevice>, total: u64) -> Option<usize> {
     let mut base_in_window = 0usize;
     for index in 0..entry_count {
         // Entry `index` lives at byte `index*entry_size` in the array. Read one
-        // sector at a time and slice at the entry's offset INSIDE it: reading a
-        // sector per entry and always slicing from 0 made every partition report
-        // the first entry's start and length (four identical "partitions").
         let entry_off = index as usize * entry_size;
         if entry_off < base_in_window || entry_off + entry_size > base_in_window + window.len() {
             sector = entries_lba + (entry_off / 512) as u64;
@@ -290,6 +264,37 @@ fn parse_mbr(dev: &Arc<dyn BlockDevice>, total: u64) -> usize {
     registered
 }
 
+/// Уникальный GPT GUID раздела `index` (0-based, как в таблице записей).
+pub fn gpt_unique_guid(dev: &dyn BlockDevice, index: usize) -> Option<[u8; 16]> {
+    let total = dev.sector_count();
+    if total < 34 {
+        return None;
+    }
+    let header = read_sectors(dev, 1, 512)?;
+    if &header[0..8] != GPT_SIGNATURE {
+        return None;
+    }
+    let entries_lba = le64(&header, 72);
+    let entry_count = le32(&header, 80).min(GPT_MAX_ENTRIES) as usize;
+    let entry_size = (le32(&header, 84) as usize).max(GPT_ENTRY_SIZE);
+    if entries_lba == 0 || entries_lba >= total || index >= entry_count {
+        return None;
+    }
+    let byte_off = index.checked_mul(entry_size)?;
+    let sector = entries_lba + (byte_off / 512) as u64;
+    let window = read_sectors(dev, sector, 1024)?;
+    let rel = byte_off % 512;
+    if rel + 16 > window.len() {
+        return None;
+    }
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(&window[rel..rel + 16]);
+    if guid.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(guid)
+}
+
 /// Registered partition slices, newest first, for the shell's `disk` command.
 pub fn list() -> alloc::vec::Vec<(String, String)> {
     crate::drivers::list_blocks()
@@ -297,7 +302,6 @@ pub fn list() -> alloc::vec::Vec<(String, String)> {
         .filter(|(name, _)| name.contains('p') && name.chars().next().is_some())
         .filter(|(name, _)| {
             // `nvme0p1` / `virtio-blk0p2`: a partition name has a 'p' followed by
-            // digits at the end; the whole-device names never do.
             match name.rfind('p') {
                 Some(pos) => name[pos + 1..].chars().all(|c| c.is_ascii_digit()),
                 None => false,
@@ -321,29 +325,16 @@ fn is_partition(name: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PartitionContent {
     /// An ext2 volume carrying pagh's own journal marker — a volume pagh
-    /// formatted, and the only kind it mounts by itself.
     PaghVolume,
     /// A structurally valid ext2/ext4 filesystem that is NOT pagh's. Never
-    /// touched automatically: it is somebody's data. (Read-only inspection is not
-    /// offered either — the driver writes group descriptors during mount.)
     ForeignExt2,
     /// No filesystem and no other recognisable data: safe to format, which the
-    /// boot path may do on its own.
     Blank,
     /// Something else is there (another filesystem, a boot record, data). Never
-    /// touched without the operator saying so.
     Other,
 }
 
 /// What `dev` holds, from the boot path's point of view.
-///
-/// THE PROBE DECIDES THE LABEL, `is_pagh_volume` DECIDES THE OWNERSHIP. They are
-/// separate questions: `probe_boot_area` recognises the ext-family superblock
-/// magic whether or not this driver could mount it (ext4 is recognised and
-/// deliberately not mountable), which is exactly what the operator needs to see —
-/// "a filesystem lives here and it is not yours". A volume is pagh's own only if
-/// it carries the WAL superblock that `Ext2Fs::format` writes; nothing else can
-/// produce that marker, and no other filesystem reads ext2's layout that way.
 pub fn classify(dev: &dyn BlockDevice) -> PartitionContent {
     if crate::fs::ext2::Ext2Fs::is_pagh_volume(dev) {
         return PartitionContent::PaghVolume;
@@ -356,15 +347,6 @@ pub fn classify(dev: &dyn BlockDevice) -> PartitionContent {
 }
 
 /// Classify every registered partition, best candidate first.
-///
-/// The order is deliberate: an existing pagh volume beats a blank partition
-/// (mounting something is always safer than creating something), and both beat
-/// "other", which the boot path leaves alone entirely.
-///
-/// NO PARTITION IS FORMATTED FROM THIS LIST. Only the boot menu offers that, and
-/// only after the operator presses `F` and types the device name; the menu uses
-/// [`PartitionContent`] to say what each row holds and [`classify`] to label a
-/// device that is not a partition at all (the RAM disk from the boot medium).
 pub fn candidates() -> alloc::vec::Vec<(Arc<dyn BlockDevice>, PartitionContent)> {
     let mut ext2 = alloc::vec::Vec::new();
     let mut blank = alloc::vec::Vec::new();

@@ -1,35 +1,14 @@
 // drivers/framebuffer.rs — простой текстовый вывод во framebuffer через Limine
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
 
 use crate::sync::spinlock::Spinlock;
 use core::fmt;
 
 /// Ширина глиф-клетки в пикселях. **Публична намеренно**: VT-эмулятор, маппинг
-/// мыши в клетку в shell и toolbar `paint` раскладываются по клеткам, так что
-/// должны брать клетку отсюда, а не объявлять своё. Вторая копия этих двух чисел —
-/// молчаливый баг раскладки при смене шрифта (`tools/gen_font.py` решает размер
-/// клетки; ассет и эти константы двигаются вместе).
-pub const CHAR_WIDTH: usize = 8;
-/// Высота глиф-клетки в пикселях (см. [`CHAR_WIDTH`]).
-pub const CHAR_HEIGHT: usize = 18;
-const CHARS_PER_LINE: usize = 100;
-const MAX_LINES: usize = 37;
+pub use super::console_layout::{CHAR_HEIGHT, CHAR_WIDTH, STATUS_BAR_HEIGHT};
 
-/// Высота в пикселях зарезервированной полосы status bar внизу экрана. Текстовая
-/// консоль никогда не прокручивается в эту область (см. `scroll`).
-///
-/// Рассчитана на одну строку глифов с небольшим отступом: собственные метки
-/// полосы идут через `draw_text_px`, так что полоса ниже глифа обрезала бы их
-/// пополам. Taskbar `paint` использует ту же константу, чтобы полосы были
-/// выровнены.
-pub const STATUS_BAR_HEIGHT: usize = CHAR_HEIGHT;
+use super::console_layout::console_grid;
 
 /// Геометрия Limine-фреймбуфера для `/dev/fb0` (fbdev UAPI) и `mmap`.
-///
-/// `phys` — **физический** адрес: Limine отдаёт уже замапленный HHDM-адрес,
-/// поэтому драйвер вычитает HHDM-смещение один раз здесь, а не в syscall-слое.
-/// `smem_len` — `pitch * height`, то есть весь scanout ровно так, как его
-/// ожидает `mmap(/dev/fb0)`: пользователь получает линейные страницы экрана.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbInfo {
     pub phys: u64,
@@ -48,11 +27,18 @@ pub struct FbInfo {
     pub transp_length: u32,
 }
 
+/// Куда [`FramebufferWriter`] отправляет готовый кадр.
+/// обязан работать при активном `/dev/fb0`-takeover (экран у композитора — это
+/// (эта поверхность — контракт boot-консоли, а не окна).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbTarget {
+    /// Реальный scanout: `flush` двигает пиксели в MMIO.
+    Mmio,
+    /// Offscreen-поверхность сессии (индекс `>= 1` в [`WRITERS`]).
+    Offscreen(usize),
+}
+
 /// Снимок текстовой сетки консоли для `/dev/vtconsole0` (ABI v1).
-///
-/// `cols`/`rows` — размер *консольной* сетки (100×text_rows), а не всей
-/// поверхности ABI: при открытии устройства снимок кладётся в левый верхний
-/// угол shared surface, остальные колонки/строки остаются под kernel-VT.
 pub struct TextSnapshot {
     pub cols: usize,
     pub rows: usize,
@@ -62,14 +48,6 @@ pub struct TextSnapshot {
 }
 
 /// Один раз установленный загрузчиком scanout: `open(/dev/fb0)`/`mmap`
-/// переключает консоль в режим «экран принадлежит userspace».
-///
-/// Флаг намеренно **односторонний**: точно как DRM/fbcon handover, после того
-/// как композитор забрал экран, kernel-консоль не должна тайком перерисовывать
-/// кадр под ним. Serial-логи (`kprintln!`) продолжают идти — на машине без
-/// serial это единственная диагностика, и она не зависит от экрана. Вернуть
-/// консоль может только [`release_takeover`] (in-QEMU selftest); userspace-
-/// композитор этого не делает.
 static CONSOLE_TAKEOVER: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -85,41 +63,16 @@ pub fn takeover_acquire() {
 }
 
 /// Вернуть экран kernel-консоли. Вызывается только in-QEMU selftest'ом, чтобы
-/// проверка `/dev/fb0` не оставляла за собой мёртвый экран; рабочий композитор
-/// handover не отменяет.
 pub fn release_takeover() {
     CONSOLE_TAKEOVER.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Сколько ушедших за экран строк консоли держит scrollback. Одна строка —
-/// `CHARS_PER_LINE` символов плюс их `u32`-цвета (~500 байт), так что это
-/// ограничивает историю ~256 KiB — память аллоцируется лениво по мере прокрутки,
-/// и сессия с прокруткой колесом на нормальной загрузке не достигает капа.
-const SCROLLBACK_ROWS: usize = 512;
+/// Бюджет истории консоли в байтах. Одна клетка строки — символ плюс его
+const SCROLLBACK_BYTES: usize = 256 * 1024;
+/// Байт на клетку строки истории: `chars: Vec<u8>` + `fg: Vec<u32>`.
+const ROW_BYTES_PER_CELL: usize = 1 + core::mem::size_of::<u32>();
 
 /// Шрифт консоли: Fira Code (шрифт терминала хоста), растеризованный офлайн
-/// `tools/gen_font.py` в один глиф **8-битного покрытия** на печатную ASCII-кодовую
-/// точку.
-///
-/// Ядро намеренно не парсит TrueType: ассет держит 95 глифов, каждый —
-/// `CHAR_HEIGHT` строк по `CHAR_WIDTH` байт покрытия (0 = фон, 255 = полная
-/// заливка), покрывая 0x20 (пробел)..0x7E ('~'), так что глиф кодовой точки `ch`
-/// живёт по индексу `ch - 0x20`. Покрытие — а не bitmap — и позволяет консоли
-/// сглаживать глифы ([`blend_px`]); 1-битный ассет при 8 px advance — это
-/// "rough" text this replaced. Regenerate (never hand-edit) with::
-///
-///     python3 tools/gen_font.py \
-///         --font /usr/share/fonts/fira-code/FiraCode-Regular.ttf \
-///         --cell 8 --cell-h 18 --out assets/font8x18.bin
-///
-/// Fira Code 6.002 (`sha256 5992ab96…f6117`) was chosen because its advance is
-/// 0.6154 em: at em 13 the advance is exactly 8.00 px, so the 8 px cell fits the
-/// face with zero slack and no glyph is squeezed. The generator derives the pixel
-/// size from the cell width rather than trusting a number here, and `--check`
-/// re-rasterises the asset and fails unless the bytes match. A wider cell renders
-/// the face at the size it was drawn for, but reduces the column count and the
-/// text grid (`CHARS_PER_LINE`); that trade was tried and rejected. Regenerating
-/// with another size or cell is supported, but these constants, the asset and the
 /// grid must change in the same commit.
 static FONT: &[u8] = include_bytes!("../../assets/font8x18.bin");
 
@@ -132,9 +85,6 @@ const FONT_LAST_CP: u8 = 0x7E; // last codepoint present in the font
 const GLYPH_BYTES: usize = CHAR_HEIGHT * CHAR_WIDTH; // coverage bytes per glyph
 
 // Fallback glyph (hollow rectangle) for codepoints outside the font range. Built
-// from the cell rather than written out, so it keeps filling exactly one cell when
-// the cell changes. The first and last rows carry the top and bottom edges, the
-// rows between them the sides; every border pixel is full ink.
 const FALLBACK_GLYPH: [u8; GLYPH_BYTES] = {
     let mut g = [0u8; GLYPH_BYTES];
     let mut i = 0;
@@ -148,7 +98,6 @@ const FALLBACK_GLYPH: [u8; GLYPH_BYTES] = {
 };
 
 /// Returns the coverage bitmap for `ch`, sourced from the embedded font.
-/// Codepoints outside the font's `0x20..=0x7E` range fall back to a plain box.
 fn get_glyph(ch: u8) -> &'static [u8] {
     if ch >= FONT_FIRST_CP && ch <= FONT_LAST_CP {
         let idx = (ch - FONT_FIRST_CP) as usize;
@@ -160,7 +109,6 @@ fn get_glyph(ch: u8) -> &'static [u8] {
 }
 
 /// Blend `b` into `a` by `t/256`, channel-wise. Used for derived shades (the
-/// status-bar edge, the wallpaper ramp) so a theme swap needs no extra constants.
 fn mix_rgb(a: u32, b: u32, t: u32) -> u32 {
     let ch = |shift: u32| {
         let (x, y) = ((a >> shift) & 0xFF, (b >> shift) & 0xFF);
@@ -170,23 +118,11 @@ fn mix_rgb(a: u32, b: u32, t: u32) -> u32 {
 }
 
 /// Coverage (0 = background, 255 = full ink) of pixel `(dx, dy)` of `glyph`.
-///
-/// The glyph is `CHAR_HEIGHT` rows of `CHAR_WIDTH` bytes, row-major: one byte per
-/// pixel, in reading order. Treating a row as any other length is the mistake that
-/// stays silent — it shifts every row of every glyph after the first.
 fn glyph_coverage(glyph: &[u8], dx: usize, dy: usize) -> u8 {
     glyph[dy * CHAR_WIDTH + dx]
 }
 
 /// Blend `fg` over `base` with 8-bit coverage: 0 leaves `base`, 255 is exactly
-/// `fg`, and everything between walks the ramp with rounding.
-///
-/// This is the whole reason the asset stores coverage instead of bits: the console
-/// gets the antialiased edges the same face has in a terminal on the host. The
-/// rounding matters beyond cosmetics — `tools/font_check.py` rebuilds the expected
-/// screen from the asset with the same formula and fails on a single differing
-/// pixel, so an off-by-one ramp means the console is not provably showing the font
-/// that is committed.
 fn blend_px(base: u32, fg: u32, cov: u8) -> u32 {
     match cov {
         0 => base,
@@ -196,7 +132,6 @@ fn blend_px(base: u32, fg: u32, cov: u8) -> u32 {
             let ch = |shift: u32| {
                 let (a, b) = ((base >> shift) & 0xFF, (fg >> shift) & 0xFF);
                 // Coverage is 0..=255, i.e. the blend weight is cov/255 (not /256):
-                // the `+127` rounds, so coverage 128 lands halfway.
                 (a * (255 - c) + b * c + 127) / 255
             };
             (ch(16) << 16) | (ch(8) << 8) | ch(0)
@@ -214,60 +149,33 @@ pub struct FramebufferWriter {
     row: usize,
     fg_color: u32,
     /// Background colour: the unlit pixels of every cell, the `clear` fill, and the
-    /// fallback for a cell painted without an explicit background. The `settings`
-    /// panel changes it for the theme; the text blitter only ever reads it.
     bg_color: u32,
     /// Status-bar strip colours, themed by `settings` (see `shell::theme`).
     status_bg: u32,
     status_fg: u32,
     /// Whether a printed character also paints its cell background.
-    ///
-    /// `true` (the default, and the only behaviour there was before wallpapers)
-    /// keeps the classic destructive console. `false` leaves the pixels behind a
-    /// glyph alone, which is what lets a wallpaper show *through* the text: with it
-    /// on, every printed cell stamps `bg_color` over the gradient underneath and the
-    /// wallpaper survives only outside the 100x37 text grid.
     opaque_bg: bool,
-    /// A retained copy of what is currently on the text grid, `MAX_LINES` rows of
-    /// `CHARS_PER_LINE` cells. The pixels are still the display; this is the model
-    /// the shell needs to place things *at* a cell (the blinking caret) and to
-    /// answer "what character is here" (a selection copied out of the screen).
-    /// Kept in sync by `write_char`, `scroll` and `clear`.
+    /// Number of text columns the console has on this screen.
+    cols: usize,
+    /// Number of text rows above the status bar (`console_layout::console_grid`).
+    rows: usize,
+    /// A retained copy of what is currently on the text grid, `rows` rows of
     grid: alloc::vec::Vec<u8>,
     /// The foreground color each grid cell was last drawn in, so a cell repainted
-    /// for a selection can be restored *to its own color* rather than to the
-    /// console default. Without this, selecting the green prompt and releasing
-    /// would leave it white: the pixels carry no record of how they were drawn.
     grid_fg: alloc::vec::Vec<u32>,
     /// Console history: every row that has scrolled off the top of the grid, plus
-    /// the user's scroll view offset. The wheel and PageUp/PageDown move `view`;
-    /// drawing a history view repaints cells but never touches the live grid, so
-    /// the shell's model (caret, selection, next output) stays where it was.
-    scroll: super::scrollback::Scrollback<CHARS_PER_LINE>,
+    scroll: super::scrollback::Scrollback,
     /// Shadow copy of the screen in ordinary RAM.
-    ///
-    /// All drawing goes here first, because the framebuffer itself is MMIO: every
-    /// `write_volatile` to it is uncached and crosses to the device, so a full
-    /// 1280x800 frame cost ~54 000 such writes and took tens of milliseconds. Text
-    /// output felt slow and frames were caught half-drawn for that reason alone.
-    /// Writing to RAM costs a few nanoseconds per pixel, and [`Self::flush`] then
-    /// moves only the rectangle that actually changed up to the device in one
-    /// linear copy.
     back: alloc::vec::Vec<u8>,
     /// Bounding box of cells changed since the last flush, as `(x0, y0, x1, y1)`
-    /// inclusive. `None` when nothing has been drawn.
     dirty: Option<(usize, usize, usize, usize)>,
     /// When set, `put_pixel` does not mark the frame dirty.
-    ///
-    /// The software cursor is an overlay: it moves on its own and is pushed to
     /// the device with [`Self::flush_rect`], so drawing it must not make the whole
-    /// 1280x800 surface "changed". Without this flag every mouse move would force
-    /// a full-surface copy on the next frame flush — an idle shell would spend the
-    /// CPU of a busy one just to redraw a 12x19 arrow nobody asked to move.
     quiet: bool,
     /// Снимок геометрии/формата для `/dev/fb0`; `phys` — HHDM-адрес минус
-    /// смещение, то есть физическая база scanout.
     info: FbInfo,
+    /// Куда уходит flush: реальный scanout или offscreen-поверхность сессии.
+    target: FbTarget,
 }
 
 impl FramebufferWriter {
@@ -310,7 +218,6 @@ impl FramebufferWriter {
 
         // Limine отдаёт уже замапленный HHDM-адрес (см. boot.rs, шаг
         // `init_drivers`); `/dev/fb0` обязан сообщать ФИЗИЧЕСКУЮ базу, потому
-        // что mmap пользователя мапит кадры, а не kernel-VA.
         let hhdm = crate::HHDM_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
         let phys = if hhdm != 0 && address >= hhdm {
             address - hhdm
@@ -335,12 +242,24 @@ impl FramebufferWriter {
             transp_length: 0,
         };
 
-        Some(FramebufferWriter {
-            fb_addr: address,
-            width: width as usize,
-            height: height as usize,
-            pitch: pitch as usize,
-            bpp: (bpp / 8) as usize,
+        Some(Self::with_info(info, FbTarget::Mmio, address))
+    }
+
+    /// Построить писателя поверх готовой геометрии.
+    /// экрана (окно имеет размер экрана по контракту `vtfb1`) и
+    fn with_info(info: FbInfo, target: FbTarget, fb_addr: u64) -> Self {
+        let width = info.width as usize;
+        let height = info.height as usize;
+        let pitch = info.pitch as usize;
+        let bpp = (info.bpp / 8) as usize;
+        // The text grid is what the screen can hold, not a constant: the model,
+        let (cols, rows) = console_grid(width, height);
+        FramebufferWriter {
+            fb_addr,
+            width,
+            height,
+            pitch,
+            bpp,
             col: 0,
             row: 0,
             fg_color: DEFAULT_FG,
@@ -348,22 +267,28 @@ impl FramebufferWriter {
             status_bg: 0x1B_3A5B, // slate blue
             status_fg: 0xE6_F0FF,
             opaque_bg: true,
-            // Bounded by construction: the console never holds more than
-            // `MAX_LINES` text rows, and `text_rows()` is clamped to it, so the
-            // model cannot grow with output volume.
-            grid: alloc::vec![b' '; MAX_LINES * CHARS_PER_LINE],
-            grid_fg: alloc::vec![0xFFFFFF; MAX_LINES * CHARS_PER_LINE],
-            scroll: super::scrollback::Scrollback::new(SCROLLBACK_ROWS),
+            cols,
+            rows,
+            // Bounded by construction: one cell per grid position, and the grid
+            grid: alloc::vec![b' '; rows * cols],
+            grid_fg: alloc::vec![0xFFFFFF; rows * cols],
+            // History is bounded by BYTES, not by a row count: a wider console
+            scroll: super::scrollback::Scrollback::new(
+                cols,
+                (SCROLLBACK_BYTES / (cols * ROW_BYTES_PER_CELL)).max(1),
+            ),
             // Zeroed, matching what the device shows after `clear`. Sized by PITCH,
-            // not by width: every offset in this file is `y * pitch + x * bpp`, so a
-            // buffer of `width * bpp` per row would be read at the wrong stride
-            // whenever the device pads its rows (which it does), and the flush would
-            // copy garbage.
-            back: alloc::vec![0u8; (pitch as usize) * (height as usize)],
+            back: alloc::vec![0u8; pitch * height],
             dirty: None,
             quiet: false,
             info,
-        })
+            target,
+        }
+    }
+
+    /// Куда писатель отправляет кадр (см. [`FbTarget`]).
+    pub fn target(&self) -> FbTarget {
+        self.target
     }
 
     /// Геометрия/формат scanout для `/dev/fb0`.
@@ -373,11 +298,11 @@ impl FramebufferWriter {
 
     /// Снять текущую текстовую сетку для shared VT surface.
     pub fn text_snapshot(&self) -> TextSnapshot {
-        let rows = self.text_rows();
-        let mut cells = alloc::vec::Vec::with_capacity(rows * CHARS_PER_LINE);
+        let (cols, rows) = (self.cols, self.rows);
+        let mut cells = alloc::vec::Vec::with_capacity(rows * cols);
         for row in 0..rows {
-            let base = row * CHARS_PER_LINE;
-            for col in 0..CHARS_PER_LINE {
+            let base = row * cols;
+            for col in 0..cols {
                 cells.push((
                     self.grid[base + col],
                     self.grid_fg[base + col],
@@ -386,7 +311,7 @@ impl FramebufferWriter {
             }
         }
         TextSnapshot {
-            cols: CHARS_PER_LINE,
+            cols,
             rows,
             cells,
             cursor: (self.col, self.row),
@@ -394,10 +319,14 @@ impl FramebufferWriter {
     }
 
     /// Опубликовать всю живую текстовую сетку в `/dev/vtconsole0`.
-    ///
-    /// Вызывается после scroll/clear/repaint: инкрементально публикуются только
-    /// одиночные клетки, а сдвиг строк меняет всю матрицу.
     fn publish_all(&self) {
+        if !self.owns_vt_surface() {
+            return;
+        }
+        // Размер снимка теперь пропорционален экрану (59×240 клеток на 1080p,
+        if !crate::drivers::vtsurface::is_active() {
+            return;
+        }
         let snap = self.text_snapshot();
         crate::drivers::vtsurface::publish_shell_full(
             &snap.cells,
@@ -413,7 +342,6 @@ impl FramebufferWriter {
         self.col = 0;
         self.row = 0;
         // A cleared screen has no history to scroll back into: keeping it would
-        // let the wheel resurrect output the user just wiped (`clear`).
         self.scroll.clear();
         for cell in self.grid.iter_mut() {
             *cell = b' ';
@@ -441,33 +369,41 @@ impl FramebufferWriter {
             self.width.saturating_sub(1),
             self.height.saturating_sub(1),
         ));
-        crate::drivers::vtsurface::publish_shell_clear(self.fg_color, self.bg_color);
-        crate::drivers::vtsurface::publish_shell_cursor(0, 0, true);
+        if self.owns_vt_surface() {
+            crate::drivers::vtsurface::publish_shell_clear(self.fg_color, self.bg_color);
+            crate::drivers::vtsurface::publish_shell_cursor(0, 0, true);
+        }
+    }
+
+    /// Публикует ли этот писатель свою сетку в `/dev/vtconsole0`.
+    /// Только boot-консоль: `vtconsole0` — её контракт с desktop-композитором
+    fn owns_vt_surface(&self) -> bool {
+        matches!(self.target, FbTarget::Mmio)
     }
 
     /// Record `ch` at grid cell `(col, row)`; out-of-range writes are dropped.
     fn set_cell(&mut self, col: usize, row: usize, ch: u8) {
-        if col < CHARS_PER_LINE && row < MAX_LINES {
-            let idx = row * CHARS_PER_LINE + col;
+        if col < self.cols && row < self.rows {
+            let idx = row * self.cols + col;
             self.grid[idx] = ch;
             self.grid_fg[idx] = self.fg_color;
             // Инкрементальная публикация в /dev/vtconsole0. Пока поверхности
-            // никто не открыл, `publish_shell_cell` — один atomic load.
-            crate::drivers::vtsurface::publish_shell_cell(
-                col,
-                row,
-                ch,
-                self.fg_color,
-                self.bg_color,
-            );
+            if self.owns_vt_surface() {
+                crate::drivers::vtsurface::publish_shell_cell(
+                    col,
+                    row,
+                    ch,
+                    self.fg_color,
+                    self.bg_color,
+                );
+            }
         }
     }
 
     /// The character recorded at grid cell `(col, row)`, or a space outside the
-    /// grid. Used to restore the glyph a caret was drawn over.
     fn cell_char(&self, col: usize, row: usize) -> u8 {
-        if col < CHARS_PER_LINE && row < MAX_LINES {
-            self.grid[row * CHARS_PER_LINE + col]
+        if col < self.cols && row < self.rows {
+            self.grid[row * self.cols + col]
         } else {
             b' '
         }
@@ -475,19 +411,14 @@ impl FramebufferWriter {
 
     /// The foreground color cell `(col, row)` was drawn in.
     fn cell_fg(&self, col: usize, row: usize) -> u32 {
-        if col < CHARS_PER_LINE && row < MAX_LINES {
-            self.grid_fg[row * CHARS_PER_LINE + col]
+        if col < self.cols && row < self.rows {
+            self.grid_fg[row * self.cols + col]
         } else {
             0xFFFFFF
         }
     }
 
     /// Copy `[from_col, to_col)` of `row` into `out` as a `String`.
-    ///
-    /// This is how text is copied off the screen: the model is the only record of
-    /// what is displayed, and reading it back avoids re-deriving text from glyphs.
-    /// Out-of-range coordinates are clipped rather than refused, so a caller
-    /// copying a selection that runs off the end simply gets the part that exists.
     fn row_text(
         &self,
         row: usize,
@@ -495,10 +426,11 @@ impl FramebufferWriter {
         to_col: usize,
         out: &mut alloc::string::String,
     ) {
-        let from = from_col.min(CHARS_PER_LINE);
-        let to = to_col.min(CHARS_PER_LINE);
+        let from = from_col.min(self.cols);
+        let to = to_col.min(self.cols);
+        let row = row.min(self.rows - 1);
         for col in from..to {
-            let ch = self.grid[row.min(MAX_LINES - 1) * CHARS_PER_LINE + col];
+            let ch = self.grid[row * self.cols + col];
             // The grid holds console bytes (printable ASCII, see `write_char`).
             out.push(ch as char);
         }
@@ -526,7 +458,7 @@ impl FramebufferWriter {
                 }
             }
             32..=126 => {
-                if self.col >= CHARS_PER_LINE {
+                if self.col >= self.cols {
                     self.col = 0;
                     self.row += 1;
                     if self.row >= max_rows {
@@ -539,16 +471,14 @@ impl FramebufferWriter {
             }
             _ => {}
         }
-        crate::drivers::vtsurface::publish_shell_cursor(self.col, self.row, true);
+        if self.owns_vt_surface() {
+            crate::drivers::vtsurface::publish_shell_cursor(self.col, self.row, true);
+        }
     }
 
     /// Number of text rows the console may use, leaving room for the bottom
-    /// status bar. Derived from the actual screen height so low-resolution
-    /// modes (e.g. 800×600, where 37 full rows would collide with the status
-    /// bar) reserve a row for it rather than overdrawing or clipping the bar.
     fn text_rows(&self) -> usize {
-        let avail = self.height.saturating_sub(STATUS_BAR_HEIGHT) / CHAR_HEIGHT;
-        avail.min(MAX_LINES).max(1)
+        self.rows
     }
 
     fn draw_char(&mut self, ch: u8, col: usize, row: usize) {
@@ -568,12 +498,9 @@ impl FramebufferWriter {
                 let cov = glyph_coverage(glyph, dx, dy);
                 if cov == 0 && !self.opaque_bg {
                     // Transparent console (wallpaper active): an empty pixel must
-                    // leave the picture behind the glyph alone.
                     continue;
                 }
                 // Opaque console: blend against the cell background. Transparent:
-                // blend against whatever is already in the frame, so a glyph sits on
-                // the wallpaper instead of stamping a rectangle over it.
                 let base = if self.opaque_bg {
                     self.bg_color
                 } else {
@@ -608,24 +535,11 @@ impl FramebufferWriter {
     }
 
     /// Push everything drawn since the last flush to the framebuffer.
-    ///
-    /// Copies only the tracked bounding box rather than the whole surface: a cursor
-    /// blink touches 2x18 pixels and a typed character one text row, and copying
-    /// 1280x800 pixels for those is what made the editor feel slow under TCG.
-    /// Returns whether anything was flushed.
-    ///
-    /// The box is trustworthy because **every** write to `back` goes through
-    /// [`Self::put_pixel`] (which widens it) and the two bulk moves widen it
-    /// explicitly: [`Self::scroll`] marks the whole text area, [`Self::clear`] the
     /// whole surface. Overlays that must *not* count as frame damage (the software
-    /// cursor) draw with [`Self::quiet`] set and push themselves via
-    /// [`Self::flush_rect`]. A bug that bypasses `put_pixel` would show as a stale
-    /// rectangle, so keep new drawing primitives going through it.
     pub fn flush(&mut self) -> bool {
-        if takeover_active() {
+        // Только реальный scanout отдаётся композитору: offscreen-сессия пишет в
+        if self.owns_vt_surface() && takeover_active() {
             // Экран у userspace-композитора: погасить накопленный dirty-box,
-            // чтобы после явного `release_takeover` (selftest) не выстрелить
-            // устаревшим кадром поверх чужой отрисовки.
             self.dirty = None;
             return false;
         }
@@ -637,7 +551,6 @@ impl FramebufferWriter {
         }
         // `mark_dirty` only ever records in-bounds pixels, but the box is clipped
         // here anyway: a future caller that sets `dirty` by hand must not be able to
-        // index outside the buffer.
         let x1 = x1.min(self.width - 1);
         let y1 = y1.min(self.height - 1);
         if x0 >= self.width || y0 >= self.height || x0 > x1 || y0 > y1 {
@@ -648,65 +561,68 @@ impl FramebufferWriter {
     }
 
     /// Set whether pixel writes are "quiet" (see [`Self::quiet`]).
-    ///
-    /// Used by the software cursor around its save/restore/draw sequence: those
     /// pixels are pushed by [`Self::flush_rect`] and must not schedule a
-    /// full-surface flush.
     pub fn set_quiet(&mut self, quiet: bool) {
         self.quiet = quiet;
     }
 
     /// Push just one rectangle of the shadow buffer to the device.
-    ///
-    /// A side channel for overlays that have their own flush: unlike [`Self::flush`]
-    /// it does not consume the dirty box, so a caller that just wants these pixels
-    /// on the device (the software cursor) does not force a frame flush later.
-    /// Rectangles are clipped to the surface; an empty intersection is a no-op.
     pub fn flush_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        if takeover_active()
-            || self.bpp < 3
-            || w == 0
-            || h == 0
-            || x >= self.width
-            || y >= self.height
-        {
+        if self.bpp < 3 || w == 0 || h == 0 || x >= self.width || y >= self.height {
             return;
         }
         let x1 = (x + w).min(self.width);
         let y1 = (y + h).min(self.height);
         let row_bytes = (x1 - x) * self.bpp;
         let src_base = y * self.pitch + x * self.bpp;
-        // SAFETY: `x1 <= width` and `y1 <= height`, so every offset stays inside
-        // the `pitch * height` shadow buffer and inside the device surface of the
-        // same geometry; the spans do not overlap (kernel RAM vs MMIO).
-        unsafe {
-            let fb = self.fb_addr as *mut u8;
-            for row in 0..(y1 - y) {
-                let offset = src_base + row * self.pitch;
-                core::ptr::copy_nonoverlapping(
-                    self.back.as_ptr().add(offset),
-                    fb.add(offset),
-                    row_bytes,
+        match self.target {
+            // Offscreen-сессия: кадры поверхности не смежны физически, поэтому
+            // и каждый flush двигает `generation` — контракт `vtfb1`.
+            FbTarget::Offscreen(session) => {
+                super::offscreen::write_rect(
+                    session,
+                    x,
+                    y,
+                    x1 - x,
+                    y1 - y,
+                    &self.back,
+                    self.pitch,
+                    self.bpp,
                 );
+            }
+            FbTarget::Mmio => {
+                // Экран у userspace-композитора: kernel-консоль не рисует поверх
+                if takeover_active() {
+                    return;
+                }
+                // SAFETY: `x1 <= width` and `y1 <= height`, so every offset stays inside
+                // the `pitch * height` shadow buffer and inside the device surface of the
+                // same geometry; the spans do not overlap (kernel RAM vs MMIO).
+                unsafe {
+                    let fb = self.fb_addr as *mut u8;
+                    for row in 0..(y1 - y) {
+                        let offset = src_base + row * self.pitch;
+                        core::ptr::copy_nonoverlapping(
+                            self.back.as_ptr().add(offset),
+                            fb.add(offset),
+                            row_bytes,
+                        );
+                    }
+                }
             }
         }
     }
 
     fn scroll(&mut self) {
         // Scroll only the text region (the usable rows), leaving the reserved
-        // status-bar strip at the bottom of the screen untouched.
         let rows = self.text_rows();
         // The row that is about to leave the top of the grid becomes history.
-        // Taken from the model (chars + per-cell colour), not from the pixels:
-        // the pixels of a transparent console have a wallpaper behind them and
-        // cannot be read back as text.
         self.scroll.push(self.row_snapshot(0));
         {
             let line_bytes = CHAR_HEIGHT * self.pitch;
             let text_px = rows * CHAR_HEIGHT;
             let move_bytes = (text_px - CHAR_HEIGHT) * self.pitch;
             // Shift the shadow copy; the device catches up on the next `flush`, which
-            // is why the whole text area is marked dirty rather than a rectangle.
             self.back
                 .copy_within(line_bytes..line_bytes + move_bytes, 0);
             let last_line_offset = (text_px - CHAR_HEIGHT) * self.pitch;
@@ -721,25 +637,22 @@ impl FramebufferWriter {
             ));
         }
         // The model must move with the pixels: a caret or a selection computed
-        // from a stale grid would point at the wrong row for the rest of the
-        // session. Shift up by one row over the same `rows` the pixels moved.
+        let cols = self.cols;
         for row in 0..rows.saturating_sub(1) {
-            let src = (row + 1) * CHARS_PER_LINE;
-            let dst = row * CHARS_PER_LINE;
-            for col in 0..CHARS_PER_LINE {
+            let src = (row + 1) * cols;
+            let dst = row * cols;
+            for col in 0..cols {
                 self.grid[dst + col] = self.grid[src + col];
                 self.grid_fg[dst + col] = self.grid_fg[src + col];
             }
         }
-        let last = (rows - 1) * CHARS_PER_LINE;
-        for col in 0..CHARS_PER_LINE {
+        let last = (rows - 1) * cols;
+        for col in 0..cols {
             self.grid[last + col] = b' ';
             self.grid_fg[last + col] = self.fg_color;
         }
         self.row = rows - 1;
         // A scrolled-back view must not jump when output arrives: `push` moved the
-        // view offset with the ring, and the pixels are re-rendered so the user
-        // keeps reading the same absolute rows.
         if self.scroll.view() > 0 {
             self.render_view();
         }
@@ -747,40 +660,35 @@ impl FramebufferWriter {
     }
 
     /// Copy grid row `row` into an owned history row.
-    fn row_snapshot(&self, row: usize) -> super::scrollback::Row<CHARS_PER_LINE> {
-        let base = row.min(MAX_LINES - 1) * CHARS_PER_LINE;
-        let mut out = super::scrollback::Row::<CHARS_PER_LINE>::blank(self.fg_color);
-        out.chars
-            .copy_from_slice(&self.grid[base..base + CHARS_PER_LINE]);
-        out.fg
-            .copy_from_slice(&self.grid_fg[base..base + CHARS_PER_LINE]);
-        out
+    fn row_snapshot(&self, row: usize) -> super::scrollback::Row {
+        let base = row.min(self.rows - 1) * self.cols;
+        super::scrollback::Row::from_cells(
+            &self.grid[base..base + self.cols],
+            &self.grid_fg[base..base + self.cols],
+        )
     }
 
     /// Paint the current scroll view into the shadow buffer.
-    ///
-    /// Screen row `r` shows history row `len - view + r` while `r < view`, and
-    /// live grid row `r - view` below that. The live grid itself is untouched —
-    /// this is a view, not a scroll — so the caret/selection model still describes
-    /// the live screen and returning to the bottom is a repaint, not a restore.
-    ///
     /// Cells are painted with an explicit background: a history row must fully
-    /// replace what was on screen. On a transparent console (wallpaper active)
-    /// this means the wallpaper is not visible *through* the text while scrolled
-    /// back; the shell repaints the wallpaper when the view returns to the bottom.
     fn render_view(&mut self) {
         let (cols, rows) = self.text_grid();
         let view = self.scroll.view();
         let bg = self.bg_color;
         for row in 0..rows {
             if row < view {
-                let Some(hist) = self.scroll.view_row(row) else {
+                if self.scroll.view_row(row).is_none() {
                     continue;
-                };
-                let chars = hist.chars;
-                let fg = hist.fg;
+                }
                 for col in 0..cols {
-                    self.paint_cell_with_bg(col, row, chars[col], fg[col], bg, true);
+                    // Copy the two cells out of the history row first: the row is
+                    let (ch, fg) = {
+                        let hist = self.scroll.view_row(row).expect("row checked above");
+                        (
+                            hist.chars.get(col).copied().unwrap_or(b' '),
+                            hist.fg.get(col).copied().unwrap_or(self.fg_color),
+                        )
+                    };
+                    self.paint_cell_with_bg(col, row, ch, fg, bg, true);
                 }
             } else {
                 let grid_row = row - view;
@@ -792,8 +700,6 @@ impl FramebufferWriter {
             }
         }
         // `paint_cell_with_bg` widens the dirty box per pixel; force the whole
-        // text region so a view that happens to repaint identical cells still
-        // reaches the device after a wallpaper repaint.
         self.dirty = Some(match self.dirty {
             None => (
                 0,
@@ -811,7 +717,6 @@ impl FramebufferWriter {
     }
 
     /// Scroll the console view by `delta` rows (positive = older). Returns whether
-    /// the view moved; the caller flushes.
     pub fn scroll_view(&mut self, delta: i32) -> bool {
         if !self.scroll.scroll(delta) {
             return false;
@@ -850,19 +755,16 @@ impl FramebufferWriter {
     }
 
     /// Sets the foreground color used for lit glyph pixels in `write_char`.
-    /// The background/clear color is unaffected. Defaults to `DEFAULT_FG`.
     pub fn set_fg_color(&mut self, color: u32) {
         self.fg_color = color;
     }
 
     /// Sets the background colour: unlit glyph pixels, the `clear` fill, and the
-    /// background of a cell painted without one. Defaults to `DEFAULT_BG`.
     pub fn set_bg_color(&mut self, color: u32) {
         self.bg_color = color;
     }
 
     /// See [`FramebufferWriter::opaque_bg`]. `false` makes the console paint glyphs
-    /// only, so whatever is behind them — a wallpaper — stays visible.
     pub fn set_opaque_bg(&mut self, opaque: bool) {
         self.opaque_bg = opaque;
     }
@@ -874,10 +776,6 @@ impl FramebufferWriter {
     }
 
     /// Redraw every cell of the model into the shadow buffer.
-    ///
-    /// `clear` wipes the pixels, so anything that repaints the background (a
-    /// wallpaper, a theme switch) has to put the text back. This walks the model
-    /// rather than a screen scrape, so what reappears is exactly what was there.
     pub fn repaint_grid(&mut self) {
         let (cols, rows) = self.text_grid();
         for row in 0..rows {
@@ -885,8 +783,6 @@ impl FramebufferWriter {
                 let ch = self.cell_char(col, row);
                 let fg = self.cell_fg(col, row);
                 // Not `explicit_bg`: a transparent console must leave the wallpaper
-                // behind an empty cell alone, otherwise every repaint stamps the
-                // console background back over the picture.
                 self.paint_cell_with_bg(col, row, ch, fg, self.bg_color, false);
             }
         }
@@ -896,50 +792,32 @@ impl FramebufferWriter {
     // ─── Text-cursor support (the blinking caret) ───
 
     /// Current text cursor as `(col, row)`, in character cells.
-    ///
-    /// This is where the *next* character would land, which is what makes a
-    /// mid-line caret computable at all: the shell knows how many characters it
-    /// has printed after the caret, so it can walk back from here.
     pub fn cursor_cell(&self) -> (usize, usize) {
         (self.col, self.row)
     }
 
     /// Place the text cursor at cell `(col, row)`. Out-of-range values are
-    /// clamped to the usable text grid, so a caller handing the screen back
-    /// from the VT emulator can never park the console inside the status bar.
     pub fn set_cursor(&mut self, col: usize, row: usize) {
         let (cols, rows) = self.text_grid();
         self.col = col.min(cols.saturating_sub(1));
         self.row = row.min(rows.saturating_sub(1));
-        crate::drivers::vtsurface::publish_shell_cursor(self.col, self.row, true);
+        if self.owns_vt_surface() {
+            crate::drivers::vtsurface::publish_shell_cursor(self.col, self.row, true);
+        }
     }
 
     /// Number of character columns on one text row, and the number of text rows
-    /// the console may use (the status bar is excluded).
     pub fn text_grid(&self) -> (usize, usize) {
-        (CHARS_PER_LINE, self.text_rows())
+        (self.cols, self.text_rows())
     }
 
     /// Repaint cell `(col, row)` with `ch`, **without moving the text cursor**.
-    ///
-    /// `write_char` cannot be used to touch a cell that is not the current one:
-    /// it advances `col`/`row`, so using it to erase a caret would walk the
-    /// console forward and eventually scroll. This paints in place, so a caller
-    /// can erase a caret and draw a new one anywhere on the grid while the
-    /// console's own position stays exactly where it was.
-    ///
-    /// `color` is the glyph color for this cell only; the writer's `fg_color` is
-    /// left alone, so a caret's color cannot leak into subsequent output.
     pub fn paint_cell(&mut self, col: usize, row: usize, ch: u8, color: u32) {
         let bg = self.bg_color;
         self.paint_cell_with_bg(col, row, ch, color, bg, true);
     }
 
     /// As [`paint_cell`](Self::paint_cell), with an explicit cell background.
-    ///
-    /// The background is what makes a text selection readable: inverting the cell
-    /// is visible where a foreground change would be lost against text of the same
-    /// color.
     pub fn paint_cell_with_bg(
         &mut self,
         col: usize,
@@ -954,7 +832,6 @@ impl FramebufferWriter {
             return;
         }
         // Draw the glyph's own pixels in `color`, everything else in `bg`, so
-        // repainting a cell fully replaces what was there.
         let x = col * CHAR_WIDTH;
         let y = row * CHAR_HEIGHT;
         let glyph = get_glyph(ch);
@@ -982,12 +859,6 @@ impl FramebufferWriter {
     }
 
     /// Paint a vertical bar in the **left** pixel column of cell `(col, row)`,
-    /// leaving the cell's own glyph pixels in their columns alone.
-    ///
-    /// A bar rather than a block on purpose: a block would hide the character it
-    /// sits on, and the caret's job here is to show where text will go, not to
-    /// replace it. `top_skip`/`height` bound the bar inside the 16-pixel cell so
-    /// the caller can make it shorter than the letters.
     pub fn paint_cell_bar(&mut self, col: usize, row: usize, color: u32, height: usize) {
         let (max_cols, max_rows) = self.text_grid();
         if col >= max_cols || row >= max_rows {
@@ -1005,8 +876,6 @@ impl FramebufferWriter {
     }
 
     // ─── Graphics primitives (used by `paint`, the cursor, the status bar) ───
-    //
-    // These give callers raw pixel-level access to the framebuffer behind the
     // same lock as text output. All are bounds-checked through `put_pixel`, so
     // out-of-range coordinates are silently clipped (never panic).
 
@@ -1021,8 +890,6 @@ impl FramebufferWriter {
     }
 
     /// Read a single pixel back from the framebuffer. Returns `0` for
-    /// out-of-range coordinates. Used for the software cursor's
-    /// save/restore and for the flood-fill seed sample.
     pub fn get_pixel(&self, x: usize, y: usize) -> u32 {
         if x >= self.width || y >= self.height {
             return 0;
@@ -1030,7 +897,6 @@ impl FramebufferWriter {
         let offset = y * self.pitch + x * self.bpp;
         // Read the shadow copy, not the device: the device is only current up to the
         // last `flush`, and a caller that saved pixels and restored them must see the
-        // same bytes it drew.
         if self.bpp >= 3 {
             let b = self.back[offset] as u32;
             let g = self.back[offset + 1] as u32;
@@ -1099,7 +965,6 @@ impl FramebufferWriter {
     }
 
     /// A line with adjustable thickness (square brush of `thick` pixels),
-    /// used by the `paint` pencil/line tools.
     pub fn draw_thick_line(
         &mut self,
         x0: isize,
@@ -1200,7 +1065,6 @@ impl FramebufferWriter {
     }
 
     /// Copy a `w×h` block of pixels from `src` (row stride `src_stride`) to the
-    /// framebuffer at `(dx, dy)`. Used by `paint` to restore canvas regions.
     pub fn blit(
         &mut self,
         dx: usize,
@@ -1226,8 +1090,6 @@ impl FramebufferWriter {
     }
 
     /// Draw one glyph at an arbitrary pixel position with explicit fg/bg
-    /// (bg is painted for the unlit pixels). Used by the status bar and the
-    /// `paint` toolbar, which need pixel-precise text outside the text grid.
     pub fn draw_glyph_px(&mut self, ch: u8, px: usize, py: usize, fg: u32, bg: u32) {
         let glyph = get_glyph(ch);
         for dy in 0..CHAR_HEIGHT {
@@ -1239,7 +1101,6 @@ impl FramebufferWriter {
     }
 
     /// Draw an ASCII string at a pixel position (left to right). Non-printable
-    /// bytes render as the font's fallback box.
     pub fn draw_text_px(&mut self, px: usize, py: usize, s: &str, fg: u32, bg: u32) {
         let mut x = px;
         for b in s.bytes() {
@@ -1249,14 +1110,11 @@ impl FramebufferWriter {
     }
 
     /// Pixel `y` of the top of the reserved status-bar strip at the bottom of
-    /// the screen. Text output never scrolls into this region (`text_rows`
-    /// reserves it).
     fn status_bar_top(&self) -> usize {
         self.height.saturating_sub(STATUS_BAR_HEIGHT)
     }
 
     /// Repaint the bottom status bar: a colored strip with left- and
-    /// right-aligned text.
     pub fn draw_status_bar(&mut self, left: &str, right: &str) {
         let top = self.status_bar_top();
         if top + STATUS_BAR_HEIGHT > self.height {
@@ -1296,6 +1154,17 @@ impl FbWriter {
         }
     }
 
+    /// Подменить содержимое писателя (сессия окна: свой offscreen-экземпляр).
+    /// Писатель строится ДО взятия лока: `FramebufferWriter::with_info` не
+    pub fn replace(&self, writer: FramebufferWriter) {
+        *self.inner.lock() = Some(writer);
+    }
+
+    /// Погасить писателя (задача сессии вышла).
+    pub fn replace_none(&self) {
+        *self.inner.lock() = None;
+    }
+
     pub fn init(&self) {
         if self.inner.lock().is_some() {
             return;
@@ -1303,7 +1172,6 @@ impl FbWriter {
         // Build the writer OUTSIDE the lock: `FramebufferWriter::new()` logs via
         // the facade, which fans out to this same console and re-locks
         // `self.inner`. Holding the lock across new()/logging would deadlock the
-        // non-reentrant spinlock.
         let writer = FramebufferWriter::new();
         let succeeded = writer.is_some();
         {
@@ -1328,11 +1196,6 @@ impl FbWriter {
     }
 
     /// Write formatted arguments and push the result to the device.
-    ///
-    /// This is the `fb_print!` path. Without the flush the text only lands in the
-    /// shadow buffer and the screen stays black until something else happens to
-    /// flush: that is exactly how the first-boot `[provision] ... [Y/n]` prompt
-    /// came up on an empty screen and only appeared once the answer was typed.
     pub fn write_fmt_now(&self, args: fmt::Arguments) {
         self.write_fmt(args);
         self.flush();
@@ -1345,14 +1208,12 @@ impl FbWriter {
     }
 
     /// Whether a framebuffer is attached, i.e. whether anything drawn here can
-    /// be seen. A serial-only boot has none, and a UI that would otherwise block
     /// waiting for input must know to skip itself.
     pub fn is_ready(&self) -> bool {
         self.inner.lock().is_some()
     }
 
     /// Sets the framebuffer foreground (glyph) color, locking the inner writer.
-    /// No-op if the framebuffer never initialized.
     pub fn set_fg_color(&self, color: u32) {
         if let Some(ref mut writer) = *self.inner.lock() {
             writer.set_fg_color(color);
@@ -1367,12 +1228,7 @@ impl FbWriter {
     }
 
     /// The console's current foreground and background colours.
-    ///
     /// The VT emulator draws its own cells, so it must start from the *current*
-    /// palette rather than its own idea of black-on-white: without this, the
-    /// first byte a compat process writes repaints the themed console in the
-    /// driver defaults (and a cleared VT area came out pure black over a themed
-    /// background). `(DEFAULT_FG, DEFAULT_BG)` before initialization.
     pub fn colors(&self) -> (u32, u32) {
         self.inner
             .lock()
@@ -1382,10 +1238,6 @@ impl FbWriter {
     }
 
     /// Move the text cursor to cell `(col, row)`, as if the console had printed
-    /// its way there. Used to hand the screen between the shell's console writer
-    /// and the VT emulator: both render into the same framebuffer, so their
-    /// cursors have to be kept in step or the next writer overwrites the other's
-    /// output (and every `lxrun` pushed the prompt one line further down).
     pub fn set_cursor_cell(&self, col: usize, row: usize) {
         if let Some(ref mut writer) = *self.inner.lock() {
             writer.set_cursor(col, row);
@@ -1407,7 +1259,6 @@ impl FbWriter {
     }
 
     /// Redraw the retained grid into the shadow buffer (see
-    /// [`FramebufferWriter::repaint_grid`]). The device catches up on `flush`.
     pub fn repaint_grid(&self) {
         if let Some(ref mut writer) = *self.inner.lock() {
             writer.repaint_grid();
@@ -1415,9 +1266,6 @@ impl FbWriter {
     }
 
     /// Run `f` with exclusive access to the raw [`FramebufferWriter`], returning
-    /// its result (or `None` if the framebuffer never initialized).
-    ///
-    /// This is the batch graphics entry point used by `paint` and the software
     /// cursor: locking once per logical operation avoids re-locking per pixel.
     /// The lock disables interrupts while held, so the closure must not block
     /// or log (logging re-locks this same console and would deadlock).
@@ -1442,9 +1290,6 @@ impl FbWriter {
     }
 
     /// Copy one row of the text grid into `out`, as `[from_col, to_col)`.
-    ///
-    /// The console is the only record of what is on screen, so copying text off it
-    /// goes through here rather than re-deriving characters from pixels.
     pub fn read_row(&self, row: usize, from_col: usize, to_col: usize) -> alloc::string::String {
         let mut out = alloc::string::String::new();
         if let Some(writer) = self.inner.lock().as_ref() {
@@ -1454,12 +1299,6 @@ impl FbWriter {
     }
 
     /// Paint cell `(col, row)` as selected: `bg` fills the cell, the glyph is
-    /// drawn in `fg` on top.
-    ///
-    /// A selection has to be visible *over* ordinary text, which a foreground-only
-    /// change cannot do — so this is the one place that paints a cell background.
-    /// It restores the glyph from the model, so clearing a selection is the same
-    /// call with the console's own colors.
     pub fn paint_cell_selected(&self, col: usize, row: usize, fg: u32, bg: u32, restore: bool) {
         if let Some(ref mut writer) = *self.inner.lock() {
             let (max_cols, max_rows) = writer.text_grid();
@@ -1468,7 +1307,6 @@ impl FbWriter {
             }
             let ch = writer.cell_char(col, row);
             // Restoring uses the color the cell was drawn in, not a default: the
-            // pixels do not remember, but the model does.
             let color = if restore {
                 writer.cell_fg(col, row)
             } else {
@@ -1480,12 +1318,6 @@ impl FbWriter {
     }
 
     /// Push the changed rectangle of the shadow buffer to the framebuffer.
-    ///
-    /// Drawing goes to RAM (see `FramebufferWriter::back`); nothing reaches the
-    /// device until this is called. Callers that expect the screen to be current —
-    /// the shell and the editor, at the end of every repaint — call it once per
-    /// frame, which is what turns tens of thousands of uncached pixel writes into a
-    /// few linear row copies.
     pub fn flush(&self) {
         if let Some(ref mut writer) = *self.inner.lock() {
             writer.flush();
@@ -1493,7 +1325,6 @@ impl FbWriter {
     }
 
     /// Scroll the console view by `delta` rows (positive = older). See
-    /// [`FramebufferWriter::scroll_view`]; no-op before initialization.
     pub fn scroll_view(&self, delta: i32) -> bool {
         self.inner
             .lock()
@@ -1526,7 +1357,6 @@ impl FbWriter {
     }
 
     /// The console's current text cursor cell as `(col, row)`, or `None` when the
-    /// framebuffer is uninitialized (serial-only boot).
     pub fn cursor_cell(&self) -> Option<(usize, usize)> {
         self.inner.lock().as_ref().map(|w| w.cursor_cell())
     }
@@ -1541,19 +1371,13 @@ impl FbWriter {
     }
 
     /// Draw a blinking caret as a vertical bar in cell `(col, row)`.
-    ///
-    /// `visible = false` erases a caret previously drawn at that cell by
-    /// repainting the glyph underneath it, so the caller keeps the character it
     /// is sitting on. Both directions go through one method because they must be
-    /// exact inverses: a caret erased at a different cell than it was drawn at
-    /// leaves a stray bar on the screen.
     pub fn paint_caret(&self, col: usize, row: usize, visible: bool, color: u32, height: usize) {
         if let Some(ref mut writer) = *self.inner.lock() {
             if visible {
                 writer.paint_cell_bar(col, row, color, height);
             } else {
                 // Repaint the cell's glyph in the console's own foreground color
-                // so the letter the caret was covering comes back.
                 let fg = writer.fg_color;
                 let ch = writer.cell_char(col, row);
                 writer.paint_cell(col, row, ch, fg);
@@ -1565,17 +1389,11 @@ impl FbWriter {
 impl crate::drivers::Console for FbWriter {
     fn write_str(&self, s: &str) {
         // Keep the software mouse cursor coherent -- hide it
-        // around the glyph write so scrolling/overdraw never captures or
-        // restores a stale background (see drivers::cursor::text_begin).
         crate::drivers::cursor::text_begin();
         // Lock the inner writer and route the string through the existing
-        // glyph-rendering path. No-op if the framebuffer never initialized.
         if let Some(ref mut writer) = *self.inner.lock() {
             writer.write_string(s);
             // A line end is the natural frame boundary of a scrolling console
-            // (the logging facade writes tag + message + "\n" as separate
-            // chunks). Without this push the boot log lives only in RAM and the
-            // device stays black until some other component flushes.
             if s.contains('\n') {
                 writer.flush();
             }
@@ -1584,150 +1402,210 @@ impl crate::drivers::Console for FbWriter {
     }
 }
 
-static FB_WRITER: FbWriter = FbWriter::new();
+/// Писатели консолей: `[0]` — boot/shell-консоль на scanout, `[i >= 1]` —
+static WRITERS: [FbWriter; crate::drivers::session_route::MAX_SESSIONS] =
+    [const { FbWriter::new() }; crate::drivers::session_route::MAX_SESSIONS];
+
+/// Писатель текущей задачи.
+pub fn writer_for_current() -> &'static FbWriter {
+    writer_for(crate::drivers::session::current())
+}
+
+/// Писатель конкретной сессии (`0` — boot).
+pub fn writer_for(session: usize) -> &'static FbWriter {
+    let index = if session < WRITERS.len() { session } else { 0 };
+    &WRITERS[index]
+}
 
 pub fn init() {
-    FB_WRITER.init();
+    WRITERS[0].init();
 }
 
-/// Accessor returning the static framebuffer [`Console`](crate::drivers::Console)
-/// handle, for use by the logging facade and other consumers.
+/// Поднять offscreen-консоль сессии `session >= 1`.
+/// Геометрия берётся у boot-экрана (окно имеет размер экрана по контракту
+pub fn init_session(session: usize) -> bool {
+    if session == crate::drivers::session_route::BOOT_SESSION
+        || session >= crate::drivers::session_route::MAX_SESSIONS
+    {
+        return false;
+    }
+    let Some(info) = boot_info() else {
+        return false;
+    };
+    let Some(geometry) = super::offscreen::alloc(
+        session,
+        info.width as usize,
+        info.height as usize,
+        // `FbInfo.bpp` — БИТЫ (32); геометрия поверхности считает БАЙТЫ на
+        (info.bpp / 8) as usize,
+    ) else {
+        return false;
+    };
+    // Поверхность обязана иметь ту же раскладку, что писатель: никакого
+    let offscreen_info = FbInfo {
+        phys: 0,
+        smem_len: geometry.total_bytes as u64,
+        width: geometry.width as u32,
+        height: geometry.height as u32,
+        pitch: geometry.stride as u32,
+        bpp: 32,
+        red_offset: info.red_offset,
+        red_length: info.red_length,
+        green_offset: info.green_offset,
+        green_length: info.green_length,
+        blue_offset: info.blue_offset,
+        blue_length: info.blue_length,
+        transp_offset: 0,
+        transp_length: 0,
+    };
+    super::offscreen::clear(session);
+    writer_for(session).replace(FramebufferWriter::with_info(
+        offscreen_info,
+        FbTarget::Offscreen(session),
+        0,
+    ));
+    true
+}
+
+/// Погасить писателя сессии (задача вышла / окно закрыто).
+/// mmap-отображения клиента (контракт `vtfb1` — кадры не возвращаются в PMM,
+pub fn reset_session(session: usize) {
+    if session == crate::drivers::session_route::BOOT_SESSION
+        || session >= crate::drivers::session_route::MAX_SESSIONS
+    {
+        return;
+    }
+    writer_for(session).replace_none();
+}
+
+/// Геометрия boot-экрана (не зависит от текущей задачи).
+pub fn boot_info() -> Option<FbInfo> {
+    WRITERS[0].with(|w| w.info())
+}
+
+/// Accessor returning the framebuffer [`Console`](crate::drivers::Console) handle
 pub fn console() -> &'static FbWriter {
-    &FB_WRITER
+    writer_for_current()
 }
 
-/// Whether the framebuffer console can display anything yet.
+/// Whether the framebuffer console of the current task can display anything yet.
 pub fn is_initialized() -> bool {
-    FB_WRITER.is_ready()
+    writer_for_current().is_ready()
 }
 
 pub fn _print(args: fmt::Arguments) {
     // Cursor-safe text output (see drivers::cursor::text_begin).
     crate::drivers::cursor::text_begin();
     // Push on every explicit print: callers of `fb_print!` are reacting to
-    // something (boot progress, a command's output, a prompt) and expect it on
-    // screen when the call returns, not whenever the next frame flush happens.
-    FB_WRITER.write_fmt_now(args);
+    writer_for_current().write_fmt_now(args);
     crate::drivers::cursor::text_end();
 }
 
 pub fn clear_screen() {
     // Hide the arrow first and capture its background *after* the wipe: clearing
-    // the screen while the cursor is drawn leaves its saved pixels describing the
-    // old frame, and the next `hide()` would blit that stale square back.
     crate::drivers::cursor::text_begin();
-    FB_WRITER.clear();
-    FB_WRITER.flush();
+    writer_for_current().clear();
+    writer_for_current().flush();
     crate::drivers::cursor::text_end();
 }
 
 /// Push the shadow buffer's changed rectangle to the framebuffer.
-///
-/// Every drawing call writes to RAM (`FramebufferWriter::back`); nothing reaches
-/// the device until this runs. That is what turns a full frame from tens of
-/// thousands of uncached MMIO stores into a few linear row copies, and it is why
 /// callers must flush once at the end of a repaint.
 pub fn flush() {
-    FB_WRITER.flush();
+    writer_for_current().flush();
 }
 
 /// Sets the framebuffer foreground (glyph) color via the global writer.
-/// Mirrors [`clear_screen`]; serial output is unaffected (color is
-/// framebuffer-only).
 pub fn set_fg_color(color: u32) {
-    FB_WRITER.set_fg_color(color);
+    writer_for_current().set_fg_color(color);
 }
 
 /// Sets the console background colour (unlit glyph pixels and the `clear` fill).
 pub fn set_bg_color(color: u32) {
-    FB_WRITER.set_bg_color(color);
+    writer_for_current().set_bg_color(color);
 }
 
 /// Makes the console paint glyphs only, leaving the pixels behind them alone.
-///
-/// Used by `shell::theme` when a wallpaper is active; the shell reinstates opaque
-/// painting when the wallpaper is switched back off.
 pub fn set_opaque_bg(opaque: bool) {
-    FB_WRITER.set_opaque_bg(opaque);
+    writer_for_current().set_opaque_bg(opaque);
 }
 
 /// Sets the status-bar strip colours via the global writer.
 pub fn set_status_colors(bg: u32, fg: u32) {
-    FB_WRITER.set_status_colors(bg, fg);
+    writer_for_current().set_status_colors(bg, fg);
 }
 
 /// Redraw the retained text grid into the shadow buffer and push it out.
-///
-/// Call after anything that wipes the pixels behind the text (wallpaper, theme
-/// switch, `clear`): the model is the only record of what was on screen.
 pub fn repaint_grid() {
-    FB_WRITER.repaint_grid();
-    FB_WRITER.flush();
+    writer_for_current().repaint_grid();
+    writer_for_current().flush();
 }
 
-/// Framebuffer dimensions in pixels via the global writer, `(0, 0)` if the
-/// framebuffer never initialized.
+/// Framebuffer dimensions in pixels via the current task's writer, `(0, 0)` if
 pub fn dimensions() -> (usize, usize) {
-    FB_WRITER.dimensions()
+    writer_for_current().dimensions()
+}
+
+/// Геометрия поверхности конкретной сессии (не зависит от текущей задачи).
+pub fn dimensions_for(session: usize) -> (usize, usize) {
+    writer_for(session).dimensions()
 }
 
 /// Геометрия Limine-фреймбуфера для `/dev/fb0`; `None` на serial-only boot.
 pub fn fb_info() -> Option<FbInfo> {
-    FB_WRITER.with(|w| w.info())
+    // Всегда boot-экземпляр: `/dev/fb0` — это scanout, и его геометрия не
+    boot_info()
 }
 
 /// Снимок живой текстовой сетки для `/dev/vtconsole0`; `None` на serial-only
-/// boot (тогда поверхность живёт сеткой 80×25 и остаётся пустой).
 pub fn text_snapshot() -> Option<TextSnapshot> {
-    FB_WRITER.with(|w| w.text_snapshot())
+    // Всегда boot-экземпляр: `vtconsole0` — снимок единственной kernel-консоли.
+    WRITERS[0].with(|w| w.text_snapshot())
 }
 
 /// The console's current foreground and background colours (see
-/// [`FbWriter::colors`]).
 pub fn colors() -> (u32, u32) {
-    FB_WRITER.colors()
+    writer_for_current().colors()
 }
 
 /// The console's current text cursor cell, or `None` when serial-only.
 pub fn cursor_cell() -> Option<(usize, usize)> {
-    FB_WRITER.cursor_cell()
+    writer_for_current().cursor_cell()
 }
 
 /// Place the console's text cursor at a cell (see [`FbWriter::set_cursor_cell`]).
 pub fn set_cursor_cell(col: usize, row: usize) {
-    FB_WRITER.set_cursor_cell(col, row);
+    writer_for_current().set_cursor_cell(col, row);
 }
 
 /// Run `f` with exclusive raw access to the framebuffer. See
-/// [`FbWriter::with`]. Returns `None` if the framebuffer never initialized.
 pub fn with<R>(f: impl FnOnce(&mut FramebufferWriter) -> R) -> Option<R> {
-    FB_WRITER.with(f)
+    writer_for_current().with(f)
 }
 
 /// Repaint the bottom status bar with left/right aligned text.
 pub fn draw_status_bar(left: &str, right: &str) {
-    FB_WRITER.draw_status_bar(left, right);
+    writer_for_current().draw_status_bar(left, right);
 }
 
 /// Scroll the console view by `delta` rows (positive = older text); returns
-/// whether anything moved. The caller is responsible for flushing.
 pub fn scroll_view(delta: i32) -> bool {
-    FB_WRITER.scroll_view(delta)
+    writer_for_current().scroll_view(delta)
 }
 
 /// Return the console view to the live bottom; returns whether it moved.
 pub fn scroll_reset() -> bool {
-    FB_WRITER.scroll_reset()
+    writer_for_current().scroll_reset()
 }
 
 /// `(view offset, retained history rows)` for the status bar and diagnostics.
 pub fn scroll_state() -> (usize, usize) {
-    FB_WRITER.scroll_state()
+    writer_for_current().scroll_state()
 }
 
 /// Text of the top visible history row while scrolled (diagnostics only).
 pub fn scroll_top_text() -> Option<alloc::string::String> {
-    FB_WRITER.scroll_top_text()
+    writer_for_current().scroll_top_text()
 }
 
 #[macro_export]

@@ -1,117 +1,233 @@
-//! Kernel-side состояние управляющего терминала: foreground process group.
-//!
-//! Консоль — управляющий терминал pagh. Каждый `Compat_Process` стартует с
-//! stdin/stdout/stderr, привязанными к ней, и — ровно как Linux tty — терминалом
-//! владеет ОДНА группа процессов за раз (`tcgetpgrp`/`tcsetpgrp`, то есть
-//! `TIOCGPGRP`/`TIOCSPGRP`). Чистая модель решения (какая группа владеет, что делает
-//! фоновый доступ, как валидируется аргумент `TIOCSPGRP`) живёт в
-//! [`crate::arch::x86_64::linux::tty`] и host-property-тестируется; этот модуль —
-//! kernel-side состояние и эффектный край:
-//!
-//! * владеет [`Spinlock`], держащим foreground pgid + `TOSTOP`;
-//! * резолвит «владельца ещё нет» в собственную группу shell ядра (владелец
-//!   терминала по умолчанию — shell, PID 1 — см. [`init_shell`]);
-//! * [`check_access`] — хук, который зовут пути чтения stdin/консоли и записи:
-//!   фоновое задание получает `SIGTTIN` (чтение) или `SIGTTOU` (запись при `TOSTOP`)
-//!   в очередь на всю свою группу процессов, а syscall падает с `EINTR`, так что
-//!   обычный путь доставки останавливает его на возврате из syscall.
-//!
-//! КТО ТАКОЕ JOB. Управлению доступом к терминалу подлежит только процесс, которому
-//! shell передал терминал (через `lxrun`/`fg`, см. `CompatState::tty_job`). Собственные
-//! неинтерактивные spawn'ы ядра (верификационные бинарники apt, selftest harness)
-//! терминал никогда не получали, и остановка одного из них из-за того, что shell
-//! владеет tty, подвесила бы загрузку или E2E-поток, который его ждёт. Форк-ребёнок
-//! наследует флаг, так что подпроцессы задания остаются под управлением терминала.
-//!
-//! Пределы доставки — сигнального слоя, не этого модуля: сигнал ставится в очередь и
-//! наблюдается на возврате из syscall (или проверкой `EINTR` блокирующего ожидания),
-//! так что фоновое задание, припаркованное в долгом вычислении ядра, остановится на
-//! следующей границе syscall, а не мгновенно.
+//! Kernel-side состояние управляющего терминала: **на каждую консольную сессию**.
+//! Чистая модель решения (какая группа владеет, что делает фоновый доступ, как
+//! * владеет спинлоками на сессию: foreground pgid + `TOSTOP` + `winsize`;
+//! * резолвит «владельца ещё нет» в собственную группу shell этой сессии
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::linux::errno::Errno;
 use crate::arch::x86_64::linux::signal;
-use crate::arch::x86_64::linux::signal_frame::{SIGTTIN, SIGTTOU};
-use crate::arch::x86_64::linux::tty::{TtyAccess, TtyJobControl, TtyVerdict};
+use crate::arch::x86_64::linux::signal_frame::{SIGTTIN, SIGTTOU, SIGWINCH};
+use crate::arch::x86_64::linux::tty::{
+    surface_winsize, winsize_changed, TtyAccess, TtyJobControl, TtyVerdict, Winsize,
+};
+use crate::drivers::session_route::{BOOT_SESSION, MAX_SESSIONS};
 use crate::sync::spinlock::Spinlock;
 
-/// The terminal has no explicit owner until the shell claims it. The shell is
-/// the first `kernel_thread_spawn` in `boot::kernel_main` and the pid counter
-/// starts at 1, so 1 is the correct answer even before [`init_shell`] runs
-/// (which it does at the top of `shell_main`).
+/// The terminal has no explicit owner until the shell claims it. The boot shell
 const SHELL_PGID_DEFAULT: u64 = 1;
 
 /// Foreground pgid `0` means "not claimed yet": [`foreground_pgid`] resolves it
-/// to the shell's group. A real process group id is never 0.
 const UNOWNED: u64 = 0;
 
-/// The terminal's job-control state. `TOSTOP` starts SET: pagh is stricter than
-/// Linux's default here on purpose — a background job that writes to the
-/// terminal is stopped (`SIGTTOU`) unless it clears `TOSTOP` with `tcsetattr`,
-/// which is what the terminal reports back through `tcgetattr`.
-static TTY: Spinlock<TtyJobControl> = Spinlock::new(TtyJobControl::new(UNOWNED, true));
+/// Состояние job-control каждой консольной сессии: foreground pgid + `TOSTOP`.
+static TTY: [Spinlock<TtyJobControl>; MAX_SESSIONS] =
+    [const { Spinlock::new(TtyJobControl::new(UNOWNED, false)) }; MAX_SESSIONS];
 
-/// The kernel shell's own process group (the terminal's default owner).
-static SHELL_PGID: AtomicU64 = AtomicU64::new(SHELL_PGID_DEFAULT);
+/// Собственная группа процессов kernel-shell каждой сессии (владелец по
+static SHELL_PGIDS: [AtomicU64; MAX_SESSIONS] = [const { AtomicU64::new(0) }; MAX_SESSIONS];
 
-/// Record the shell's process group and, if the terminal has no owner yet, hand
-/// it to the shell. Called once from `shell_main`; idempotent.
-pub fn init_shell(pgid: u64) {
+/// `winsize` каждой сессии; `None` — клиент ещё не присылал `TIOCSWINSZ`, и
+static WINSIZES: [Spinlock<Option<Winsize>>; MAX_SESSIONS] =
+    [const { Spinlock::new(None) }; MAX_SESSIONS];
+
+fn slot(session: usize) -> usize {
+    if session < MAX_SESSIONS {
+        session
+    } else {
+        BOOT_SESSION
+    }
+}
+
+/// `winsize` по умолчанию для сессии: живая геометрия ЕЁ консоли.
+fn default_winsize(session: usize) -> Winsize {
+    if session == BOOT_SESSION {
+        let (cols, rows) = crate::drivers::vt::dimensions();
+        return Winsize {
+            rows,
+            cols,
+            xpixel: 0,
+            ypixel: 0,
+        };
+    }
+    let (width, height) = crate::drivers::framebuffer::writer_for(session).dimensions();
+    if width == 0 || height == 0 {
+        // Поверхность ещё не поднята: не выдумывать чужой размер.
+        let (cols, rows) = crate::drivers::vt::dimensions();
+        return Winsize {
+            rows,
+            cols,
+            xpixel: 0,
+            ypixel: 0,
+        };
+    }
+    // Как VT: последняя строка занята status bar, поэтому текст занимает
+    let content_height = height.saturating_sub(crate::drivers::framebuffer::STATUS_BAR_HEIGHT);
+    surface_winsize(
+        width,
+        content_height,
+        crate::drivers::framebuffer::CHAR_WIDTH,
+        crate::drivers::framebuffer::CHAR_HEIGHT,
+    )
+}
+
+/// Record the shell's process group for `session` and, if that terminal has no
+pub fn init_shell_for(session: usize, pgid: u64) {
     if pgid == 0 {
         return;
     }
-    SHELL_PGID.store(pgid, Ordering::Relaxed);
-    let mut tty = TTY.lock();
+    let s = slot(session);
+    SHELL_PGIDS[s].store(pgid, Ordering::Relaxed);
+    let mut tty = TTY[s].lock();
     if tty.foreground() == UNOWNED {
         tty.set_foreground(pgid);
+        crate::info!("[tty] session {}: shell pgid {} owns the terminal", s, pgid);
     }
 }
 
-/// The kernel shell's process group (the value `lxrun` restores on exit).
-pub fn shell_pgid() -> u64 {
-    SHELL_PGID.load(Ordering::Relaxed)
+/// The kernel shell's process group of `session` (the value `lxrun` restores).
+pub fn shell_pgid_for(session: usize) -> u64 {
+    let s = slot(session);
+    let stored = SHELL_PGIDS[s].load(Ordering::Relaxed);
+    if stored != 0 {
+        return stored;
+    }
+    if s == BOOT_SESSION {
+        return SHELL_PGID_DEFAULT;
+    }
+    // Окно: владелец сессии — его shell-задача; до её первого тика — 1.
+    let owner = crate::drivers::session::owner(s);
+    if owner == 0 {
+        SHELL_PGID_DEFAULT
+    } else {
+        owner
+    }
 }
 
-/// The process group that currently owns the terminal (`tcgetpgrp`): the
-/// shell's group when nothing else has claimed it.
-pub fn foreground_pgid() -> u64 {
-    let fg = TTY.lock().foreground();
+/// [`shell_pgid_for`] для boot-консоли.
+pub fn shell_pgid() -> u64 {
+    shell_pgid_for(BOOT_SESSION)
+}
+
+/// The process group that currently owns the terminal of `session`
+pub fn foreground_pgid_for(session: usize) -> u64 {
+    let s = slot(session);
+    let fg = TTY[s].lock().foreground();
     if fg == UNOWNED {
-        shell_pgid()
+        shell_pgid_for(s)
     } else {
         fg
     }
 }
 
-/// Hand the terminal to `pgid` (`tcsetpgrp`). Validation of the target belongs
-/// to the caller ([`crate::arch::x86_64::linux::tty::may_set_foreground`]).
+/// [`foreground_pgid_for`] для boot-консоли.
+pub fn foreground_pgid() -> u64 {
+    foreground_pgid_for(BOOT_SESSION)
+}
+
+/// Hand the terminal of `session` to `pgid` (`tcsetpgrp`). Validation of the
+pub fn set_foreground_pgid_for(session: usize, pgid: u64) {
+    let s = slot(session);
+    let old = {
+        let mut tty = TTY[s].lock();
+        let old = tty.foreground();
+        tty.set_foreground(pgid);
+        old
+    };
+    if old != pgid {
+        // Handoff evidence for live-QEMU runs; the value names the SESSION, so a
+        crate::info!("[tty] session {}: foreground pgid {} -> {}", s, old, pgid);
+    }
+}
+
+/// [`set_foreground_pgid_for`] для boot-консоли.
 pub fn set_foreground_pgid(pgid: u64) {
-    TTY.lock().set_foreground(pgid);
+    set_foreground_pgid_for(BOOT_SESSION, pgid);
 }
 
-/// Give the terminal back to the shell (the foreground job is gone or stopped).
-pub fn restore_shell_foreground() {
-    set_foreground_pgid(shell_pgid());
+/// Give the terminal of `session` back to its shell (the foreground job is gone
+pub fn restore_shell_foreground_for(session: usize) {
+    set_foreground_pgid_for(session, shell_pgid_for(session));
 }
 
-/// Whether background terminal writes stop their writer (`TOSTOP`).
+/// Whether background terminal writes stop their writer (`TOSTOP`) on `session`.
+pub fn tostop_for(session: usize) -> bool {
+    TTY[slot(session)].lock().tostop()
+}
+
+/// [`tostop_for`] для boot-консоли.
 pub fn tostop() -> bool {
-    TTY.lock().tostop()
+    tostop_for(BOOT_SESSION)
 }
 
-/// Apply the `TOSTOP` bit from a `TCSETS` `c_lflag` image.
+/// Apply the `TOSTOP` bit from a `TCSETS` `c_lflag` image for `session`.
+pub fn set_tostop_for(session: usize, on: bool) {
+    TTY[slot(session)].lock().set_tostop(on);
+}
+
+/// [`set_tostop_for`] для boot-консоли.
 pub fn set_tostop(on: bool) {
-    TTY.lock().set_tostop(on);
+    set_tostop_for(BOOT_SESSION, on);
 }
 
-/// Terminal access control for the CURRENT process.
-///
-/// Returns `Ok(())` when the access may proceed. A background JOB gets its
-/// stop signal queued on its whole process group and `EINTR` back: the caller's
-/// syscall returns, and the signal-delivery path then stops the group (default
-/// disposition) or runs the handler, exactly like a Linux terminal. Native
-/// kernel tasks and kernel-spawned non-jobs are never stopped.
+/// Текущий `winsize` сессии: явно присланный клиентом или выведенный из
+pub fn winsize_for(session: usize) -> Winsize {
+    let s = slot(session);
+    if let Some(ws) = *WINSIZES[s].lock() {
+        return ws;
+    }
+    default_winsize(s)
+}
+
+/// Применить `TIOCSWINSZ` для `session`.
+pub fn set_winsize_for(session: usize, ws: Winsize) -> bool {
+    let s = slot(session);
+    let old = winsize_for(s);
+    let changed = winsize_changed(&old, &ws);
+    *WINSIZES[s].lock() = Some(ws);
+    if !changed {
+        return false;
+    }
+    // Снимок fg под локом tty, доставка — после: не держать два лока сразу.
+    let fg = foreground_pgid_for(s);
+    crate::info!(
+        "[tty] session {} winsize {}x{} -> {}x{}, SIGWINCH to pgid {}",
+        s,
+        old.cols,
+        old.rows,
+        ws.cols,
+        ws.rows,
+        fg
+    );
+    if fg != 0 {
+        // `SIGWINCH` по умолчанию игнорируется; программа с обработчиком
+        let _ = signal::send_signal_to_pgid_all(fg, SIGWINCH);
+    }
+    true
+}
+
+/// [`set_winsize_for`] для boot-консоли (совместимая точка входа).
+pub fn set_winsize(ws: Winsize) -> bool {
+    set_winsize_for(BOOT_SESSION, ws)
+}
+
+/// Забыть терминальное состояние сессии (выход/переоткрытие окна).
+/// заявлено»: новая сессия в том же слоте обязана начать с чистого терминала, а
+pub fn reset_session(session: usize) {
+    if session == BOOT_SESSION {
+        return;
+    }
+    let s = slot(session);
+    *TTY[s].lock() = TtyJobControl::new(UNOWNED, false);
+    SHELL_PGIDS[s].store(0, Ordering::Relaxed);
+    *WINSIZES[s].lock() = None;
+    crate::drivers::ps2_kbd::set_fg_pid(s, 0);
+    crate::drivers::ps2_kbd::set_ctrl_c(s, false);
+    crate::drivers::ps2_kbd::set_ctrl_z(s, false);
+    crate::shell::keys::clear_latches_for_session(s);
+}
+
+/// Terminal access control for the CURRENT process, against the terminal of the
 pub fn check_access(kind: TtyAccess) -> Result<(), Errno> {
     let Some((pgid, is_job)) = crate::task::compat::with_current_compat(|cs| (cs.pgid, cs.tty_job))
     else {
@@ -120,17 +236,21 @@ pub fn check_access(kind: TtyAccess) -> Result<(), Errno> {
     if !is_job {
         return Ok(());
     }
-    let verdict = {
-        // Snapshot under the tty lock, then release it before touching the
-        // compat registry inside `send_signal_to_pgid_all` (never hold two
+    // Сессия — свойство задачи (владелец/привязка), поэтому фоновый ребёнок окна
+    let session = crate::drivers::session::current();
+    let (verdict, fg) = {
+        // Snapshot under the session's tty lock, then release it before touching
         // kernel locks at once).
-        let state = *TTY.lock();
+        let state = *TTY[slot(session)].lock();
         let fg = if state.foreground() == UNOWNED {
-            shell_pgid()
+            shell_pgid_for(session)
         } else {
             state.foreground()
         };
-        TtyJobControl::new(fg, state.tostop()).access(pgid, kind)
+        (
+            TtyJobControl::new(fg, state.tostop()).access(pgid, kind),
+            fg,
+        )
     };
     match verdict {
         TtyVerdict::Allow => Ok(()),
@@ -143,10 +263,11 @@ pub fn check_access(kind: TtyAccess) -> Result<(), Errno> {
                 ("access", "stop signal")
             };
             crate::info!(
-                "[tty] background {} by pgid {} (foreground {}) -> {} + EINTR",
+                "[tty] session {}: background {} by pgid {} (foreground {}) -> {} + EINTR",
+                session,
                 what,
                 pgid,
-                foreground_pgid(),
+                fg,
                 name
             );
             let _ = signal::send_signal_to_pgid_all(pgid, sig);

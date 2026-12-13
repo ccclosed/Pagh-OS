@@ -17,6 +17,14 @@ use crate::screen::Screen;
 
 /// Padding around the text grid inside a client surface.
 pub const VIEWPORT_PADDING: usize = 2;
+/// Share of [`Theme::selection`] mixed into a selected cell's background.
+///
+/// Selection is a *wash over the existing background*, not an opaque repaint:
+/// background art (ANSI `48;*` cells, colour swatches) stays readable and the
+/// foreground is never touched, while 60 % accent is still unmistakably a
+/// highlight on the dark theme.  100 % would erase the background; a much lower
+/// value makes the selection hard to see.
+pub const SELECTION_BG_MIX: f32 = 0.6;
 /// Height of the screenshot-only title strip.
 pub const TITLE_H: usize = 22;
 /// Window border thickness.
@@ -83,6 +91,39 @@ impl Clone for Canvas {
             mapping: None,
             stride: self.stride,
         }
+    }
+}
+
+/// Fill `bytes` with a repeated 4-byte surface pixel.
+///
+/// The loop shape is not cosmetic: `chunks_exact_mut(4)` + `copy_from_slice`
+/// is what LLVM unrolls into wide (vector) stores, while assigning an array
+/// element by element (`*chunk = [..]` over `as_chunks_mut::<4>`) is not. On a
+/// 900×600 surface (2.16 MiB) that is 0.055 ms against 0.32 ms; "wider" blocks
+/// (`as_chunks_mut::<8>`/`<16>` + `copy_from_slice`) measure 0.25 ms and break
+/// the unroll as well. No alignment is required, so the same code serves a
+/// `Vec<u8>` and a `MAP_SHARED` mapping with an arbitrary `stride`, and it
+/// stays inside the crate's `#![forbid(unsafe_code)]`.
+fn fill_pixel_run(bytes: &mut [u8], pixel: [u8; 4]) {
+    let mut chunks = bytes.chunks_exact_mut(4);
+    for chunk in chunks.by_ref() {
+        chunk.copy_from_slice(&pixel);
+    }
+    // No < 4-byte tail occurs in this renderer (every length is a multiple of
+    // 4), but a fill must cover its slice completely or the frame gets a hole.
+    for (i, byte) in chunks.into_remainder().iter_mut().enumerate() {
+        *byte = pixel[i % 4];
+    }
+}
+
+/// The 4 bytes of a pixel in surface storage order: RGBA for an own buffer,
+/// `B,G,R,0` for a client `ShmSurface` (the PDP/1 wire order).
+#[inline]
+fn surface_pixel(mapped: bool, color: Rgb) -> [u8; 4] {
+    if mapped {
+        [color.2, color.1, color.0, 0]
+    } else {
+        [color.0, color.1, color.2, 255]
     }
 }
 
@@ -159,18 +200,15 @@ impl Canvas {
 
     pub fn fill(&mut self, bg: Rgb) {
         if let Some(mapping) = &mut self.mapping {
+            let pixel = [bg.2, bg.1, bg.0, 0];
             let bytes = mapping.as_mut_slice();
             for y in 0..self.height {
                 let row = &mut bytes[y * self.stride..y * self.stride + self.width * 4];
-                for px in row.as_chunks_mut::<4>().0 {
-                    *px = [bg.2, bg.1, bg.0, 0];
-                }
+                fill_pixel_run(row, pixel);
             }
             return;
         }
-        for chunk in self.pixels.as_chunks_mut::<4>().0 {
-            *chunk = [bg.0, bg.1, bg.2, 255];
-        }
+        fill_pixel_run(&mut self.pixels, [bg.0, bg.1, bg.2, 255]);
     }
 
     #[inline]
@@ -180,17 +218,43 @@ impl Canvas {
         }
         if let Some(mapping) = &mut self.mapping {
             let i = y * self.stride + x * 4;
-            mapping.as_mut_slice()[i] = color.2;
-            mapping.as_mut_slice()[i + 1] = color.1;
-            mapping.as_mut_slice()[i + 2] = color.0;
-            mapping.as_mut_slice()[i + 3] = 0;
+            let pixel = surface_pixel(true, color);
+            mapping.as_mut_slice()[i] = pixel[0];
+            mapping.as_mut_slice()[i + 1] = pixel[1];
+            mapping.as_mut_slice()[i + 2] = pixel[2];
+            mapping.as_mut_slice()[i + 3] = pixel[3];
+            return;
+        }
+        let pixel = surface_pixel(false, color);
+        let i = (y * self.width + x) * 4;
+        self.pixels[i] = pixel[0];
+        self.pixels[i + 1] = pixel[1];
+        self.pixels[i + 2] = pixel[2];
+        self.pixels[i + 3] = pixel[3];
+    }
+
+    /// Записать пиксель RGBA без блендинга.
+    ///
+    /// Вход для блита внешней поверхности (kernel-session): цвет приходит
+    /// байтами из чужого framebuffer'а, а не из темы, поэтому `put(Rgb)` не
+    /// подходит — нужен точный контроль над всеми четырьмя байтами.  Для
+    /// mapped-поверхности (`ShmSurface`) порядок тот же, что у `put`: провод
+    /// ждёт XRGB8888 little-endian (`B,G,R,0`).
+    pub fn set_pixel_rgba(&mut self, x: usize, y: usize, rgba: [u8; 4]) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        if let Some(mapping) = &mut self.mapping {
+            let i = y * self.stride + x * 4;
+            let bytes = mapping.as_mut_slice();
+            bytes[i] = rgba[2];
+            bytes[i + 1] = rgba[1];
+            bytes[i + 2] = rgba[0];
+            bytes[i + 3] = 0;
             return;
         }
         let i = (y * self.width + x) * 4;
-        self.pixels[i] = color.0;
-        self.pixels[i + 1] = color.1;
-        self.pixels[i + 2] = color.2;
-        self.pixels[i + 3] = 255;
+        self.pixels[i..i + 4].copy_from_slice(&rgba);
     }
 
     /// Alpha-blend `color` over the existing pixel.
@@ -219,13 +283,34 @@ impl Canvas {
         );
     }
 
+    /// Fill a rectangle without blending, clipped to the surface.
+    ///
+    /// Each row is one contiguous store (row-store): bounds and the
+    /// `mapping`/`pixels` choice are resolved once per row instead of once per
+    /// pixel. On the 112×33 grid this is the 8×18 cell background that used to
+    /// go through [`Canvas::put`] — 532k calls per frame, 0.99 ms against
+    /// 0.10 ms after the change.
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
         let x1 = (x + w).min(self.width);
         let y1 = (y + h).min(self.height);
-        for py in y..y1 {
-            for px in x..x1 {
-                self.put(px, py, color);
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        let run = x1 - x;
+        if let Some(mapping) = &mut self.mapping {
+            let pixel = surface_pixel(true, color);
+            let bytes = mapping.as_mut_slice();
+            for py in y..y1 {
+                let start = py * self.stride + x * 4;
+                fill_pixel_run(&mut bytes[start..start + run * 4], pixel);
             }
+            return;
+        }
+        let pixel = surface_pixel(false, color);
+        let stride = self.width * 4;
+        for py in y..y1 {
+            let start = py * stride + x * 4;
+            fill_pixel_run(&mut self.pixels[start..start + run * 4], pixel);
         }
     }
 
@@ -328,7 +413,6 @@ pub struct Theme {
     pub cursor_text: Rgb,
     pub cursor_unfocused: Rgb,
     pub selection: Rgb,
-    pub selection_fg: Rgb,
     pub palette: [Rgb; 256],
     pub window_bg: Rgb,
     pub border: Rgb,
@@ -347,7 +431,6 @@ impl Default for Theme {
             cursor_text: Rgb(0x23, 0x26, 0x27),
             cursor_unfocused: Rgb(0x7f, 0x8c, 0x8d),
             selection: Rgb(0x3d, 0xae, 0xe9),
-            selection_fg: Rgb(0x23, 0x26, 0x27),
             palette: default_palette(),
             window_bg: Rgb(0x23, 0x26, 0x27),
             border: Rgb(0x1b, 0x1e, 0x1f),
@@ -386,11 +469,18 @@ pub fn render_screen(screen: &Screen, theme: &Theme, opts: &RenderOptions) -> Ca
     let width = opts.padding * 2 + screen.cols() * CELL_W;
     let height = opts.padding * 2 + screen.rows() * CELL_H;
     let mut canvas = Canvas::new(width, height, theme.bg);
-    render_screen_into(&mut canvas, opts.padding, opts.padding, screen, theme, opts);
+    // Canvas::new painted exactly `theme.bg`, so the cleared path is safe and
+    // skips the second background pass.
+    render_screen_into_cleared(&mut canvas, opts.padding, opts.padding, screen, theme, opts);
     canvas
 }
 
 /// Render the grid at an arbitrary origin inside an existing canvas.
+///
+/// Every cell background is painted, so the canvas region under the grid may
+/// hold anything. A frame pipeline that has just filled the canvas with
+/// [`Theme::bg`] wants [`render_screen_into_cleared`] instead: it skips the
+/// cells whose background is already `theme.bg` and produces the same bytes.
 pub fn render_screen_into(
     canvas: &mut Canvas,
     ox: usize,
@@ -398,6 +488,42 @@ pub fn render_screen_into(
     screen: &Screen,
     theme: &Theme,
     opts: &RenderOptions,
+) {
+    render_grid(canvas, ox, oy, screen, theme, opts, false);
+}
+
+/// [`render_screen_into`] for a canvas whose background is already painted.
+///
+/// Requires every pixel of the grid rectangle to be exactly `theme.bg` — what
+/// [`Canvas::fill(theme.bg)`] leaves behind, and what [`Canvas::new`] paints by
+/// construction. Under that precondition a cell background equal to
+/// `theme.bg` would rewrite bytes with the value already there, so the pass
+/// skips it: output is pixel-identical to [`render_screen_into`], while the
+/// second background fill (a 112×33 grid is 532k pixels written twice per
+/// frame) disappears. Painting one contiguous `theme.bg` rectangle and then
+/// only the *non-default* cells is strictly cheaper than filling every cell:
+/// on a 900×600 surface the per-cell pass alone costs 0.10 ms against 0.055 ms
+/// for the single canvas-wide fill, and the whole frame drops from 1.70 ms to
+/// 0.58 ms (release, `lto`, host build).
+pub fn render_screen_into_cleared(
+    canvas: &mut Canvas,
+    ox: usize,
+    oy: usize,
+    screen: &Screen,
+    theme: &Theme,
+    opts: &RenderOptions,
+) {
+    render_grid(canvas, ox, oy, screen, theme, opts, true);
+}
+
+fn render_grid(
+    canvas: &mut Canvas,
+    ox: usize,
+    oy: usize,
+    screen: &Screen,
+    theme: &Theme,
+    opts: &RenderOptions,
+    bg_cleared: bool,
 ) {
     let cursor_on = opts.show_cursor
         && screen.cursor.visible
@@ -423,6 +549,11 @@ pub fn render_screen_into(
                 is_cursor && cursor_block,
                 opts.blink_on,
             );
+            // A default-background cell on a canvas that is already theme.bg
+            // would rewrite identical bytes; see render_screen_into_cleared.
+            if bg_cleared && style.bg == theme.bg {
+                continue;
+            }
             canvas.fill_rect(ox + x * CELL_W, oy + y * CELL_H, CELL_W, CELL_H, style.bg);
         }
         // Pass 2: glyphs and decorations, one per cell; continuation cells are
@@ -559,18 +690,28 @@ fn resolve_style(
     if cell.attrs.contains(Attrs::DIM) {
         fg = fg.scale(0.62);
     }
-    if cell.attrs.contains(Attrs::HIDDEN) {
-        fg = bg;
-    }
-    if cell.attrs.contains(Attrs::BLINK) && !blink_on {
-        fg = bg;
-    }
+    // HIDDEN and a dark blink phase paint the foreground in the background
+    // colour.  Defer that decision until after the selection wash: it has to
+    // track the *current* background, or selection would make hidden text show
+    // up (fg keeps the pre-selection colour while bg moved).
+    let blank =
+        cell.attrs.contains(Attrs::HIDDEN) || (cell.attrs.contains(Attrs::BLINK) && !blink_on);
     if screen.reverse_video {
         std::mem::swap(&mut fg, &mut bg);
     }
     if selected {
-        bg = theme.selection;
-        fg = theme.selection_fg;
+        // Selection changes the background only.  Overwriting the foreground
+        // with one dark colour (the old `selection_fg`) erased exactly what a
+        // selection must preserve: a fastfetch logo is coloured `#` glyphs and
+        // its palette strip is ANSI *backgrounds*, so a flat fill turned the
+        // logo into dark blocks and the strip into one blue bar, while every
+        // coloured key/value went grey.  A wash keeps the glyph colour
+        // byte-identical and lets background art show through, and the mixed
+        // contrast still makes the highlight obvious.
+        bg = bg.lerp(theme.selection, SELECTION_BG_MIX);
+    }
+    if blank {
+        fg = bg;
     }
     let focused_cursor = cursor_block;
     if cursor_block {
@@ -1076,7 +1217,213 @@ mod tests {
         let theme = Theme::default();
         let canvas = render_screen(&t.screen, &theme, &RenderOptions::default());
         let px = canvas.pixel(VIEWPORT_PADDING + CELL_W + 2, VIEWPORT_PADDING + 2);
-        assert_eq!(&px[..3], &theme.selection.to_array());
+        assert_eq!(
+            &px[..3],
+            &theme.bg.lerp(theme.selection, SELECTION_BG_MIX).to_array()
+        );
+    }
+
+    /// Собрать цвета всех пикселей клетки `(row, col)`.
+    fn cell_pixels(canvas: &Canvas, row: usize, col: usize) -> Vec<[u8; 3]> {
+        let mut out = Vec::with_capacity(CELL_W * CELL_H);
+        for y in 0..CELL_H {
+            for x in 0..CELL_W {
+                let px = canvas.pixel(
+                    VIEWPORT_PADDING + col * CELL_W + x,
+                    VIEWPORT_PADDING + row * CELL_H + y,
+                );
+                out.push([px[0], px[1], px[2]]);
+            }
+        }
+        out
+    }
+
+    /// Репро бага: выделение fastfetch (цветной `#`-логотип + ANSI-текст)
+    /// раньше перекрашивало foreground в один серый (`selection_fg`), поэтому
+    /// логотип и цветные ключи пропадали. Выделение обязано менять только фон:
+    /// каждый пиксель глифа сохраняет свой цвет, а фон уходит в подсветку.
+    #[test]
+    fn selection_preserves_glyph_colours() {
+        let mut t = Terminal::new(12, 2);
+        t.feed_str("\x1b[1m\x1b[33m##\x1b[0m\x1b[1m\x1b[37mPagh\x1b[0m");
+        let theme = Theme::default();
+        let opts = RenderOptions::default();
+        let plain = render_screen(&t.screen, &theme, &opts);
+
+        let mut selected = Terminal::new(12, 2);
+        selected.feed_str("\x1b[1m\x1b[33m##\x1b[0m\x1b[1m\x1b[37mPagh\x1b[0m");
+        selected
+            .screen
+            .begin_selection_abs(0, 0, crate::screen::SelectionMode::Char);
+        selected.screen.extend_selection_abs(0, 5);
+        let after = render_screen(&selected.screen, &theme, &opts);
+
+        let highlight = theme.bg.lerp(theme.selection, SELECTION_BG_MIX);
+        let yellow = theme.palette[11].lerp(Rgb::WHITE, 0.12);
+        let white = theme.palette[15].lerp(Rgb::WHITE, 0.12);
+        let mut glyph_pixels = 0usize;
+        for col in 0..6 {
+            let before = cell_pixels(&plain, 0, col);
+            let now = cell_pixels(&after, 0, col);
+            for (b, a) in before.iter().zip(now.iter()) {
+                if *b == yellow.to_array() || *b == white.to_array() {
+                    glyph_pixels += 1;
+                    assert_eq!(b, a, "foreground pixel at cell {col} changed colour");
+                } else if *b == theme.bg.to_array() {
+                    assert_eq!(a, &highlight.to_array(), "selection background mismatch");
+                }
+            }
+        }
+        assert!(glyph_pixels > 40, "too few glyph pixels: {glyph_pixels}");
+    }
+
+    /// Full-block art (the `█`-style logo) is pure foreground in the cell: the
+    /// old opaque `selection_fg` fill turned the whole cell into the theme
+    /// background, i.e. the logo visibly disappeared.  Its pixels must stay
+    /// byte-identical under selection.
+    #[test]
+    fn selection_does_not_erase_full_block_glyphs() {
+        let mut t = Terminal::new(4, 1);
+        t.screen.pen.fg = Color::Rgb(255, 0, 0);
+        t.feed_str("█");
+        t.screen
+            .begin_selection_abs(0, 0, crate::screen::SelectionMode::Char);
+        t.screen.extend_selection_abs(0, 0);
+        let canvas = render_screen(&t.screen, &Theme::default(), &RenderOptions::default());
+        for px in cell_pixels(&canvas, 0, 0) {
+            assert_eq!(px, [255, 0, 0], "selected block glyph was repainted");
+        }
+    }
+
+    /// ANSI-background art (`48;*`) is part of the picture too: the wash must
+    /// keep it distinguishable instead of replacing it with a solid bar.
+    #[test]
+    fn selection_keeps_ansi_background_art() {
+        let mut t = Terminal::new(4, 1);
+        t.feed_str("\x1b[41m  \x1b[0m");
+        let theme = Theme::default();
+        let opts = RenderOptions::default();
+        let plain = render_screen(&t.screen, &theme, &opts);
+        t.screen
+            .begin_selection_abs(0, 0, crate::screen::SelectionMode::Char);
+        t.screen.extend_selection_abs(0, 1);
+        let after = render_screen(&t.screen, &theme, &opts);
+        let red = theme.palette[1];
+        let washed = red.lerp(theme.selection, SELECTION_BG_MIX);
+        for col in 0..2 {
+            assert_eq!(cell_pixels(&plain, 0, col)[0], red.to_array());
+            let px = cell_pixels(&after, 0, col)[0];
+            assert_eq!(px, washed.to_array());
+            assert_ne!(px, theme.selection.to_array(), "background art was erased");
+            assert_ne!(px, red.to_array(), "selection is invisible");
+        }
+    }
+
+    /// Whole-area selection over a fastfetch-shaped block.  The regression this
+    /// guards is visual, not just arithmetic: one `selection_fg` fill turned a
+    /// multi-coloured `#` logo into dark blocks, the key/value column grey, and
+    /// the ANSI background strip into a single blue bar.  Here every cell of the
+    /// area must be washed (background art included), while each glyph keeps its
+    /// *own* colour, byte for byte.
+    #[test]
+    fn whole_area_selection_keeps_every_glyph_colour() {
+        const SCRIPT: &str = "\x1b[1m\x1b[33m##\x1b[0m \x1b[1m\x1b[37mPagh 2.25\x1b[0m\r\n\
+                              \x1b[41m  \x1b[0m\x1b[32mok\x1b[0m\x1b[35mOS\x1b[0m\r\n\
+                              \x1b[1m\x1b[33m####\x1b[0m";
+        let theme = Theme::default();
+        let opts = RenderOptions {
+            show_cursor: false,
+            ..RenderOptions::default()
+        };
+        let mut plain = Terminal::new(16, 3);
+        plain.feed_str(SCRIPT);
+        let before = render_screen(&plain.screen, &theme, &opts);
+
+        let mut selected = Terminal::new(16, 3);
+        selected.feed_str(SCRIPT);
+        selected.screen.select_all_view();
+        let after = render_screen(&selected.screen, &theme, &opts);
+
+        let highlight = theme.bg.lerp(theme.selection, SELECTION_BG_MIX);
+        let yellow = theme.palette[11].lerp(Rgb::WHITE, 0.12);
+        let white = theme.palette[15].lerp(Rgb::WHITE, 0.12);
+        let green = theme.palette[2];
+        let magenta = theme.palette[5];
+        let red_washed = theme.palette[1].lerp(theme.selection, SELECTION_BG_MIX);
+
+        let mut colours_after = std::collections::BTreeSet::new();
+        let mut glyph_pixels = 0usize;
+        let mut washed_backgrounds = 0usize;
+        for row in 0..3 {
+            for col in 0..16 {
+                for (b, a) in cell_pixels(&before, row, col)
+                    .iter()
+                    .zip(cell_pixels(&after, row, col).iter())
+                {
+                    if *b == theme.bg.to_array() {
+                        // Blank cells included: the drag covers the whole area,
+                        // not only the cells that hold text.
+                        assert_eq!(a, &highlight.to_array(), "cell ({row},{col}) not washed");
+                        washed_backgrounds += 1;
+                    } else if [
+                        yellow.to_array(),
+                        white.to_array(),
+                        green.to_array(),
+                        magenta.to_array(),
+                    ]
+                    .contains(b)
+                    {
+                        assert_eq!(b, a, "glyph colour lost in cell ({row},{col})");
+                        colours_after.insert(*a);
+                        glyph_pixels += 1;
+                    } else if *b == theme.palette[1].to_array() {
+                        // ANSI-background art under the wash stays art.
+                        assert_eq!(a, &red_washed.to_array(), "background art erased");
+                    }
+                }
+            }
+        }
+        assert!(glyph_pixels > 60, "too few glyph pixels: {glyph_pixels}");
+        assert!(
+            washed_backgrounds > 1_000,
+            "area barely washed: {washed_backgrounds}"
+        );
+        assert!(
+            colours_after.len() >= 3,
+            "glyphs collapsed into {} colour(s) — graying regression",
+            colours_after.len()
+        );
+        for row in 0..3 {
+            for col in 0..16 {
+                for px in cell_pixels(&after, row, col) {
+                    assert_ne!(
+                        px,
+                        theme.bg.to_array(),
+                        "cell ({row},{col}) kept the plain background"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hidden text must stay hidden: now that the foreground is preserved, the
+    /// "paint fg in the background colour" decision has to follow the *washed*
+    /// background, not the pre-selection one.
+    #[test]
+    fn selection_keeps_hidden_text_hidden() {
+        let mut t = Terminal::new(8, 1);
+        t.feed_str("\x1b[8msecret");
+        let theme = Theme::default();
+        t.screen
+            .begin_selection_abs(0, 0, crate::screen::SelectionMode::Char);
+        t.screen.extend_selection_abs(0, 5);
+        let canvas = render_screen(&t.screen, &theme, &RenderOptions::default());
+        let washed = theme.bg.lerp(theme.selection, SELECTION_BG_MIX);
+        for col in 0..6 {
+            for px in cell_pixels(&canvas, 0, col) {
+                assert_eq!(px, washed.to_array(), "hidden glyph appeared on selection");
+            }
+        }
     }
 
     #[test]

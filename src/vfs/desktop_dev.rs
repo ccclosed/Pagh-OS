@@ -1,10 +1,4 @@
 //! Символьные устройства desktop-варианта B: `/dev/fb0` и
-//! `/dev/input/event0`.
-//!
-//! Узлы — тонкие адаптеры между VFS-трейтом и драйверами
-//! ([`crate::drivers::framebuffer`], [`crate::drivers::evdev`]). Реальная
-//! работа (ioctl/mmap/read/poll) живёт в syscall-слое: `VfsNode` не знает
-//! пользовательских указателей и `errno`.
 
 use alloc::sync::Arc;
 
@@ -33,15 +27,12 @@ impl VfsNode for FramebufferDevice {
     }
     fn read(&self, _offset: u64, _buf: &mut [u8]) -> VfsResult<usize> {
         // Фреймбуфер читается через mmap: байтового read(2) у Linux fbdev нет
-        // (он вернул бы EINVAL); syscall-слой отклоняет такое чтение.
         Err(super::VfsError::NotSupported)
     }
     fn write(&self, _offset: u64, _buf: &[u8]) -> VfsResult<usize> {
         Err(super::VfsError::NotSupported)
     }
     /// `root:video 0660`: экран принадлежит композитору, а не любому
-    /// пользователю. Членство в `video` — граница доверия (см.
-    /// `docs/security/groups.md`), поэтому other-биты нулевые.
     fn mode(&self) -> u32 {
         0o660
     }
@@ -79,6 +70,34 @@ impl VfsNode for EventDevice {
     }
     fn owner(&self) -> (u32, u32) {
         (0, gid::INPUT)
+    }
+}
+
+/// `/dev/uevent` — push-события о блочных устройствах (ABI v2, 144 B).
+pub struct UeventDevice;
+
+impl VfsNode for UeventDevice {
+    fn name(&self) -> &str {
+        "uevent"
+    }
+    fn is_directory(&self) -> bool {
+        false
+    }
+    fn is_uevent(&self) -> bool {
+        true
+    }
+    fn size(&self) -> u64 {
+        0
+    }
+    fn read(&self, _offset: u64, _buf: &mut [u8]) -> VfsResult<usize> {
+        Err(super::VfsError::NotSupported)
+    }
+    fn write(&self, _offset: u64, _buf: &[u8]) -> VfsResult<usize> {
+        Err(super::VfsError::NotSupported)
+    }
+    /// Root-only: события содержат vendor/product/uuid всех томов.
+    fn mode(&self) -> u32 {
+        0o600
     }
 }
 
@@ -125,10 +144,6 @@ pub fn input_dir() -> Arc<dyn VfsNode> {
 }
 
 /// `/dev/vtconsole0` — read-only shared VT surface (ABI v1).
-///
-/// Содержимое буфера живёт в [`crate::drivers::vtsurface`]; узел только
-/// сообщает геометрию/кадры для `mmap` и отдаёт `read(2)`-снимок. Запись через
-/// этот fd запрещена: экран публикует только ядро.
 pub struct VtConsoleDevice;
 
 impl VfsNode for VtConsoleDevice {
@@ -149,8 +164,6 @@ impl VfsNode for VtConsoleDevice {
     }
     fn mode(&self) -> u32 {
         // Экран консоли может содержать секреты: читать shared surface может
-        // только root или член группы `tty` (терминальная сессия/композитор).
-        // other-биты нулевые, запись узлом и так запрещена.
         0o660
     }
     fn owner(&self) -> (u32, u32) {
@@ -186,7 +199,6 @@ impl VfsNode for VtInputDevice {
         true
     }
     /// `root:input 0660`: приём VT-байтов (ввод терминала) — sensitive, как и
-    /// evdev; писать может root или член `input`.
     fn mode(&self) -> u32 {
         0o660
     }
@@ -201,6 +213,151 @@ impl VfsNode for VtInputDevice {
     }
 }
 
+/// Имя узла сессии: `vtfb1`, `vtfb2`, …
+/// нет состояния аллокации, и `readdir` не должен аллоцировать имена).
+fn session_name(prefix: &str, session: usize) -> &str {
+    // Статический набор имён 0..MAX_SESSIONS: строка нужна только для VFS, а
+    let names: &[&'static str] = match prefix {
+        "vtfb" => &["vtfb0", "vtfb1", "vtfb2", "vtfb3"],
+        "vtinput" => &["vtinput0", "vtinput1", "vtinput2", "vtinput3"],
+        "vtmouse" => &["vtmouse0", "vtmouse1", "vtmouse2", "vtmouse3"],
+        _ => &[""],
+    };
+    names.get(session).copied().unwrap_or("")
+}
+
+/// `/dev/vtfb{N}` — read-only пиксельная поверхность терминальной сессии `N`.
+pub struct TerminalFramebufferDevice {
+    session: usize,
+}
+
+impl TerminalFramebufferDevice {
+    pub fn new(session: usize) -> TerminalFramebufferDevice {
+        TerminalFramebufferDevice { session }
+    }
+}
+
+impl VfsNode for TerminalFramebufferDevice {
+    fn name(&self) -> &str {
+        session_name("vtfb", self.session)
+    }
+    fn is_directory(&self) -> bool {
+        false
+    }
+    fn vtfb_session(&self) -> Option<usize> {
+        Some(self.session)
+    }
+    fn vtfb_info(&self) -> Option<crate::drivers::vtfb_abi::VtfbInfo> {
+        // После выхода сессии — `ENODEV`: поверхность в PMM остаётся (кадры
+        // нет, и ioctl/`mmap` по старому fd обязаны это сказать, а не отдать
+        if !crate::drivers::session::live(self.session) {
+            return None;
+        }
+        crate::drivers::offscreen::info(self.session)
+    }
+    fn vtfb_page(&self, index: u64) -> Option<u64> {
+        crate::drivers::offscreen::page(self.session, index)
+    }
+    fn size(&self) -> u64 {
+        // Логический размер `read(2)`-файла: заголовок плюс пиксели.
+        self.vtfb_info()
+            .map(|i| crate::drivers::vtfb_abi::read_size(&i))
+            .unwrap_or(0)
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        let Ok(offset) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        Ok(crate::drivers::offscreen::read_snapshot(
+            self.session,
+            offset,
+            buf,
+        ))
+    }
+    fn write(&self, _offset: u64, _buf: &[u8]) -> VfsResult<usize> {
+        Err(super::VfsError::NotSupported)
+    }
+    /// `root:tty 0660`: пиксели окна могут содержать секреты (вывод команд),
+    fn mode(&self) -> u32 {
+        0o660
+    }
+    fn owner(&self) -> (u32, u32) {
+        (0, gid::TTY)
+    }
+}
+
+/// `/dev/vtinput{N}` — write-only приём VT-байтов терминальной сессии `N`.
+pub struct TerminalInputDevice {
+    session: usize,
+}
+
+impl TerminalInputDevice {
+    pub fn new(session: usize) -> TerminalInputDevice {
+        TerminalInputDevice { session }
+    }
+}
+
+impl VfsNode for TerminalInputDevice {
+    fn name(&self) -> &str {
+        session_name("vtinput", self.session)
+    }
+    fn is_directory(&self) -> bool {
+        false
+    }
+    fn vtinput_session(&self) -> Option<usize> {
+        Some(self.session)
+    }
+    /// `root:input 0660`: ввод окна — sensitive, как evdev и `vtinput`.
+    fn mode(&self) -> u32 {
+        0o660
+    }
+    fn owner(&self) -> (u32, u32) {
+        (0, gid::INPUT)
+    }
+    fn read(&self, _offset: u64, _buf: &mut [u8]) -> VfsResult<usize> {
+        Err(super::VfsError::NotSupported)
+    }
+    fn write(&self, _offset: u64, buf: &[u8]) -> VfsResult<usize> {
+        Ok(crate::drivers::vtinput::write_session(self.session, buf))
+    }
+}
+
+/// `/dev/vtmouse{N}` — write-only поток указателя терминальной сессии `N`.
+pub struct TerminalMouseDevice {
+    session: usize,
+}
+
+impl TerminalMouseDevice {
+    pub fn new(session: usize) -> TerminalMouseDevice {
+        TerminalMouseDevice { session }
+    }
+}
+
+impl VfsNode for TerminalMouseDevice {
+    fn name(&self) -> &str {
+        session_name("vtmouse", self.session)
+    }
+    fn is_directory(&self) -> bool {
+        false
+    }
+    fn vtmouse_session(&self) -> Option<usize> {
+        Some(self.session)
+    }
+    /// `root:input 0660`: указатель окна — sensitive (позиция/кнопки), как evdev.
+    fn mode(&self) -> u32 {
+        0o660
+    }
+    fn owner(&self) -> (u32, u32) {
+        (0, gid::INPUT)
+    }
+    fn read(&self, _offset: u64, _buf: &mut [u8]) -> VfsResult<usize> {
+        Err(super::VfsError::NotSupported)
+    }
+    fn write(&self, _offset: u64, buf: &[u8]) -> VfsResult<usize> {
+        Ok(crate::drivers::vt_mouse::write_session(self.session, buf))
+    }
+}
+
 /// `/dev/vtconsole0` как `Arc<dyn VfsNode>`.
 pub fn vtconsole0() -> Arc<dyn VfsNode> {
     Arc::new(VtConsoleDevice) as Arc<dyn VfsNode>
@@ -209,4 +366,38 @@ pub fn vtconsole0() -> Arc<dyn VfsNode> {
 /// `/dev/vtinput` как `Arc<dyn VfsNode>`.
 pub fn vtinput() -> Arc<dyn VfsNode> {
     Arc::new(VtInputDevice) as Arc<dyn VfsNode>
+}
+
+/// `/dev/vtfb{N}` как `Arc<dyn VfsNode>`.
+pub fn vtfb(session: usize) -> Arc<dyn VfsNode> {
+    Arc::new(TerminalFramebufferDevice::new(session)) as Arc<dyn VfsNode>
+}
+
+/// `/dev/vtinput{N}` как `Arc<dyn VfsNode>`.
+pub fn vtinput_session(session: usize) -> Arc<dyn VfsNode> {
+    Arc::new(TerminalInputDevice::new(session)) as Arc<dyn VfsNode>
+}
+
+/// `/dev/vtmouse{N}` как `Arc<dyn VfsNode>`.
+pub fn vtmouse(session: usize) -> Arc<dyn VfsNode> {
+    Arc::new(TerminalMouseDevice::new(session)) as Arc<dyn VfsNode>
+}
+
+/// `/dev/vtfb1` как `Arc<dyn VfsNode>` (слот сессии 1; сохранено для тестов).
+pub fn vtfb1() -> Arc<dyn VfsNode> {
+    vtfb(1)
+}
+
+/// `/dev/vtinput1` как `Arc<dyn VfsNode>`.
+pub fn uevent() -> Arc<dyn VfsNode> {
+    Arc::new(UeventDevice) as Arc<dyn VfsNode>
+}
+
+pub fn vtinput1() -> Arc<dyn VfsNode> {
+    vtinput_session(1)
+}
+
+/// `/dev/vtmouse1` как `Arc<dyn VfsNode>`.
+pub fn vtmouse1() -> Arc<dyn VfsNode> {
+    vtmouse(1)
 }

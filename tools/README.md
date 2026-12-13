@@ -11,7 +11,7 @@
 | `host_tests.py` | Обёртка: определяет host triple через `rustc -vV`, запускает `cargo test --locked --target <host>` в `host-tests/` |
 | `toolchain.sh` | Guard для `build.sh`/`run.sh`: отказывается собирать ненайтовым (stable/дистрибутивным) `cargo` — тот падает с `-Zjson-target-spec` и не называет настоящую причину. `tools/build.py` его не требует |
 | `check_agents_md.py` | Гейт утверждений `AGENTS.md` против дерева (шесть гейтов, канонические entry points, версия/теги, release-notes) в обе стороны; `--probe` ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку; `--quiet` — только вердикт |
-| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `tcp-shot`, `smoke`, `usb`, `rndis`, `scroll`, `desktop`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
+| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `tcp-shot`, `smoke`, `usb`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
 | `check_safety.py` | CI-гейт unsafe-политики: сканирует `src/security/`, `src/arch/x86_64/linux/mod.rs`, `src/memory/vmm.rs`, `src/net/tls.rs`, `src/pkg/apt.rs` — каждый `unsafe {` обязан иметь `SAFETY:`-коммент в предыдущих 6 строках, иначе exit 1 |
 | `worktrees.py` | Гигиена worktree по правилу AGENTS.md «после мержа PR ветку удаляют»: таблица всех worktree (state `merged`/`unique`/`dirty`/`detached`, ahead/unique по `git cherry`, число грязных путей), `--prune` (dry-run без `--yes`; не трогает грязные/уникальные/detached и «активные» — тронутые меньше `--min-idle-minutes`, по умолчанию 30), `--self-test` собирает временный репозиторий и проверяет классификатор и правила prune на нём) |
 | `gen_ca_bundle.py` | Генератор trust-anchor бандла TLS-верификатора: скачивает curl/Mozilla CA extract, выбирает корни по subject CN (ISRG Root X1/X2, GTS R1/R4), пишет детерминированный `src/net/ca_bundle.rs` (DER-массивы + метки); сгенерированный файл коммитится, перегенерация — только осознанно |
@@ -28,7 +28,7 @@
 | `font_check.py` | Проверка шрифта консоли: (1) без QEMU — контракт ассета (95 глифов × высота клетки, ровно один пустой глиф — пробел, дубликаты, края) и сверка `CHAR_WIDTH`/`CHAR_HEIGHT` из `src/drivers/framebuffer.rs` с ассетом; (2) по скриншоту — побайтовое сравнение нарисованного текста с ассетом: `--find` сам ищет строку на экране, `--fg` фиксирует цвет чернил, `--scan-all` обходит все клетки консоли, `--diff-out` пишет панели expected/screen/diff. Exit 0 = совпало, 1 = расхождение, 2 = ошибка входа. Ловит даже один стёртый пиксель в букве, поэтому подмена шрифта не может проехать незамеченной |
 | `qemu_shot.py` | Драйвер живого QEMU через monitor: `screendump` (PNG фреймбуфера — консоль, `paint`, курсор, статус-бар) и `sendkey` (ввод в гостя; shell читает **PS/2**, а не serial). `send_key`/`--key` шлёт клавиши без символа (стрелки, Enter, Esc) — `send_keys`/`--keys` печатают текст. Умеет сам поднять headless-инстанс, ответить `n` на вопрос про python3 и дождаться промпта |
 | `build-rust-app.sh` | Сборка userland-приложений (`rust-apps/`) под `x86_64-unknown-linux-musl` |
-| `e2e_shell_tools.script` | Сценарий `e2e.py shell` для shell-команд 2.19.0 (`free`, `date`, `head`/`tail`/`wc`/`grep`, `ls -l`, `chmod`/`chown`): 36 шагов, 18 serial-ассертов, без сети |
+| `e2e_shell_tools.script` | Сценарий `e2e.py shell` для shell-команд (`free`, `date`, `head`/`tail`/`wc`/`grep`, `ls -l/-la/--`, `chmod`/`chown`), POSIX-форм getopt (`id -u/-un`, `df -H`, `ps -ef`, `nano --settings`, неизвестные опции) и PATH-поиска (`fastfetch`, `lxrun nano`, not-found со списком каталогов): 99 строк `cmd`/`expect`, 54 serial-ассерта, без сети |
 | `e2e_local_mirror.ps1` | Детерминированный apt E2E: release-сборка c `--features lx_selftest`, stage, serve mini_repo, QEMU, assert serial-маркеров |
 | `e2e_live_update.ps1` | Live `ppkg update` против `deb.debian.org` (`--features lx_livetest`) **по HTTPS** (issue #19 закрыт: живой путь идёт аутентифицированным транспортом, харнесс отказывается стартовать на cleartext-конфиге); assert `LIVE_APT_UPDATE: count=N`, N ≥ 50000; тайминги soft |
 | `e2e_bigindex.ps1` | Репро parse-краша #14 (`--features lx_bigindex`, `-InRam` добавляет `lx_bigindex_inram`); скан serial на `[EXC #14]` |
@@ -109,12 +109,52 @@
   `ping: reply from 10.0.2.2` и HTTP GET (`pkg 10.0.2.2 /README.md`, локальный
   `http.server`) — то есть путь до данных, а не только MAC. Требует QEMU с `usb-net`
   (проверено на 10.2.2) и OVMF; реальное железо режим не заменяет.
+- `python3 tools/e2e.py desktop` — приёмка **desktop-варианта B** (живой путь, не демо):
+  собирает статические musl-бинарники (`pagh-desktop`, `pagh-files`, `pagh-terminal`),
+  готовит pagh-ext2 диск и ставит в его копию `/mnt/etc/autorun` (рецепт
+  `rust-apps/pagh-desktop/desktop-autorun` с настоящими `--launch-target`, см. `--autorun`
+  у `mkimage.py`), затем грузит гостем и проверяет по serial и кадрам QEMU: композитор
+  открыл `/dev/fb0`, прочитал оба ioctl и пережил selfcheck; evdev-бэкенд декодировал
+  настоящие keyboard(F10)/mouse(REL, BTN_LEFT) события; `pagh-files` подключился по PDP/1 и
+  его окно нарисовано; глобальный Alt+Shift+F4 отправляет `launch` (type 13) и композитор
+  поднимает сконфигурированную цель (реальный бинарник, его PNG под `/mnt` — доказательство);
+  `pagh-terminal` подключается вторым окном и продолжает коммитить кадры; serial-shell
+  переживает всё это, kernel-консоль остаётся suspended (takeover), паники/`ENOSYS` нет.
+  Флаги: `--skip-build` (взять уже собранные бинарники), `--reuse-desktop-disk` (переиспользовать
+  `.cache/e2e_desktop_disk.img`), `--run-ms`, `--pd-lifetime-ms`, `--selfcheck-ms`.
+  `--legacy-demo` оставляет **прежний** сценарий с демо-клиентом (`pagh-desktop-demo` +
+  `--spawn-demo`) как регрессию тестового фолбэка: обычный путь демо-клиент не инжектит и
+  `--spawn-demo` не передаёт.
+- `python3 tools/e2e.py termwindow` — приёмка **stage 2**: терминальное окно desktop'а
+  есть ПОЛНАЯ kernel-shell сессия (`/dev/vtfb1` + `/dev/vtinput1`), а не зеркало и не
+  userspace-shell. Композитор (`/mnt/pd`) и его `--launch-target` поднимаются через
+  `/mnt/etc/autorun` (шиповая рецептура `desktop-autorun`): команда содержит `{socket}`,
+  а набранные через QMP скобки под TCG оставляли залипший Ctrl — и первый же `c` в гостя
+  превращался в настоящий `^C`. Harness кликает окно и печатает в него `df`, `ps`,
+  `ps -ef`, `id`, `id -un`, `groups`, `ls -la /mnt`, `disk list`, `clear`, `help`,
+  `nano` (открыть → текст → `Ctrl+S` → `Ctrl+Q`), затем (если нет `--no-distro`)
+  `ppkg update`, `ppkg install nano fastfetch ncurses-base`, `lxrun nano -I`
+  (`Ctrl+O`/Enter/`Ctrl+X`) и голое `fastfetch` (PATH-fallback, без `lxrun`); перед
+  `fastfetch` отправляется `clear`, чтобы compat-VT начинал с верхней строки и кадр
+  evidence показывал логотип `PAGH` в левом верхнем углу (как neofetch) — сам
+  `fastfetch` печатает от текущего курсора, то есть без `clear` от приглашения внизу.
+  Утверждения: пара
+  `[DIAG] window session=1 command=…/done=…` на каждую команду (ядро печатает её мимо
+  фильтра сессии) + PNG кадра (`.cache/termwindow-*.png`), идентичность `fastfetch`
+  (строки `OS:`/`Kernel:` называют `Pagh-OS`, а не `Linux`; `Disk (/)` — ёмкость ext2,
+  а не объём RAM — сравнивается с `Memory`), отсутствие вывода команд окна
+  в serial (`1K-blocks`/`STAT COMMAND`/`uid=0(root)` — иначе команда исполнилась в
+  boot-shell), сохранённые `nano` файлы, прочитанные обратно из ext2 через `debugfs`, и
+  отсутствие `PANIC`/`[EXC`. Диск по умолчанию 256 МиБ (`--disk-mb`; 64 МиБ хватает
+  только на инъекцию бинарей, но не на `ppkg install`). Интерактивность ncurses-программ
+  через `lxrun` не доказывается (§6.10: у `drivers::vt` нет alternate screen/DEC-режимов) —
+  режим помечает её `unverified`, а не зелёным. Требует `qemu-img`, `debugfs`, OVMF;
+  сеть — только для distro-шага. Снимки — `.cache/termwindow-*.png`.
 - Env-оверрады: `LIMINE_DIR`/`LIMINE_EFI` (иначе автопоиск/автоскачивание), `OVMF`/`--ovmf`
   (если заданы и файл существует — берутся они; иначе `OVMF.fd` из корня репо; иначе системный
   `OVMF_CODE.fd`, напр. `/usr/share/edk2/ovmf/`), `PAGH_DISK` (дефолт `disk.img`),
   `PAGH_QEMU_CPU` (дефолт `max` — **только для `build.py`**: три `e2e_*.ps1` жёстко передают
-  `-cpu max`, `run.sh` читает другое имя `PAGH_CPU`, а `run.cmd` `-cpu` не передаёт вообще,
-  поэтому на Windows-пути живой HTTPS-чек упадёт в `stage=entropy`).
+  `-cpu max`, а `run.sh` читает другое имя `PAGH_CPU`).
 
 ## mkimage.py — загрузочный носитель для реального ПК
 
@@ -156,6 +196,15 @@ Limine не находит конфиг; поэтому же первый ISO з
 `disk.img` вкладывать, дефолт одноимённый), `--size-mb` (минимальный размер
 USB-образа), `--make-disk PATH [--disk-size-mb 1024] [--userland DIR]` — собрать
 GPT-диск с одним ext2-разделом и выйти (или вложить его в образ тем же прогоном).
+
+`--autorun RECIPE` ставит рецепт в **копию** `--disk` (не в оригинал) как
+`/mnt/etc/autorun` через `debugfs`: shell исполняет его один раз перед промптом
+(`src/shell/mod.rs::run_autorun`). Обычный рецепт —
+`rust-apps/pagh-desktop/desktop-autorun` с настоящими `--launch-target`; демо-клиент и
+его флаги (`--spawn-demo`/`--demo-window`) тестовые и в рецепт не входят. Рецепт
+обязан влезать в 512 байт: ядро читает файл в буфер 512 и исполняет непустые строки,
+не начинающиеся с `#`. Том должен быть bare ext2, а `debugfs` (e2fsprogs) — в `PATH`;
+иначе сборщик падает с внятной ошибкой, а не выпускает образ без desktop.
 
 Записать на Ventoy — просто скопировать файл: Ventoy ищет `iso/wim/img/vhd(x)` в
 любых каталогах своей первой флешки, а `.img` грузит через memdisk.
@@ -281,21 +330,25 @@ body=13332733 raw_in=… read_polls=… pending_polls=… bytes_per_s=…`
 
 Скриншоты остаются в `.cache/e2e_scroll_*.png`.
 
-### Регрессия shell-команд 2.19.0 (`free`, `date`, текст, `ls -l`, `chmod`/`chown`)
+### Регрессия shell-команд (`free`, текст, `ls`, `id`, `df`, `ps`, PATH)
 
 `tools/e2e_shell_tools.script` — сценарий для `e2e.py shell`: печатает в гостя
 `free`, `date`, `head`/`tail`/`wc`/`grep` по `/mnt/etc/hosts`, `head -n 2
-/proc/meminfo`, `ls -l`, round-trip `chmod`/`chown` и диагностику отсутствующего
-файла, затем ассертит вывод regex'ами по serial-логу:
+/proc/meminfo`, `ls -l`/`-la`/`--`, round-trip `chmod`/`chown`, POSIX-формы
+`id -u`/`id -un`, `df -H`, `ps -ef`, `nano --settings`, диагностику неизвестных
+опций (`ls -q`, `id -x`, `df -q`, `ps -q`, `nano -q`), PATH-fallback голого имени
+(`fastfetch`, `lxrun nano` — `not found in PATH` со списком каталогов),
+неизменность полного пути (`lxrun /mnt/…`, `rust /mnt/…`) и честные заглушки
+`mount`/`umount`, затем ассертит вывод regex'ами по serial-логу:
 
 ```sh
 python3 tools/e2e.py shell --script tools/e2e_shell_tools.script
 ```
 
-Ожидаемый вердикт — `E2E RESULT: PASS` (36 шагов, 18 expects); сеть не нужна,
-scratch-диск e2e создаёт сам. Сценарий фиксирует пользовательское поведение
-команд, а не их внутренности — колонки и парсинг отдельно покрыты `Property 30`
-в in-kernel selftest.
+Ожидаемый вердикт — `E2E RESULT: PASS` (99 строк `cmd`/`expect`, 54 asserts);
+сеть не нужна, scratch-диск e2e создаёт сам. Сценарий фиксирует пользовательское
+поведение команд, а не их внутренности — колонки и парсинг отдельно покрыты
+`Property 30` в in-kernel selftest и host-свойствами `lxpath_paths`/`getopt_args`.
 
 ## worktrees.py — гигиена worktree
 
@@ -334,7 +387,7 @@ python3 tools/worktrees.py --self-test          # доказать класси�
 - `build.py` даёт диск 64 MiB и `-m 1024M`, а `run.sh` — 1 GiB диск и `-m 1024M` (куче нужно
   ≥1 GiB RAM; см. `src/memory/README.md`; на машинах с меньшей RAM ядро само капит кучу
   с `[WARN]` вместо паники).
-- NIC расходится: e1000 (`build.py`, `run.sh`) против virtio-net-pci (`run.cmd`, bg-скрипты).
+- NIC: e1000 в `build.py` и `run.sh`.
 
 ## Грабли: «не тот cargo»
 

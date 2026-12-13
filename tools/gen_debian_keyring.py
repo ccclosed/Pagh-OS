@@ -56,7 +56,7 @@ OUT_PATH = "src/pkg/openpgp_keys.rs"
 
 # The keys that sign today's `stable` metadata, selected by fingerprint and
 # cross-checked field by field. Every value here was established from the source
-# keyring and from live `dists/stable` metadata (see OPENPGP-VERIFY-CONTRACT.md
+# keyring and from live `dists/stable` metadata (see docs/OPENPGP-VERIFY-CONTRACT.md
 # §12.6). Update only as a deliberate, reviewed act: this changes what pagh
 # trusts.
 SELECTION = [

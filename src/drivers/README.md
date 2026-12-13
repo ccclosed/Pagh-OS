@@ -16,22 +16,31 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 | `virtio/blk.rs` | virtio-blk: `PciTransport` + `VirtIOBlk`, обёрнут в `BlockDevice` «virtio-blk0», секторный кэш 2 MiB (write-through), `flush` = `VIRTIO_BLK_T_FLUSH` |
 | `nvme.rs` | NVMe поверх PCIe — поллинг (phase-bit, поиск по CID), BAR0 MMIO, многостраничные PRP (PRP1 + PRP-list), до 4 команд в полёте, FLUSH (opcode 0x00) для дюрабильности WAL (issue #15), RMW для невыровненных записей; регистрируется как `BlockDevice` |
 | `nvme_prp.rs` | Чистая (`core` только) арифметика NVMe: PRP1/PRP2/PRP-list, LBA-чанки команд, SQ/CQ phase-tag и зажим CAP.MQES — включается в host-tests как есть |
-| `ps2_kbd.rs` | PS/2 клавиатура (IRQ1): 128-байтное кольцо сканкодов, трекинг Ctrl+C/Ctrl+Z, защёлки `CTRL_C`/`CTRL_Z`/`FG_PID`; ^C шлёт `SIGINT` foreground-группе терминала (`drivers::tty`), а не только записанному pid. Маршрутизация `deliver_physical`: evdev получает байт всегда, shell-кольцо — только пока клавиатурой не владеет VT-клиент (`vtinput::client_active`), иначе тот же байт пришёл бы в shell дважды |
-| `tty.rs` | Управляющий терминал консоли: foreground process group (kernel-side, по умолчанию — группа shell) + `TOSTOP`, `TIOCGPGRP`/`TIOCSPGRP` через чистую модель `linux::tty`, `check_access(kind)` — фоновое чтение/запись JOB-процесса получает `SIGTTIN`/`SIGTTOU` на всю группу и `EINTR` (не-JOB'ы, т.е. служебные spawn'ы ядра, не останавливаются) |
-| `ps2_mouse.rs` | PS/2 мышь (IRQ12) через 8042 aux: IntelliMouse-негоциация (3 magic sample rate + id 3), 4-байтовые пакеты с колесом (Z в младшем ниббле 4-го байта), зажатые координаты + кнопки + `wheel` + `seq`; без колеса — 3-байтовый режим |
+| `ps2_kbd.rs` | PS/2 клавиатура (IRQ1): 128-байтное кольцо сканкодов **на консольную сессию** (`take_scancode`/`has_scancode` маршрутизируются по задаче через `drivers::session`; физическое кольцо — только у boot-сессии, окно читает своё кольцо `/dev/vtinput1`), трекинг Ctrl+C/Ctrl+Z, защёлки `CTRL_C`/`CTRL_Z`/`FG_PID`; ^C шлёт `SIGINT` foreground-группе терминала (`drivers::tty`), а не записанному pid. IRQ1 только КЛАДЁТ байт в очередь `inputd`; единственная маршрутизация `deliver_physical` (вызывается диспетчером): evdev получает байт всегда, shell-кольцо (по сессии) — только пока клавиатурой не владеет VT-клиент (`vtinput::client_active`), иначе тот же байт пришёл бы в shell дважды |
+| `tty.rs` | Управляющий терминал **на каждую консольную сессию**: массивы foreground process group (по умолчанию — группа shell этой сессии), `TOSTOP` (по умолчанию выключен, как в Linux) и `winsize`; `TIOCGPGRP`/`TIOCSPGRP`/`TIOCGWINSZ`/`TIOCSWINSZ` через чистую модель `linux::tty`, `set_winsize_for` двигает размер сессии и шлёт `SIGWINCH` её foreground-группе, `check_access(kind)` — фоновое чтение/запись JOB-процесса получает `SIGTTIN`/`SIGTTOU` на всю группу и `EINTR` (не-JOB'ы, т.е. служебные spawn'ы ядра, не останавливаются) |
+| `ps2_mouse.rs` | PS/2 мышь (IRQ12) через 8042 aux: IntelliMouse-негоциация (3 magic sample rate + id 3), 4-байтовые пакеты с колесом (Z в младшем ниббле 4-го байта), зажатые координаты + кнопки + `wheel` + `seq`; без колеса — 3-байтовый режим. IRQ12 кладёт байт (а USB-путь — готовый пакет) в очередь `inputd`, сборка/`evdev::feed_mouse` идут в диспетчере |
 | `scrollback.rs` | Чистое ядро скроллбека консоли: ring прокрученных строк (символы + цвет) и view-offset; `push`/`scroll`/`reset`/`view_row`, тесты в host-tests |
 | `usb_desc.rs` | Чистый обход configuration descriptor: HID-интерфейсы и пара RNDIS (communication + CDC Data), эндпоинты и wMaxPacketSize; host-tests |
 | `usb_rndis_proto.rs` | Чистый протокол RNDIS: INIT/QUERY/SET/KEEPALIVE, разбор ответов по `RequestId`/статусу, data-конверты с 8-байтным префиксом и батчами; host-tests |
 | `usb_rndis.rs` | RNDIS-канал: управляющая последовательность, MAC, packet filter, keepalive, ограниченные RX/TX-очереди и 64-битные счётчики |
 | `xhci_hub.rs` | Чистая (`core` только) политика корневого порта xHCI по `hub.c`/`xhci-hub.c`: neutral-запись PORTSC (PED/PR/WPR/change bits не пишутся обратно), `hub_port_debounce` (25 мс шаг, 100 мс стабильного CCS, 2 с бюджет), `hub_port_wait_reset` (10/200 мс, 800 мс на запись, 5 попыток), 100 мс power settle, стабильность PED+U0 200 мс, backoff ≥1 с, без PP power-cycle; включается в host-tests как есть |
-| `framebuffer.rs` | Limine framebuffer текстовая консоль + 2D-графика: шрифт Fira Code 8×18 (`assets/font8x18.bin` — 8-битное **покрытие** на пиксель, генерируется `tools/gen_font.py`), `FbWriter`, скролл + скроллбек (см. `scrollback.rs`), status bar, макросы `fb_print!`; `FbInfo`/`fb_info()` — геометрия для `/dev/fb0`, `takeover_{acquire,active,release}()` — handover экрана userspace-композитору (flush консоли останавливается, serial-логи идут) |
+| `framebuffer.rs` | Limine framebuffer текстовая консоль + 2D-графика (несколько **экземпляров**: `[0]` — scanout, `i>=1` — offscreen-сессии окон, выбор по текущей задаче через `drivers::session`; `FbTarget::{Mmio, Offscreen}`): шрифт Fira Code 8×18 (`assets/font8x18.bin` — 8-битное **покрытие** на пиксель, генерируется `tools/gen_font.py`), `FbWriter`, скролл + скроллбек (см. `scrollback.rs`), status bar, макросы `fb_print!`; `FbInfo`/`fb_info()` — геометрия для `/dev/fb0`, `takeover_{acquire,active,release}()` — handover экрана userspace-композитору (flush консоли останавливается, serial-логи идут) |
 | `fb_abi.rs` | Чистый (`core`) ABI fbdev: `struct fb_var_screeninfo` (160 байт) и `fb_fix_screeninfo` (80 байт), `FBIOGET_VSCREENINFO` 0x4600 / `FBIOGET_FSCREENINFO` 0x4602; host-тесты сверяют размеры/смещения с Linux UAPI |
-| `evdev.rs` | evdev-подобная очередь `/dev/input/event0`: кольцо 256 событий, `feed_scancode` из PS/2 IRQ1 и USB HID, `feed_mouse` (BTN_*/REL_X/REL_Y/REL_WHEEL) из PS/2 IRQ12 и USB HID, `read_event`/`has_events`; композитор читает независимо, shell-stdin не затрагивается (пока клавиатурой владеет VT-клиент, прямой путь IRQ1/USB в shell-кольцо подавлен — см. `vtinput.rs`) |
+| `evdev.rs` | evdev-подобная очередь `/dev/input/event0`: кольцо 256 событий, `feed_scancode` из PS/2 IRQ1 и USB HID, `feed_mouse` (BTN_*/REL_X/REL_Y/REL_WHEEL) из PS/2 IRQ12 и USB HID, `read_event`/`has_events`; вызовы идут из `inputd` (единственный диспетчер), композитор читает независимо, shell-stdin не затрагивается (пока клавиатурой владеет VT-клиент, прямой путь IRQ1/USB в shell-кольцо подавлен — см. `vtinput.rs`) |
+| `inputd.rs` | Kernel-поток `inputd`: производители (IRQ1/IRQ12, USB-HID) кладут `Raw` в кольцо 256, поток дренирует его в `evdev` и shell-кольцо, а также в сборщик `ps2_mouse`. Дренаж сериализован спинлоком (маскирует `IF`), поэтому элемент доставляется ровно один раз и в порядке поступления; переполнение отвергает новый элемент (`dropped`). Boot-меню зовёт `drain()` синхронно (прерывания/потоки ещё не работают). SMP не заявляется |
+| `input_ring.rs` | Чистое (`core`) кольцо фиксированной ёмкости для очереди `inputd`: FIFO, при переполнении отвергается НОВЫЙ элемент (принятый префикс цел), `clear`; включается в host-tests (свойство P66) |
 | `input_event.rs` | Чистый (`core`) кодек `struct input_event` (24 байта), set-1 → Linux keycodes (extended-таблица, fake shift/ACK/Pause отбрасываются); включается в host-tests |
 | `vt_abi.rs` | Чистый (`core`) ABI `/dev/vtconsole0`: 128-байтный заголовок (magic/version/seqlock/курсор/margins/offsets), 16-байтные клетки, `PGVT_IOC_INFO`; host-тесты сверяют смещения/валидацию/seqlock с `TERMINAL.md` |
 | `vtsurface.rs` | Разделяемая VT-поверхность: кадры PMM + seqlock, публикация клеток/курсора из shell (`framebuffer`) и kernel-VT (`vt.rs`), `read_at` fallback, `page()` для read-only `mmap`; публикация включается первым open `vtconsole0` |
 | `vt_keys.rs` | Чистый (`core`) перевод VT-байтов в PS/2 set-1: printable/Shift/Ctrl, стрелки/CSI split, lone Esc; host-тесты |
-| `vtinput.rs` | `/dev/vtinput`: VT-байты → scancode-кольцо shell (без эха в evdev); запись из userspace защёлкивает **владельца клавиатуры** (`client_active`/`reap_dead_client`), и физические скан-коды перестают дублироваться в shell-кольцо — единственная доставка идёт через этот модуль |
+| `vtinput.rs` | `/dev/vtinput`: VT-байты → scancode-кольцо shell (без эха в evdev); запись из userspace защёлкивает **владельца клавиатуры** (`client_active`/`reap_dead_client`), и физические скан-коды перестают дублироваться в shell-кольцо. `write_session(session, …)` — путь `/dev/vtinput{N}`: свой `KeyParser` на сессию, кольцо **сессии** и **та же** защёлка (иначе `Ctrl+C`/`Ctrl+Z` окна дублируются в boot-сессию из IRQ-трекинга, #172), но она **согласована с фокусом композитора**: `ioctl(0x4710 /* VTINPUT_SET_FOCUS */)` снимает её при уходе фокуса на рабочий стол (клавиатура возвращается boot-shell'у) и ставит снова при возврате; `deliver_physical` дополнительно не кладёт байт в boot-кольцо, пока живо сфокусированное окно (`session_focused()`) |
+| `vt_mouse.rs` | Указатель терминальных сессий: `/dev/vtmouse{N}` (16-байтные записи x/y/кнопки/колесо, поток склеивается через `vt_mouse_abi::EventStream`) → состояние слота; `ps2_mouse::poll()` маршрутизируется по задаче (boot — физическая PS/2, окно — свой слот), поэтому колесо/выделение/копирование работают в окне без правок `selection.rs` |
+| `vt_mouse_abi.rs` | Чистый (`core`) ABI `/dev/vtmouse{N}`: 16-байтная запись, маска кнопок, кламп координат, сборщик потока через разрыв `write(2)`; host-свойство P68 |
+| `session.rs` | Реестр консольных сессий: владелец-задача на сессию, привязки compat-детей (`bind`), спавн по первому `open` устройств слота и запрос выхода по последнему `close`, счётчики открытых fd **на слот** (закрытие второго окна не гасит первое), `EBUSY` для чужого окна на занятом слоте, `current()`/`current_try()` — lock-free маршрут текущей задачи |
+| `session_route.rs` | Чистая (`core`) маршрутизация «задача → консольная сессия»: владелец сессии сильнее привязки, границы индекса; host-свойство P66 |
+| `offscreen.rs` | Пиксельная поверхность терминальной сессии (слот 1..`MAX_SESSIONS-1`): кадры PMM с pin-ссылкой, `write_rect` раскладывает прямоугольник по страницам (`fb_surface::chunk_at`), `read_at`/`page` для `read`/`mmap`, `generation` на каждый flush — контракт `/dev/vtfb{N}` |
+| `fb_surface.rs` | Чистая (`core`) арифметика поверхности: геометрия (шаг/размер/страницы) и кусок «внутри одной страницы»; host-свойство P66 |
+| `vtfb_abi.rs` | Чистый (`core`) ABI `/dev/vtfb1`: 24-байтный `VTFBIOGET_INFO` (0x4700, LE), размер `read`-файла и план «заголовок + пиксели»; host-свойство P66 |
 | `vt.rs` | ANSI/VT-100 эмулятор поверх framebuffer (`Vt`: CSI/OSC/DCS, 256 цветов, scroll regions, ответы на запросы) — stdout compat-программ |
 | `cursor.rs` | Программный курсор мыши 12×19 (save/restore фона); `text_begin`/`text_end` для курсор-безопасного текста |
 | `serial.rs` | COM1 UART консоль (`init`, `write_bytes`, `console()`, макросы `kprint!`/`kprintln!`) |
@@ -50,18 +59,26 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
   RX-кольцо 0x2800.., TX-кольцо 0x3800..; `DESC_COUNT=64`, `BUF_SIZE=2048`.
 - `virtio::blk`: `init_blk(&[PciDevice])`, `VirtioBlkDevice` (реализует `BlockDevice`);
   `SECTOR_CACHE_MAX=4096` секторов, write-through.
-- `ps2_kbd`: `init()`, `irq_handler()`, `has_pending()`, атомики `CTRL_C`, `CTRL_Z`, `FG_PID`.
-- `tty`: `init_shell(pgid)`, `shell_pgid()`, `foreground_pgid()`, `set_foreground_pgid()`,
-  `restore_shell_foreground()`, `tostop()`/`set_tostop()`, `check_access(TtyAccess) -> Result<(), Errno>`.
+- `ps2_kbd`: `init()`, `irq_handler()`, `has_pending()`, атомики `CTRL_C`, `CTRL_Z`, `FG_PID`
+  (boot-сессия) и per-session `take_ctrl_c/ctrl_z`, `set_fg_pid/fg_pid` для окон.
+- `tty`: `init_shell_for(session, pgid)`, `shell_pgid_for()`, `foreground_pgid_for()`,
+  `set_foreground_pgid_for()`, `restore_shell_foreground_for()`, `tostop_for()`/`set_tostop_for()`,
+  `winsize_for()`/`set_winsize_for()` (SIGWINCH), `reset_session()`, `check_access(TtyAccess) -> Result<(), Errno>`;
+  беcсессионные обёртки (`foreground_pgid()` и т.п.) отвечают про boot-консоль.
 - `ps2_mouse`: `init(screen_w, screen_h) -> bool`, `irq_handler()`, `poll()`,
   `MouseState { x, y, left, right, middle, seq }`.
 - `framebuffer`: `init()`, `console()`, `clear_screen()`, `set_fg_color()`, `dimensions()`,
   `with(f)`, `draw_status_bar(left, right)`, `fb_print!/fb_println!`; `fb_info() -> Option<FbInfo>`,
   `takeover_active()/acquire()/release()` (release — только in-QEMU selftest);
-  константы `CHAR_WIDTH=8`, `CHAR_HEIGHT=18`, `CHARS_PER_LINE=100`, `MAX_LINES=37`,
-  `STATUS_BAR_HEIGHT=18`. Размер глифа экспортируется **намеренно**: VT, маппинг мыши в
-  клетку и тулбар `paint` берут его отсюда, а не заводят свою копию (вторая копия —
-  молчаливый баг раскладки при смене шрифта).
+  константы `CHAR_WIDTH=8`, `CHAR_HEIGHT=18`, `STATUS_BAR_HEIGHT=18` (реэкспорт из
+  `console_layout`); размер текстовой сетки — не константа, а `console_layout::console_grid(width,
+  height)` от реального разрешения экрана. Размер глифа экспортируется **намеренно**: VT,
+  маппинг мыши в клетку и тулбар `paint` берут его отсюда, а не заводят свою копию (вторая
+  копия — молчаливый баг раскладки при смене шрифта).
+- `console_layout`: `console_grid(width, height) -> (cols, rows)` — сколько клеток 8×18
+  помещается на экране (строки — за вычетом `STATUS_BAR_HEIGHT`), и `cell_at(x, y, cols,
+  rows)` — клетка под указателем, зажатая в сетку. Чистый модуль, host-свойства
+  `properties/console_layout.rs` исполняют его исходник.
 - `vt`: `init()`, `write(bytes)`, `dimensions()`, `take_input_responses()`;
   публикует клетки/курсор в `vtsurface` (когда `/dev/vtconsole0` открыт).
 - `vtsurface`: `init()`, `activate()`/`deactivate()`, `info()`, `page()`,
@@ -75,9 +92,10 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 
 ### IRQ
 Ровно два device-IRQ подключены в `boot.rs`: вектор 33 = IRQ1 клавиатура, вектор 44 = IRQ12 мышь.
-Всё остальное — **e1000 и NVMe — поллится, прерывания замаскированы** (`REG_IMC=0xFFFFFFFF`
-у e1000; phase-bit у NVMe). Это несущая предпосылка локинга `net::` — сетевой стек вообще
-не живёт в IRQ-контексте.
+Оба обработчика только читают порт и кладут байт в очередь `inputd`; разбор, сборка пакета
+мыши и доставка в потребителей идут в kernel-потоке `inputd`. Всё остальное — **e1000 и
+NVMe — поллится, прерывания замаскированы** (`REG_IMC=0xFFFFFFFF` у e1000; phase-bit у NVMe).
+Это несущая предпосылка локинга `net::` — сетевой стек вообще не живёт в IRQ-контексте.
 
 ### Клавиатура
 Сканкод с порта 0x60 → трекинг 0xE0-префикса → Ctrl+C-make ставит `CTRL_C` и, если `FG_PID`
@@ -85,13 +103,36 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 терминала** (`drivers::tty::foreground_pgid()` + `signal::send_signal_to_pgid_all`, по копии
 на каждую thread-группу внутри pgid) прямо из IRQ, а `scheduler::request_exit(fg)` зовёт лишь
 как фолбэк, когда у foreground-группы нет живого члена (например, ^C гонится с передачей
-терминала в `cmd_lxrun`) → байт в кольцо (аллокации нет, при переполнении дроп). Ctrl+Z
-(`CTRL_Z`) обрабатывает foreground-wait shell'а: останавливает ту же группу `SIGTSTP`.
+терминала в `cmd_lxrun`) → байт в очередь `inputd` (аллокации нет, при переполнении дроп).
+Ctrl+Z (`CTRL_Z`) обрабатывает foreground-wait shell'а: останавливает ту же группу `SIGTSTP`.
 
 ### Мышь
-Байт с 0x60 → ресинк по биту 3 нулевого байта → сборка 3 байтов → 9-битные знаковые дельты,
-Y инвертирован, кламп в экран, инкремент `seq`. Рендерингом не занимается — потребляют
-`cursor` и `paint`.
+Байт с 0x60 → очередь `inputd` → сборка 3 байтов → 9-битные знаковые дельты, Y инвертирован,
+кламп в экран, инкремент `seq`. Рендерингом не занимается — потребляют `cursor` и `paint`,
+а `/dev/input/event0` получает `BTN_*`/`REL_*` для userspace-композитора.
+
+### Диспетчер ввода `inputd`
+
+Один kernel-поток на один CPU (SMP не заявляется), спавнится из `kernel_main` как
+`[inputd]` в `ps`. Производители не доставляют события сами:
+
+| производитель | что кладёт в очередь | контекст |
+|---|---|---|
+| `ps2_kbd::irq_handler` (IRQ1) | `Raw::Scancode` | IRQ, IF замаскирован |
+| `usb_hid::feed_iface` (поток `usb`) | `Raw::Scancode` / `Raw::MousePacket` | поток, опрос xHCI |
+| `ps2_mouse::irq_handler` (IRQ12) | `Raw::Aux` | IRQ |
+| `boot_menu::poll_key` | то же, что `usb_hid` | до планировщика, IF=0 |
+
+`inputd::drain()` берёт `DISPATCH` (маскирует `IF`) и в цикле «pop под `QUEUE` →
+доставить» раскладывает элемент: `Scancode` → `ps2_kbd::deliver_physical` (evdev всегда,
+shell-кольцо с дедупликацией `vtinput`), `Aux` → сборщик `ps2_mouse`, `MousePacket` →
+`ps2_mouse::commit_packet`. Пока `DISPATCH` удержан, тик не может вытеснить диспетчер,
+поэтому два дренажа не переупорядочивают элементы; на это опираются и boot-меню, и
+in-QEMU-тесты (`inputd::*`), которые зовут `drain()` синхронно.
+
+Переполнение (ёмкость `QUEUE_CAP = 256`) отвергает НОВЫЙ элемент: уже принятый префикс
+нельзя вытеснять, иначе быстрый ввод рассогласовал бы make/break. Потеря не молчит —
+`inputd::stats()`/`input_summary()` печатают `pending`/`dropped`.
 
 ### e1000
 `attach` находит 0x8086:0x100E/0x100F → bus master → BAR 0 → `vmm::map_mmio(phys, 0x2_0000)` →
@@ -130,6 +171,23 @@ PRP-list страница. `rw_common` режет запрос на LBA-выро
 Не реализовано: IRQ, несколько namespace, разбор партиций *внутри драйвера* (он отдаёт
 весь namespace как `nvme0`, а GPT/MBR режет `drivers::partition` — см. «Разделы»),
 несколько I/O-очередей, SMART/self-test и shutdown-notification.
+
+### USB mass storage (BOT/SCSI)
+`xhci::enumerate_slot` находит интерфейс class 8/subclass 6/protocol 0x50, читает
+`GET_MAX_LUN` (STALL → LUN 0), конфигурирует bulk-пару одной Configure Endpoint и
+складывает slot id в очередь; отдельный поток `usb-storage` делает probe
+(TUR/INQUIRY/READ CAPACITY(10)) и регистрирует `usbN`/`usbNpM`. BOT-команда
+выполняется потоком вызывающего под `CONTROLLER` (спинлоки нереентерабельны;
+`usb`-поток в это время стоит): CBW 31 B bulk-OUT, data, CSW 13 B bulk-IN,
+30 с на CSW, STALL → ClearFeature+Reset Endpoint, затем полный Reset Recovery
+(Bulk-Only Reset + Reset Endpoint + Set TR Dequeue Pointer) и один повтор; три
+неудачи — `dead` до переподключения. `BlockDevice::flush` — реальный
+`SYNCHRONIZE CACHE(10)`; неподдержка мостом возвращает ошибку, а не «durable».
+4K-блок и `last_lba = 0xFFFFFFFF` — явный отказ без усечения. Имена `usbN`
+монотонны и не переиспользуются; hot-unplug по `PORTSC.CCS` снимает имена и
+помечает канал dead. `/dev/uevent` (v2, 144 B) и `mount(2)`/`umount2(2)` —
+`usb_uevent_abi.rs`/`usb_uevent.rs`/`usb_storage.rs`; auto-mount — policy
+userspace-композитора, не ядра.
 
 ### Консоль / VT / курсор
 
@@ -194,9 +252,11 @@ PRP-list страница. `rw_common` режет запрос на LBA-выро
 
   `usb_hid.rs` переводит boot-отчёты в тот же поток байт, что даёт 8042: set-1
   скан-коды с префиксом `0xE0` для extended-клавиш и break-коды со старшим битом,
-  для мыши — трёхбайтный PS/2-пакет. Декодер shell, защёлки `^C`/`^Z`, stdin
-  `lxrun` и compat-процессы читают одно кольцо `ps2_kbd`, поэтому USB-клавиатура
-  не требует изменений ниже по потоку и `^C` с неё останавливает программу.
+  для мыши — трёхбайтный PS/2-пакет. Переведённые байты кладутся в очередь
+  `inputd` (тот же диспетчер, что и для PS/2), а декодер shell, защёлки `^C`/`^Z`,
+  stdin `lxrun` и compat-процессы читают одно кольцо `ps2_kbd` — USB-клавиатура
+  не требует изменений ниже по потоку, и правило дедупликации `vtinput`
+  существует в одном месте.
 
   Запуск контроллера: PCI-энумерация, BIOS→OS handoff через USB Legacy Support
   (если прошивка не отпускает — владение забирается после ограниченного
@@ -330,7 +390,12 @@ PRP-list страница. `rw_common` режет запрос на LBA-выро
 - Секторный кэш когерентен только потому, что весь disk I/O идёт через `read_block`/`write_block`.
 - Замыкание `framebuffer::with` НЕ должно логировать (ре-лок той же консоли → дедлок).
 - Шрифт покрывает только ASCII 0x20–0x7E; остальное — fallback-бокс.
-- `CHARS_PER_LINE=100` — фиксированная ширина переноса независимо от разрешения.
+- Текстовая сетка консоли выводится из реального разрешения framebuffer'а
+  (`console_layout::console_grid`): число колонок — `width/CHAR_WIDTH`, строк —
+  `(height-STATUS_BAR_HEIGHT)/CHAR_HEIGHT`. Фиксированные 100×37 (до qbug2) оставляли
+  на 2560×1440 вне консоли и вне mouse-выделения нижние 54% высоты; история
+  прокрутки ограничена **байтами** (`SCROLLBACK_BYTES`), поэтому её ширина следует за
+  сеткой, а бюджет памяти не растёт.
 - DMA-буферы e1000/NVMe — PMM-кадры через HHDM; heap-аллокаций на I/O-пути нет.
   NVMe выделяет data-slot'ы и PRP-list страницы на `attach`, не на каждый запрос.
 - PRP-list entry 0 — вторая страница, не первая (PRP1 уже назвал первую); `QSIZE`

@@ -1,25 +1,7 @@
 //! Аварийная консоль: текст прямо в Limine framebuffer, без heap.
-//!
-//! Зачем: на реальном ПК нет serial-порта, так что единственное, что оператор
-//! видит, — экран; и каждый сбой до поднятия нормальной консоли (аллокация heap,
-//! APIC bring-up, отсутствующий ответ Limine, паника) был невидим: `fatal()` и
 //! panic handler писали в COM1 и останавливались, оставляя чёрный экран без
-//! подсказки, что произошло.
-//!
 //! ОГРАНИЧЕНИЯ и почему реализация выглядит примитивно:
-//!
-//! * **Без аллокатора.** Нормальный `FramebufferWriter` аллоцирует shadow-буфер
-//!   (`back`) и две сетки, поэтому не может существовать до появления heap — а
-//!   падают как раз шаги до этого.
 //! * **Без локов.** Паника может уже держать лок, так что всё, берущее спинлок,
-//!   могло бы дедлокнуться, сообщая ровно о сбое, остановившем машину.
-//! * **Без форматирования, которое аллоцирует.** `core::fmt::Write` в фиксированный
-//!   буфер годится; `format!` — нет.
-//!
-//! Так что это простой цикл «нарисовать один глиф в линейный framebuffer» поверх
-//! того же встроенного ассета шрифта, что у настоящей консоли. Используется
-//! [`fatal`] и panic handler'ом, а boot-шаги — как трасса прогресса: машина, умершая
-//! на шаге N, показывает шаги 1..N-1 и имя шага, который упал.
 
 use core::fmt::{self, Write};
 use core::ptr::write_volatile;
@@ -50,7 +32,6 @@ static CONSOLE: Spinlock<Option<Console>> = Spinlock::new(None);
 static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Set while a message is being drawn. A fault INSIDE the reporter would
 /// otherwise take the console lock a second time and deadlock, leaving the
-/// machine silent — the exact failure this module exists to prevent.
 static IN_REPORT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Colours (0x00RRGGBB), matching the normal console's defaults.
@@ -60,9 +41,6 @@ const BG: u32 = 0xFF_000000;
 const FG_ERROR: u32 = 0xFF_FF5555;
 
 /// The asset covers printable ASCII only: `0x20..=0x7E`, one glyph per
-/// codepoint, in order. It does NOT start at byte 0 for character 0 — indexing by
-/// the raw byte shifts every glyph by 32, which renders as plausible-looking but
-/// entirely wrong text.
 const FONT_FIRST_CP: u8 = 0x20;
 const FONT_LAST_CP: u8 = 0x7E;
 
@@ -80,7 +58,6 @@ fn glyph(ch: u8) -> &'static [u8] {
 }
 
 /// A hollow box, drawn for any byte outside the font's range so a stray control
-/// character is visible as a box rather than silently swallowed.
 static FALLBACK: [u8; GLYPH_BYTES] = {
     let mut g = [0u8; GLYPH_BYTES];
     let mut i = 0;
@@ -124,7 +101,6 @@ fn draw(c: &Console, ch: u8, colour: u32) {
         for dx in 0..CELL_W {
             let cov = g[dy * CELL_W + dx] as u32;
             // Blend coverage between the background and the ink, same idea as the
-            // real console's antialiasing (no FPU: integer weighting).
             let px = if cov == 0 {
                 colour & 0xFF00_0000 | BG
             } else {
@@ -143,9 +119,6 @@ fn draw(c: &Console, ch: u8, colour: u32) {
 }
 
 /// Capture the Limine framebuffer geometry. Idempotent; cheap after the first call.
-///
-/// Returns false when Limine gave no framebuffer, in which case this console
-/// silently does nothing (a serial-only boot, or the in-QEMU E2E runs).
 pub fn init() -> bool {
     if READY.load(core::sync::atomic::Ordering::Relaxed) {
         return true;
@@ -231,7 +204,6 @@ fn emit(text: &str, colour: u32) {
         }
         if c.row >= rows {
             // Scroll: no shadow buffer to blit, so move the visible rows up by
-            // copying the framebuffer onto itself a row at a time.
             let row_bytes = c.pitch * CELL_H;
             // SAFETY: both ranges are inside the framebuffer Limine described. The
             // source starts one text row in, so the copy moves upward over memory

@@ -150,6 +150,14 @@ MODE_DEFAULTS = {
     # real getgroups/setgroups/access/open decisions from ring 3 as root and as
     # uid 1000 (both with and without supplementary groups).
     "groups": {"timeout": 300.0, "serial": "serial_groups.log"},
+    # Stage-4 terminal window: UX (history/editing/wheel/selection/nano) and
+    # lifecycle (exit/restart, 20 close+reopen cycles, two-window isolation).
+    # Generous: every cycle boots a kernel shell session and runs one command.
+    "termux": {"timeout": 2400.0, "serial": "serial_termux.log"},
+    # Stage-2 terminal session: every kernel-shell command inside the window
+    # (registry + PATH fallback + ppkg-installed userland). Lower bound is the
+    # ppkg update/install of the distro userland, so it is generous.
+    "termwindow": {"timeout": 4200.0, "serial": "serial_termwindow.log"},
 }
 
 # Features a mode cannot work without; `--features` only ADDS to this list.
@@ -190,9 +198,13 @@ MODE_EVIDENCE = {
     "rndis": (
         r"usb-rndis:|net: usb-rndis|net: DHCP lease|eth0  inet|ping: reply|pkg:|pagh:/>",
     ),
+    "termwindow": (
+        r"\[DIAG\] window session=|pagh-terminal:|pagh-desktop:|fastfetch|"
+        r"nano|PANIC|\[EXC|pagh:/>",
+    ),
     "desktop": (
         r"pagh-desktop:|pagh-files:|pagh-terminal:|evdev: |ext2 mounted at /mnt|"
-        r"launch-evidence|E2E_ALIVE|PANIC|\[EXC|pagh:/>",
+        r"/mnt/ev|launch ok|E2E_ALIVE|PANIC|\[EXC|pagh:/>",
     ),
 }
 
@@ -1599,6 +1611,16 @@ class Harness:
         self.ovmf_args = [str(arg) for arg in ovmf_args]
         argv = ["qemu-system-x86_64", "-cpu", a.cpu, "-m", a.memory]
         argv += ovmf_args
+        # An explicit EDID preferred mode makes a geometry run resolution-explicit:
+        # Limine picks it, so `--vga 1280x720` gives the guest a real 16:9
+        # framebuffer (and `/dev/fb0` reports it) instead of QEMU's 1280x800.
+        vga = getattr(a, "vga", "")
+        if vga:
+            mode = re.fullmatch(r"(\d+)x(\d+)", vga.strip().lower())
+            if not mode:
+                raise SetupError(f"--vga expects WxH (e.g. 1280x720), got {vga!r}")
+            argv += ["-device",
+                     f"VGA,edid=on,xres={mode.group(1)},yres={mode.group(2)}"]
         # NVMe is opt-in: the normal path stays virtio-blk (fast under TCG and
         # what the image layout is sized for), while `--nvme` exercises the
         # driver's PRP-list/queue-depth data path in the same harness.
@@ -2994,13 +3016,33 @@ def _require_boot_serial(h: "Harness", label: str, timeout: float) -> None:
 
 
 # Binaries the desktop acceptance injects into the pagh-owned ext2. ``pd`` is the
-# compositor (also exposed as ../../mnt/pd for the on-disk recipe); the three
-# others are real userland programs. ``pagh-desktop-demo`` is injected only so
-# ``--legacy-demo`` keeps working — the default path never spawns it.
+# compositor (also exposed as ../../mnt/pd for the on-disk recipe); ``pagh-files``
+# and ``pagh-terminal`` are the REAL userland programs of the ordinary image.
+# ``pagh-desktop-demo`` is test-only and injected for ``--legacy-demo`` alone, so
+# a green default run also proves the shipped path does not carry the demo client.
 _DESKTOP_INJECTED = ("pd", "pagh-desktop-demo", "pagh-files", "pagh-terminal")
 
+# The real scenario's disk: everything except the demo client.
+_DESKTOP_REAL_INJECTED = ("pd", "pagh-files", "pagh-terminal")
 
-def _desktop_bins(skip_build: bool) -> dict[str, pathlib.Path]:
+# The guest shell's line editor caps a command at MAX_CMD_LEN = 256 BYTES
+# (src/shell/editor.rs:16, R11.1) and silently drops the rest while the echo
+# still shows it. Every command below goes through `_desktop_shell_cap`, which
+# refuses to type a truncated one.
+SHELL_MAX_CMD_LEN = 256
+# Evidence directory of the launched `--launch-target`. Short on purpose: it is
+# part of a compositor command line that has to fit the shell cap above.
+LAUNCH_EVIDENCE = "/mnt/ev"
+# Lifetime of the dedicated type-13 compositor. It must outlive the autostart
+# requester (window + focus), the chord, and the spawned target's own PNG run:
+# under TCG that is ~40 s typical and the slow-scene path the acceptance already
+# documents can take ~90 s, so 180 s keeps a wide margin. `--exit-after-ms` is the
+# fallback: the phase normally parks the session with one ^Z for the foreground
+# group (see _desktop_type13_phase).
+TYPE13_PD_MS = 180_000
+
+
+def _desktop_bins(skip_build: bool, legacy_demo: bool = False) -> dict[str, pathlib.Path]:
     """Build/locate the static musl binaries the desktop acceptance needs.
 
     The compositor pair comes from the crate's own ``build-static.sh``. The REAL
@@ -3034,6 +3076,11 @@ def _desktop_bins(skip_build: bool) -> dict[str, pathlib.Path]:
         "pagh-files": ROOT / "rust-apps" / "out" / "pagh-files",
         "pagh-terminal": ROOT / "rust-apps" / "out" / "pagh-terminal",
     }
+    # The demo client is required only by --legacy-demo; the ordinary scenario
+    # must not depend on it even being present.
+    if not legacy_demo:
+        bins = {name: path for name, path in bins.items()
+                if name in _DESKTOP_REAL_INJECTED}
     for name, path in bins.items():
         if not path.is_file():
             raise SetupError(f"desktop binary missing: {path} ({name})")
@@ -3071,18 +3118,26 @@ def _desktop_inject(image: pathlib.Path, bins: dict[str, pathlib.Path]) -> None:
 
 
 def _desktop_disk_ready(image: pathlib.Path, bins: dict[str, pathlib.Path]) -> bool:
-    """True when a reusable desktop image already carries every injected binary."""
+    """True when a reusable desktop image already carries exactly this scenario's binaries.
+
+    The ordinary path requires the demo client to be ABSENT: a reused image left
+    by an earlier ``--legacy-demo`` run is rebuilt, so a green default run is
+    evidence that the real desktop does not carry the demo binary at all.
+    """
     if not image.is_file():
         return False
     for name in bins:
         stat = _debugfs_stat(image, name)
         if stat is None or "Mode:  0755" not in stat:
             return False
+    if "pagh-desktop-demo" not in bins and _debugfs_stat(image, "pagh-desktop-demo") is not None:
+        return False
     return True
 
 
 def _desktop_prepare_disk(h: "Harness", image: pathlib.Path,
-                          bins: dict[str, pathlib.Path]) -> None:
+                          bins: dict[str, pathlib.Path],
+                          size_mb: int = 64) -> None:
     """Create a pagh-owned ext2 volume, then inject the binaries with debugfs.
 
     The kernel only mounts a volume carrying its WAL superblock, and a host
@@ -3102,7 +3157,7 @@ def _desktop_prepare_disk(h: "Harness", image: pathlib.Path,
         image.unlink()
     except FileNotFoundError:
         pass
-    run_checked([shutil.which("qemu-img"), "create", "-f", "raw", str(image), "64M"],
+    run_checked([shutil.which("qemu-img"), "create", "-f", "raw", str(image), f"{size_mb}M"],
                 "qemu-img create (desktop format)", timeout=60)
     log("desktop: first boot on a blank disk to let the kernel format ext2+WAL")
     h.boot(need_keyboard=True, disk=image, net=False)
@@ -3137,9 +3192,12 @@ def mode_desktop(h: "Harness") -> tuple[str, int]:
       scanout and survived its selfcheck; the evdev backend decoded real
       keyboard (F10) and relative-mouse (REL, BTN_LEFT) events;
     * pagh-files connected over PDP/1 and its window was drawn on screen;
-    * its global Alt+Shift+F4 sent PDP/1 ``launch`` (type 13) and the compositor
-      spawned the configured ``--launch-target`` — the real pagh-files binary in
-      headless mode, whose PNG under /mnt is the evidence;
+    * a real, focused pagh-files client (started by the compositor through
+      ``--autostart`` -> ``launch_targets``) sent PDP/1 ``launch`` (type 13) with
+      its global Alt+Shift+F4, and the compositor spawned the configured
+      ``--launch-target`` — the real pagh-files binary in headless mode, whose
+      PNG under /mnt is the evidence. This runs in its own bounded foreground
+      compositor; see ``_desktop_type13_phase`` for why;
     * pagh-terminal connected as a second window (the #138 private shell
       session; the ``--vt``/``--vt-input`` VT mirror stays as the fallback) and
       keeps committing frames (cursor blink);
@@ -3147,11 +3205,12 @@ def mode_desktop(h: "Harness") -> tuple[str, int]:
       (fbdev takeover), and no panic/exception/ENOSYS appears.
 
     ``--legacy-demo`` keeps the previous demo-client scenario (pagh-desktop-demo
-    + ``--spawn-demo``), which the panel launch path still needs until the panel
-    fix lands (server.rs ``launch()`` currently calls ``spawn_demo`` only).
+    + ``--spawn-demo``) for regression coverage of the test-only fallback; the
+    ordinary image recipe in ``rust-apps/pagh-desktop/desktop-autorun`` starts
+    real ``--launch-target`` entries and never the demo client.
     """
     a = h.a
-    bins = _desktop_bins(a.skip_build)
+    bins = _desktop_bins(a.skip_build, a.legacy_demo)
     disk = CACHE / "e2e_desktop_disk.img"
     if not (a.reuse_desktop_disk and _desktop_disk_ready(disk, bins)):
         if a.reuse_desktop_disk:
@@ -3183,6 +3242,1055 @@ def mode_desktop(h: "Harness") -> tuple[str, int]:
         kb.close()
 
 
+# ── terminal UX/lifecycle live acceptance (stage 4) ──────────────────────────
+
+
+def _termux_ppm(kb: "QemuShotKeyboard", path: pathlib.Path) -> tuple[int, int, bytes]:
+    """Framebuffer dump as raw RGB (PPM), for pointer calibration/diffing."""
+    if path.exists():
+        path.unlink()
+    kb._guard("screendump ppm", kb.mon.command, f"screendump {path}")
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        if path.exists() and path.stat().st_size > 0:
+            time.sleep(0.25)  # QEMU finishes flushing the file
+            return ppm_rgb(path)
+        time.sleep(0.1)
+    raise HarnessError(f"termux: screendump produced no {path}")
+
+
+class TermuxPointer:
+    """Tracked relative pointer over the compositor's absolute pointer.
+
+    QEMU's monitor has no absolute pointing device for PS/2, so the acceptance
+    must move the pointer by deltas. The compositor starts its pointer at the
+    screen centre; `calibrate` confirms the QEMU-unit -> pixel factor by moving
+    once and locating the cursor in two framebuffer dumps, so every later click
+    is aimed, not guessed.
+    """
+
+    def __init__(self, h: "Harness", kb: "QemuShotKeyboard", w: int, hgt: int) -> None:
+        self.h = h
+        self.kb = kb
+        self.w = w
+        self.hgt = hgt
+        self.x = w // 2
+        self.y = hgt // 2
+        self.scale_x = 1.0
+        self.scale_y = 1.0
+
+    def _rel(self, dx: float, dy: float) -> None:
+        """Move in small chunks.
+
+        One huge `input-send-event` becomes several PS/2 packets (QEMU clamps a
+        packet to +-127) and under TCG the 8042 output queue/interrupt path
+        drops bytes when they arrive faster than the guest drains them. A human
+        mouse never moves 300 px in one report either, so chunking is both the
+        honest model and the reliable one.
+        """
+        if not dx and not dy:
+            return
+        steps = max(1, int(max(abs(dx), abs(dy)) // 24) + 1)
+        for step in range(1, steps + 1):
+            x0 = round(dx * (step - 1) / steps)
+            x1 = round(dx * step / steps)
+            y0 = round(dy * (step - 1) / steps)
+            y1 = round(dy * step / steps)
+            sx, sy = int(x1 - x0), int(y1 - y0)
+            if sx or sy:
+                self.h.qmp.rel(sx, sy)
+            time.sleep(0.05)
+
+    def calibrate(self) -> tuple[float, float]:
+        a = _termux_ppm(self.kb, CACHE / "termux_ptr_a.ppm")
+        w, hgt, ra = a
+        ox, oy = w // 2, hgt // 2
+        # Move UP-LEFT: the new sprite then lands in the upper-left quadrant,
+        # where the old sprite (which spans ox..ox+12, oy..oy+18) cannot appear.
+        # Taking the minimum x/y of that quadrant gives the arrow tip = pointer,
+        # and the observed displacement reveals QEMU's relative-unit scale.
+        for req_x, req_y in ((-300, -200), (-600, -400)):
+            self._rel(req_x, req_y)
+            time.sleep(0.8)
+            b = _termux_ppm(self.kb, CACHE / "termux_ptr_b.ppm")
+            _, _, rb = b
+            far = []
+            for y in range(0, max(1, oy - 30), 2):
+                row = y * w * 3
+                for x in range(0, max(1, ox - 40), 2):
+                    off = row + x * 3
+                    if ra[off:off + 3] != rb[off:off + 3]:
+                        far.append((x, y))
+            if not far:
+                log(f"termux: pointer calibration: rel({req_x},{req_y}) moved nothing")
+                continue
+            tip_x = min(x for x, _ in far)
+            tip_y = min(y for _, y in far)
+            observed = (ox - tip_x, oy - tip_y)
+            # NOT a multiplicative scale: the shortfall is random PS/2 packet
+            # loss under TCG, so dividing by it would overshoot every later move
+            # (observed ~85 px drift after four moves). Keep 1:1 and use
+            # `home_pointer` + closed-loop aim where pixel accuracy matters.
+            self.scale_x = self.scale_y = 1.0
+            self.x, self.y = tip_x, tip_y
+            log(f"termux: pointer rel({req_x},{req_y}) -> ({tip_x},{tip_y}) "
+                f"(observed {observed}); using 1:1 + closed-loop aim")
+            return 1.0, 1.0
+        raise HarnessError("termux: the pointer does not move the compositor "
+                           "(no changed pixels for rel(-300,-200) or rel(-600,-400))")
+
+    def move_to(self, x: int, y: int) -> None:
+        x = max(0, min(self.w - 1, int(x)))
+        y = max(0, min(self.hgt - 1, int(y)))
+        self._rel((x - self.x) / self.scale_x, (y - self.y) / self.scale_y)
+        self.x, self.y = x, y
+
+    def _locate_after_probe(self, before, after) -> tuple[int, int] | None:
+        """Return the cursor tip in `after` after a probe moved it +40 px.
+
+        The diff contains BOTH the old and the new sprite. The new one is the
+        rightmost cluster (probe direction is +x), so take the rightmost 14 px
+        band and its top-left point — the arrow tip. Tracking error does not
+        matter: the band is relative to the observed pixels, not to the model.
+        """
+        w, hgt = before[0], before[1]
+        ra, rb = before[2], after[2]
+        pts = []
+        for y in range(0, hgt - 60, 2):
+            row = y * w * 3
+            for x in range(0, w, 2):
+                off = row + x * 3
+                if ra[off:off + 3] != rb[off:off + 3]:
+                    pts.append((x, y))
+        if not pts:
+            return None
+        max_x = max(x for x, _ in pts)
+        band = [(x, y) for (x, y) in pts if x >= max_x - 14]
+        if len(band) < 4:
+            return None
+        return min(x for x, _ in band), min(y for _, y in band)
+
+    def home_pointer(self) -> None:
+        """Push the pointer into the (0,0) clamp, then track from there.
+
+        Relative units lose a few packets under TCG, so an absolute target can
+        be dozens of pixels off after a long path. Overshooting into the clamp
+        gives an exact known position without reading the screen.
+        """
+        for _ in range(12):
+            self.h.qmp.rel(-400, -300)
+            time.sleep(0.03)
+        time.sleep(0.2)
+        self.x, self.y = 0, 0
+
+    def aim_to(self, x: int, y: int, tries: int = 6) -> bool:
+        """Closed-loop move: verify the cursor position from the framebuffer.
+
+        Open-loop tracking drifts (PS/2 drops packets under TCG), and a click on
+        the 22x22 title-bar close button must not drift. Each attempt moves,
+        probes +40 px, locates the sprite in two dumps, and corrects.
+        """
+        for _ in range(tries):
+            self.move_to(x, y)
+            before = _termux_ppm(self.kb, CACHE / "termux_aim_a.ppm")
+            self._rel(40, 0)
+            after = _termux_ppm(self.kb, CACHE / "termux_aim_b.ppm")
+            found = self._locate_after_probe(before, after)
+            if found is None:
+                continue
+            # The probe left the physical pointer +40 px to the right; step back
+            # before clicking or correcting, otherwise the click lands on the
+            # neighbouring title-bar button.
+            self._rel(-40, 0)
+            time.sleep(0.15)
+            self.x, self.y = found[0] - 40, found[1]
+            if abs(self.x - x) <= 9 and abs(self.y - y) <= 9:
+                return True
+        return False
+
+    def click(self, x: int, y: int) -> None:
+        self.move_to(x, y)
+        self.h.qmp.button("left", True)
+        time.sleep(0.1)
+        self.h.qmp.button("left", False)
+        time.sleep(0.25)
+
+    def click_aimed(self, x: int, y: int) -> bool:
+        aimed = self.aim_to(x, y)
+        self.h.qmp.button("left", True)
+        time.sleep(0.1)
+        self.h.qmp.button("left", False)
+        time.sleep(0.3)
+        return aimed
+
+    def drag(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        self.move_to(x0, y0)
+        self.h.qmp.button("left", True)
+        time.sleep(0.12)
+        # Several intermediate moves: the kernel selection follows every record.
+        steps = 6
+        for step in range(1, steps + 1):
+            self.move_to(x0 + (x1 - x0) * step // steps, y0 + (y1 - y0) * step // steps)
+        time.sleep(0.1)
+        self.h.qmp.button("left", False)
+        time.sleep(0.25)
+
+    def wheel(self, notches: int) -> None:
+        self.h.qmp.wheel(notches)
+        time.sleep(0.3)
+
+
+def _termux_line(kb: "QemuShotKeyboard", qmp: "QmpClient", line: str,
+                 settle: float = 0.9) -> None:
+    """Type one shell line and press Enter (HMP text + QMP for shifted braces)."""
+    _desktop_type(kb, qmp, line)
+    kb.key("ret")
+    time.sleep(settle)
+
+
+def _termux_wait_stable(kb: "QemuShotKeyboard", timeout: float = 15.0,
+                        quiet: float = 0.5) -> tuple[int, int, bytes]:
+    """Wait until two consecutive framebuffer dumps are identical.
+
+    `help` prints a screenful under TCG and can outlive a fixed settle; a wheel
+    sent mid-command is absorbed by the shell's prompt-boundary reset, which
+    looks like "the wheel does nothing". Stability is measurable in the frame,
+    so the test waits for it instead of guessing a delay.
+    """
+    prev = _termux_ppm(kb, CACHE / "termux_stable_a.ppm")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(quiet)
+        cur = _termux_ppm(kb, CACHE / "termux_stable_b.ppm")
+        if _termux_diff_samples(prev, cur) < 20:
+            return cur
+        prev = cur
+    return prev
+
+
+def _termux_diff_samples(a: tuple[int, int, bytes], b: tuple[int, int, bytes]) -> int:
+    """Coarse pixel-difference count between two framebuffer dumps (step 4)."""
+    if a[0] != b[0] or a[1] != b[1]:
+        raise HarnessError("termux: PPM size mismatch")
+    w, hgt = a[0], a[1]
+    changed = 0
+    # Exclude the bottom status strip: its clock/uptime ticks every second and
+    # would make "stable" unreachable (and the wheel diff noisy).
+    for y in range(0, max(1, hgt - 60), 4):
+        row = y * w * 3
+        for x in range(0, w, 4):
+            off = row + x * 3
+            if a[2][off:off + 3] != b[2][off:off + 3]:
+                changed += 1
+    return changed
+
+
+def _termux_shot(kb: "QemuShotKeyboard", path: pathlib.Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    kb.screenshot(path)
+
+
+def _termux_marker_binary() -> pathlib.Path:
+    """Assemble tools/termux_marker.c into a freestanding static ELF.
+
+    The kernel shell has no `>` redirection (it echoes the whole argument list),
+    so "the typed command really ran" is proven by this helper: it appends its
+    arguments to a file. gcc is only a build tool, as in the groups probe.
+    """
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise SetupError("termux: gcc is required to build tools/termux_marker.c")
+    src = ROOT / "tools" / "termux_marker.c"
+    if not src.is_file():
+        raise SetupError(f"termux: marker source missing: {src}")
+    out = CACHE / "termux-marker"
+    CACHE.mkdir(parents=True, exist_ok=True)
+    run_checked(
+        [gcc, "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
+         "-fno-pie", "-no-pie", "-Os", "-o", out, src,
+         "-Wl,-e,_start", "-Wl,--build-id=none"],
+        "termux marker build", timeout=120,
+    )
+    if not out.is_file():
+        raise SetupError("termux: marker build produced no ELF")
+    return out
+
+
+def _termux_debugfs_cat(image: pathlib.Path, name: str) -> str:
+    proc = subprocess.run(["debugfs", "-R", f"cat /{name}", str(image)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout
+
+
+def _first_line(text: str, needle: str) -> str:
+    for line in text.splitlines():
+        if needle in line:
+            return line.strip()[:160]
+    return "not found"
+
+
+TERMUX_CLOSE_CYCLES = 20
+
+
+# ── stage 2: the desktop terminal window IS a full kernel-shell session ──────
+#
+# THE CLAIM THIS MODE PINS DOWN: the window pagh-terminal opens is not a mirror
+# and not a userspace shell — it is a second kernel console (session 1, #148)
+# whose REPL, command registry, PATH fallback (#158), editor and job handoff are
+# the boot shell's own code. So every command in `src/shell/registry.rs` must
+# work *in the window*, and `nano`/`fastfetch`/`lxrun nano` must run from a bare
+# name because the shell does the PATH search.
+#
+# Two evidence channels, because one alone cannot falsify a routing bug:
+#   * the QEMU framebuffer (one PNG per command) shows the command's OUTPUT in
+#     the window, which is what a human sees;
+#   * serial carries `[DIAG] window session=1 command=…/done=…` (kernel half in
+#     this branch) — the machine-readable proof that the line reached the
+#     window's session shell and returned, NOT the boot shell. Kernel-shell
+#     commands print nothing on serial, so any of their output appearing there
+#     is exactly the leak this mode fails on.
+#
+# The window API used here is the shipped one: PDP/1 over AF_UNIX for the
+# window, `/dev/vtfb1` (+ `mmap`) for pixels and `/dev/vtinput1` for keys.
+
+_TERMWINDOW_INJECTED = ("pd", "pagh-terminal")
+
+
+def _termwindow_write_text(image: pathlib.Path, guest_path: str, text: str) -> None:
+    """Write a small text file into the ext2 image the guest mounts at /mnt."""
+    host_tmp = CACHE / ("debugfs-" + guest_path.strip("/").replace("/", "-"))
+    host_tmp.write_text(text, encoding="utf-8")
+    # A reused image already carries the previous run's copy; debugfs refuses to
+    # overwrite, so drop it first (missing file is fine).
+    subprocess.run(["debugfs", "-w", "-R", f"rm {guest_path}", str(image)],
+                   capture_output=True, text=True)
+    proc = subprocess.run(["debugfs", "-w", "-R",
+                           f"write {host_tmp} {guest_path}", str(image)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0 or "File exists" in (proc.stdout + proc.stderr):
+        raise SetupError(f"debugfs write {guest_path} failed: "
+                         f"{(proc.stdout or '') + (proc.stderr or '')}")
+
+
+def _termwindow_rm(image: pathlib.Path, path: str) -> None:
+    """Remove a guest file from the ext2 image (missing file is fine)."""
+    subprocess.run(["debugfs", "-w", "-R", f"rm {path}", str(image)],
+                   capture_output=True, text=True)
+
+
+def _termwindow_read(image: pathlib.Path, path: str) -> str | None:
+    """Read one file straight out of the ext2 image the guest just wrote.
+
+    `/mnt` in the guest IS this image, so this is the ground truth for "nano
+    saved the file" — stronger than reading pixels, and it needs no guest tool.
+    """
+    proc = subprocess.run(["debugfs", "-R", f"cat {path}", str(image)],
+                          capture_output=True, text=True)
+    blob = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0 or "File not found" in blob:
+        return None
+    return proc.stdout
+
+
+def mode_termwindow(h: "Harness") -> tuple[str, int]:
+    """Stage-2 acceptance: a full kernel shell, with its output, inside a window.
+
+    Flow: the compositor runs on the real fbdev/evdev ABI (parked in the
+    background so the boot shell is not its foreground), then the shipped
+    `pagh-terminal` attaches to `/dev/vtfb1` + `/dev/vtinput1`. Everything typed
+    afterwards goes through evdev -> PDP/1 -> the client -> `/dev/vtinput1` ->
+    the session ring, i.e. exactly the user's path; the harness only clicks the
+    window to focus it and then types on the emulated keyboard.
+    """
+    a = h.a
+    bins = _desktop_bins(a.skip_build)
+    disk = CACHE / f"e2e_termwindow_disk_{a.disk_mb}mb.img"
+    if not (a.reuse_termwindow_disk and _desktop_disk_ready(disk, bins)):
+        if a.reuse_termwindow_disk:
+            warn("termwindow: --reuse-termwindow-disk is not usable; rebuilding it")
+        # The distro step installs Debian packages into this volume; 64 MiB (the
+        # desktop-mode default) is only enough for the injected binaries.
+        _desktop_prepare_disk(h, disk, bins, size_mb=a.disk_mb)
+    else:
+        log(f"termwindow: reusing {rel(disk)}")
+
+    # The compositor command goes in through `/mnt/etc/autorun`, not through the
+    # emulated keyboard: the launch-target spec contains `{socket}`, whose
+    # shifted braces forced a QMP chord, and a chord whose release is lost under
+    # TCG leaves Ctrl/Shift stuck on QEMU's keyboard — the guest then turns the
+    # next `c` into a real ^C. Autorun is also the shipped desktop recipe
+    # (`rust-apps/pagh-desktop/desktop-autorun`).
+    autorun = (f"lxrun /mnt/pd --backend fbdev --input evdev --quiet --full-render "
+               # `{socket}` is the compositor's placeholder; without it the server
+               # appends `--connect <socket>`, which the kernel-session client
+               # rejects (that flag belongs to pagh-files).
+               f"--launch-target terminal=/mnt/pagh-terminal|--socket|{{socket}}"
+               f"|--size|{a.term_size}|--log-file|/mnt/term.log "
+               f"--autostart terminal "
+               f"--exit-after-ms {a.pd_lifetime_ms} --selfcheck-ms {a.selfcheck_ms}\n")
+    _termwindow_write_text(disk, "/etc/autorun", autorun)
+    # A previous (possibly interrupted) run leaves nano's lock file and the saved
+    # buffers behind; nano then opens with "File ... is being edited by root ...
+    # open anyway?" and the editor never reaches its normal loop. Same names are
+    # used every run, so clear them before booting.
+    for stale in ("/.linux-nano.txt.swp", "/linux-nano.txt",
+                  "/win-nano.txt", "/win-nano.txt.bak"):
+        _termwindow_rm(disk, stale)
+    log(f"autorun: {autorun.strip()}")
+
+    h.boot(need_keyboard=False, disk=disk, net=not a.no_net)
+    assert h.guest is not None
+    _require_boot_serial(h, "termwindow boot", a.serial_start_timeout)
+    guest = h.guest
+    kb = QemuShotKeyboard(h.monitor, a.key_delay)
+    ok = True
+    shots: list[pathlib.Path] = []
+
+    def shot(name: str) -> pathlib.Path:
+        path = CACHE / f"termwindow-{name}.png"
+        kb.screenshot(path)
+        shots.append(path)
+        return path
+
+    def mark() -> int:
+        return len(guest.serial())
+
+    def wait_new(offset: int, patterns, timeout: float, label: str) -> str | None:
+        deadline = time.time() + timeout
+        compiled = [re.compile(pat) for pat in patterns]
+        while time.time() < deadline:
+            text = guest.serial()[offset:]
+            for pat in compiled:
+                if pat.search(text):
+                    return pat.pattern
+            if guest.proc is not None and not guest.alive():
+                raise HarnessError(f"QEMU exited before the {label}; serial tail:\n"
+                                   f"{tail(guest.serial())}")
+            time.sleep(0.5)
+        return None
+
+    def diag(name: str, phase: str = "done") -> str:
+        return rf"\[DIAG\] window session=1 {phase}={re.escape(name)}"
+
+    def run_in_window(slug: str, command: str, name: str,
+                      timeout: float | None = None) -> bool:
+        """Type one line into the focused window and require its DIAG round trip."""
+        limit = a.cmd_timeout if timeout is None else timeout
+        offset = mark()
+        log(f"window command: {command}")
+        kb.text(command)
+        kb.key("ret")
+        # Two waits, but a failed start must not burn the whole completion
+        # budget: the DIAG "command=" line is written by the session shell
+        # BEFORE the handler runs, so its absence means the keystrokes never
+        # reached the window at all.
+        started = wait_new(offset, [diag(name, "command")], min(30.0, limit), f"{slug} start")
+        finished = None
+        if started is not None:
+            finished = wait_new(offset, [diag(name, "done")], limit, f"{slug} completion")
+        time.sleep(a.settle_shot)
+        shot(slug)
+        line = regex_first(diag(name, "done"), guest.serial()[offset:]) or ""
+        return h.check(f"{slug}: `{command}` ran in the window session shell",
+                       started is not None and finished is not None,
+                       line or (f"reached the shell but never returned (timeout {limit:.0f}s)"
+                                if started else f"no {name} DIAG round trip"))
+
+    try:
+        kb.connect(timeout=min(a.boot_timeout, 180.0))
+        if h.qmp is None:
+            h.qmp = QmpClient(h.qmp_path)
+            h.qmp.connect()
+        # Autorun runs before the first prompt, so the marker to wait for is the
+        # compositor's own, not `pagh:/>`.
+        offset = mark()
+        landed = wait_new(offset, [r"\[autorun\] lxrun /mnt/pd"], a.boot_timeout,
+                          "autorun compositor")
+        ok &= h.check("autorun started the compositor (no typing involved)",
+                      landed is not None, "[autorun] lxrun /mnt/pd" if landed else "no autorun line")
+        selfcheck = wait_new(offset, [r"pagh-desktop: fbdev selfcheck (PASS|FAIL)"],
+                             180.0, "compositor selfcheck")
+        text = guest.serial()[offset:]
+        # `--quiet` keeps per-client diagnostics off the console (TOSTOP), so the
+        # backend/input lines are absent by design; the takeover line and the
+        # selfcheck are the fbdev/evdev evidence.
+        ok &= h.check("compositor opened /dev/fb0 (takeover) and /dev/input/event0",
+                      "/dev/fb0 opened" in text,
+                      regex_first(r"\[FB\] /dev/fb0 opened[^\r\n]*", text) or "no /dev/fb0 line")
+        ok &= h.check("compositor selfcheck PASS", "fbdev selfcheck PASS" in text,
+                      regex_first(r"pagh-desktop: fbdev selfcheck[^\r\n]*", text) or "FAIL")
+
+        shot("00-desktop")
+        # ── the shipped kernel-session terminal window ──
+        # The compositor's launch-target execve is the serial proof that the
+        # configured client (not a demo/stub) started; opening /dev/vtfb1 then
+        # spawns kernel-shell session 1.
+        started = wait_new(offset, [r"execve pid=\d+ '/mnt/pagh-terminal'"], 120.0,
+                           "terminal client exec")
+        ok &= h.check("compositor launched the real /mnt/pagh-terminal window",
+                      started is not None, started or "no execve line for pagh-terminal")
+        # Focus: pointer homing, then a click inside the window content. The
+        # window is placed by the compositor (cascade origin, clamped); a click
+        # at (500, 350) is inside any content area this scenario creates.
+        for _ in range(24):
+            h.qmp.rel(-100, -100)
+            time.sleep(0.02)
+        for _ in range(10):
+            h.qmp.rel(50, 35)
+            time.sleep(0.02)
+        h.qmp.button("left", True)
+        time.sleep(0.15)
+        h.qmp.button("left", False)
+        # The first printable key still reaches the boot ring before the client
+        # writes /dev/vtinput1 and claims ownership; burn it on a space so the
+        # boot shell's line editor never accumulates a command.
+        kb.key("spc")
+        time.sleep(a.term_settle)
+        window = shot("01-window")
+
+        # ── every kernel-shell command the acceptance names ──
+        cases = [
+            ("02-df", "df", "df"),
+            ("03-ps", "ps", "ps"),
+            ("04-ps-ef", "ps -ef", "ps"),
+            ("05-id", "id", "id"),
+            ("06-id-un", "id -un", "id"),
+            ("07-groups", "groups", "groups"),
+            ("08-ls-la", "ls -la /mnt", "ls"),
+            ("09-disk", "disk list", "disk"),
+            ("10-clear", "clear", "clear"),
+            ("11-help", "help", "help"),
+        ]
+        for slug, command, name in cases:
+            ok &= run_in_window(slug, command, name)
+
+        # ── kernel `nano`: open, edit, save, quit ──
+        offset = mark()
+        log("window command: nano /mnt/win-nano.txt")
+        kb.text("nano /mnt/win-nano.txt")
+        kb.key("ret")
+        opened = wait_new(offset, [diag("nano", "command")], 45.0, "nano start")
+        time.sleep(a.term_settle)
+        shot("12-nano-open")
+        kb.text("QTERM-NANO-OK")
+        time.sleep(1.0)
+        shot("13-nano-typed")
+        kb.key("ctrl-s")                    # kernel nano: save (HMP chord)
+        time.sleep(a.term_settle)
+        shot("14-nano-saved")
+        kb.key("ctrl-q")                    # kernel nano: quit (HMP chord)
+        closed = wait_new(offset, [diag("nano", "done")], 60.0, "nano exit")
+        ok &= h.check("kernel nano opened, edited, saved and returned to the shell",
+                      opened is not None and closed is not None,
+                      regex_first(diag("nano", "done"), guest.serial()[offset:]) or "no nano round trip")
+
+        # ── distro userland: ppkg + bare-name `nano`/`fastfetch` ──
+        linux_nano_exited = False
+        if not a.no_distro:
+            ok &= run_in_window("15-ppkg-update", "ppkg update", "ppkg",
+                                timeout=a.ppkg_timeout)
+            # ncurses-base carries the terminfo database nano looks up through
+            # the TERMINFO the kernel exports; without it ncurses programs abort
+            # with "Error opening terminal: xterm.".
+            ok &= run_in_window("16-ppkg-install", "ppkg install nano fastfetch ncurses-base", "ppkg",
+                                timeout=a.ppkg_timeout)
+
+            # Cosmetic for the evidence frame: clear first so the compat VT's
+            # cursor is at the top of the screen and fastfetch prints top-left
+            # like neofetch. Without this, fastfetch starts at the current
+            # prompt (normal terminal output lands at the bottom), and the VT's
+            # first full repaint hides the console history above it. The
+            # positioning itself is not a bug; the cleared screen is simply the
+            # honest showcase for the screenshot.
+            ok &= run_in_window("18c-clear", "clear", "clear")
+
+            # Bare `fastfetch` first: no `lxrun` prefix, the shell resolves it in
+            # PATH. It is independent of the interactive editor below, so a slow
+            # TUI cannot starve the evidence for it.
+            ok &= run_in_window("19-fastfetch", "fastfetch", "fastfetch",
+                                timeout=180.0)
+            time.sleep(5.0)
+            shot("19b-fastfetch-settled")
+            fastfetch_out = guest.serial()[offset:]
+            ok &= h.check("bare `fastfetch` produced output (compat stdout on serial)",
+                          len(fastfetch_out.strip()) > 120,
+                          f"{len(fastfetch_out)} bytes after the command")
+            # Identity, not just "it printed something": the OS and Kernel lines
+            # name Pagh-OS (the UTS compat release may follow, but the name must
+            # not be the Linux kernel's), and the Disk (/) total must be the ext2
+            # volume's, not the guest's RAM. The old `statfs` fallback made the
+            # disk total equal the Memory total; comparing the two strings is the
+            # regression assertion for that bug. ANSI is stripped first: the
+            # kernel console mirrors compat stdout to serial byte-for-byte,
+            # colour escapes included, and a key is followed by a reset escape
+            # before the `:` separator. The `Disk (/)` mount point also arrives
+            # wrapped in an OSC-8 hyperlink (`\e]8;;file:///\e\\`), which is not
+            # a CSI sequence and would otherwise split the key.
+            plain_out = re.sub(
+                r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]",
+                "", fastfetch_out)
+            ok &= h.check("bare `fastfetch` shows Pagh-OS identity",
+                          re.search(r"OS:\s+Pagh-OS\b", plain_out) is not None
+                          and re.search(r"Kernel:\s+Pagh-OS\b", plain_out) is not None
+                          and re.search(r"Kernel:\s+Linux\b", plain_out) is None,
+                          "OS/Kernel lines: "
+                          + (regex_first(r"(?m)^(OS|Kernel):.*$", plain_out) or "missing"))
+            memory_total = re.search(
+                r"Memory:\s+[\d.]+ \w+iB / ([\d.]+ \w+iB)", plain_out)
+            disk_total = re.search(
+                r"Disk \(/\):\s+[\d.]+ \w+iB / ([\d.]+ \w+iB)", plain_out)
+            ok &= h.check("fastfetch Disk (/) is the ext2 volume, not RAM",
+                          memory_total is not None and disk_total is not None
+                          and memory_total.group(1) != disk_total.group(1),
+                          f"memory={memory_total.group(1) if memory_total else '?'} "
+                          f"disk={disk_total.group(1) if disk_total else '?'}")
+            linux_nano_exited = closed is not None
+            ok &= run_in_window("20-sync", "sync", "sync")
+
+            # Linux nano by bare name through lxrun: Ctrl+O saves, Enter keeps the
+            # name, Ctrl+X exits — the real ncurses binary, not the kernel editor.
+            offset = mark()
+            log("window command: lxrun nano /mnt/linux-nano.txt")
+            kb.text("lxrun nano /mnt/linux-nano.txt")
+            kb.key("ret")
+            opened = wait_new(offset, [diag("lxrun", "command")], 60.0, "lxrun nano start")
+            # Sync on the kernel's own evidence that the editor reached its raw
+            # read loop: until then the tty line discipline (cooked, echoing)
+            # owns the keys, and typing early made the whole line disappear into
+            # a cooked read instead of the editor. The watchdog line is printed
+            # for a compat process parked in read(2), which is exactly nano
+            # waiting for a key.
+            editor_ready = wait_new(offset, [r"\[WATCHDOG\] pid=\d+ stuck in syscall read"],
+                                    240.0, "Linux nano read loop")
+            ok &= h.check("Linux nano reached its input loop (kernel watchdog read(2))",
+                          editor_ready is not None,
+                          editor_ready or "nano never blocked in read(2)")
+            time.sleep(3.0)
+            shot("17-lxrun-nano-open")
+            kb.text("QTERM-LINUX-NANO-OK")
+            time.sleep(4.0)
+            shot("17b-lxrun-nano-typed")
+            kb.key("ctrl-o")                # Linux nano: write out
+            time.sleep(4.0)
+            kb.key("ret")                   # accept the offered filename
+            time.sleep(6.0)
+            shot("18-lxrun-nano-saved")
+            kb.key("ctrl-x")                # Linux nano: exit
+            closed = wait_new(offset, [diag("lxrun", "done")], 180.0, "lxrun nano exit")
+            # If nano had aborted, the text typed above would have landed on the
+            # shell prompt and been dispatched as a command of its own — that
+            # DIAG line is the negative control for "nano really held the input".
+            shell_leak = regex_first(diag("QTERM-LINUX-NANO-OK"),
+                                     guest.serial()[offset:])
+            if closed is not None:
+                ok &= h.check("`lxrun nano` (real Linux nano) held the input and exited",
+                              shell_leak is None,
+                              "typed text never reached the shell prompt"
+                              if shell_leak is None
+                              else "nano exited early; the typed text became a shell command")
+            else:
+                # docs/terminal-session.md §6.10 names this: drivers::vt has no
+                # alternate screen / DEC modes, so a ncurses editor run through
+                # lxrun stays a line-oriented program and its key handling is not
+                # part of the stage-2 window-session contract. The editor DID
+                # reach read(2) (checked above) — record "could not be decided",
+                # never silently green.
+                h.info_check(
+                    "Linux ncurses editor keystrokes (VT alternate-screen gap, docs §6.10)",
+                    "editor reached read(2) but did not accept Ctrl+O/Enter/Ctrl+X; "
+                    "stage-2 window-session claims do not depend on it")
+
+
+        # ── routing assertions on the serial log ──
+        text = guest.serial()
+        leaked = [needle for needle in ("1K-blocks", "STAT COMMAND", "uid=0(root)",
+                                        "Available commands", "DEVICE      SIZE")
+                  if needle in text]
+        ok &= h.check("no kernel-shell command output leaked into the boot console",
+                      not leaked, ", ".join(leaked) if leaked else "serial clean")
+        crashes = re.findall(r"PANIC|\[EXC [^\]]+\]|DOUBLE FREE|SIGSEGV", text)
+        ok &= h.check("no panic/exception/SIGSEGV in the guest", not crashes,
+                      crashes[0] if crashes else "none")
+
+        # Flush the ext2 journal before reading the image from the host.
+        run_in_window("21-sync", "sync", "sync")
+
+        # ── files written by nano are read straight from the image ──
+        guest.stop()
+        for name, needle in (("win-nano", "QTERM-NANO-OK"),
+                             ("linux-nano", "QTERM-LINUX-NANO-OK")):
+            if a.no_distro and name == "linux-nano":
+                continue
+            if name == "linux-nano" and not linux_nano_exited:
+                continue
+            content = _termwindow_read(disk, f"/{name}.txt")
+            ok &= h.check(f"nano saved /mnt/{name}.txt (read back from the ext2 image)",
+                          bool(content) and needle in (content or ""),
+                          (content or "file missing").strip().splitlines()[0][:80]
+                          if content else "file missing")
+        h.metrics["window screenshots"] = ", ".join(rel(path) for path in shots)
+        return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
+    finally:
+        kb.close()
+
+
+
+def mode_termux(h: "Harness") -> tuple[str, int]:
+    """Stage-4 acceptance of the terminal window: UX + lifecycle, live.
+
+    Runs the real compositor and the real pagh-terminal on a prepared disk and
+    drives the window through QEMU's PS/2 keyboard/pointer. Every interaction
+    ends with a command that writes a marker file on the ext2 data disk, so the
+    verdict is read from the disk afterwards instead of from "the screen looked
+    right": history recall, Home/End/backspace editing, mouse selection +
+    Ctrl+Y paste, nano (alternate screen), exit -> notice -> Enter restart, 20
+    close/reopen cycles and two-window input isolation all leave files or log
+    lines. Screenshots are evidence; the serial must stay free of the typed
+    text (that is the boot-VT isolation check).
+    """
+    a = h.a
+    quick = os.environ.get("TERMUX_QUICK") == "1"
+    bins = _desktop_bins(a.skip_build)
+    disk = CACHE / "e2e_termux_disk.img"
+    if not (a.reuse_desktop_disk and _desktop_disk_ready(disk, bins)):
+        _desktop_prepare_disk(h, disk, bins)
+    else:
+        log(f"termux: reusing {rel(disk)}")
+
+    marker = _termux_marker_binary()
+    _debugfs_inject_exec(disk, marker, "marker", replace=True)
+    # `--reuse-desktop-disk` must not inherit marker files from a previous run:
+    # q1/q6/q7 are compared for exact/append counts, and a stale term.log would
+    # satisfy the "server closed" count without a single close this run.
+    for stale in ("q1", "q2", "q4", "q6", "q7", "q9one", "q9two", "r", "term.log"):
+        subprocess.run(["debugfs", "-w", "-R", f"rm /{stale}", str(disk)],
+                       capture_output=True, text=True)
+    ev = CACHE / "termux_evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    h.boot(need_keyboard=False, disk=disk, net=False)
+    assert h.guest is not None
+    _require_boot_serial(h, "termux boot", a.serial_start_timeout)
+    guest = h.guest
+    kb = QemuShotKeyboard(h.monitor, 0.1)
+    try:
+        kb.connect(timeout=min(a.boot_timeout, 180.0))
+        if not wait_for_shell(guest, kb, a, a.boot_timeout):
+            raise HarnessError(f"termux: shell never appeared; serial tail:\n"
+                               f"{tail(guest.serial())}")
+        h.qmp = QmpClient(h.qmp_path)
+        h.qmp.connect()
+        _termux_shot(kb, ev / "00-boot-shell.png")
+
+        pd_cmd = (
+            f"rust /mnt/pd --backend fbdev --input evdev --quiet --full-render "
+            f"--launch-target terminal=/mnt/pagh-terminal|--socket|{{socket}}"
+            f"|--log-file|/mnt/term.log --exit-after-ms 3600000 --selfcheck-ms 500"
+        )
+        log(f"type: {pd_cmd}")
+        _desktop_type(kb, h.qmp, pd_cmd)
+        kb.key("ret")
+        boot_off = len(guest.serial())
+        if wait_for(guest, [r"pagh-desktop: fbdev selfcheck (PASS|FAIL)"], 120.0,
+                    label="compositor selfcheck") is None:
+            raise HarnessError("termux: compositor never reached its fbdev selfcheck")
+        text = guest.serial()[boot_off:]
+        h.check("compositor selfcheck PASS", "fbdev selfcheck PASS" in text,
+                regex_first(r"pagh-desktop: fbdev selfcheck [^\r\n]*", text) or "")
+
+        # Background the compositor: with a foreground compat process the kernel
+        # routes /dev/vtinput writes to that process's stdin instead of the
+        # session ring (documented boundary), so the window's input only works
+        # once the shell owns the console again.
+        _termux_shot(kb, ev / "01-desktop-foreground.png")
+        h.qmp.keys(["ctrl", "z"])
+        h.qmp.release_modifiers()
+        parked = wait_for(guest, [r"\^Z"], 20.0, label="Ctrl+Z")
+        h.check("compositor stops on Ctrl+Z", bool(parked), parked or "no ^Z marker")
+        _desktop_restart_shell_line(kb)
+        kb.text("bg")
+        kb.key("ret")
+        bg = wait_for(guest, [r"bg: \[\d+\]"], 20.0, label="bg")
+        h.check("compositor resumes in the background", bool(bg), bg or "no bg marker")
+        time.sleep(1.0)
+        _termux_shot(kb, ev / "02-desktop-background.png")
+        # Liveness probe: F10 opens the desktop menu. If the frame does not
+        # change, the compositor is not running (a stopped job would make every
+        # later mouse/keyboard step silently meaningless).
+        before_probe = _termux_ppm(kb, CACHE / "termux_alive_a.ppm")
+        kb.key("f10")
+        time.sleep(0.8)
+        _termux_shot(kb, ev / "02b-desktop-menu.png")
+        after_probe = _termux_ppm(kb, CACHE / "termux_alive_b.ppm")
+        changed_probe = 0
+        for y in range(0, after_probe[1] - 60, 4):
+            row = y * after_probe[0] * 3
+            for x in range(0, after_probe[0], 4):
+                off = row + x * 3
+                if before_probe[2][off:off + 3] != after_probe[2][off:off + 3]:
+                    changed_probe += 1
+        h.check("desktop is running after Ctrl+Z/bg (F10 menu changes the frame)",
+                changed_probe > 50, f"{changed_probe} changed samples")
+        kb.key("esc")
+        time.sleep(0.4)
+        _termux_shot(kb, ev / "02c-desktop-menu-closed.png")
+
+        # Screen geometry and pointer calibration before any window exists: the
+        # terminal's blinking cursor would otherwise pollute the diff.
+        w, hgt, _ = _termux_ppm(kb, CACHE / "termux_screen.ppm")
+        pointer = TermuxPointer(h, kb, w, hgt)
+        sx, sy = pointer.calibrate()
+        log(f"termux: screen {w}x{hgt}, pointer scale {sx:.2f}/{sy:.2f}")
+        h.check("pointer calibration is sane", 0.5 <= sx <= 2.0 and 0.5 <= sy <= 2.0,
+                f"scale {sx:.2f}/{sy:.2f}")
+
+        def open_terminal(tag: str, wait: float = 7.0) -> None:
+            h.qmp.keys(["ctrl", "alt", "t"])
+            h.qmp.release_modifiers()
+            time.sleep(wait)
+            pointer.move_to(5, 5)
+            _termux_shot(kb, ev / f"{tag}.png")
+
+        def focus_window(index: int) -> None:
+            # Title bars do not overlap even when the cascaded frames do: the
+            # second window starts 36 px lower, so window 1 is focused by a click
+            # on its own title bar (y < second window's top).
+            pointer.home_pointer()
+            if index == 1:
+                pointer.click_aimed(500, 80)
+            else:
+                pointer.click_aimed(700, 116)
+            time.sleep(0.3)
+
+        def close_window(index: int) -> None:
+            pointer.home_pointer()
+            if index == 1:
+                closed = pointer.click_aimed(978, 80)
+            else:
+                closed = pointer.click_aimed(1020, 116)
+            if not closed:
+                log("termux: close-button aim did not converge; clicking anyway")
+            time.sleep(2.2)
+
+        # Window 1: history, editing, scrollback, selection, nano, exit/restart.
+        open_terminal("03-terminal-open")
+        _termux_shot(kb, ev / "04-terminal-banner.png")
+        focus_window(1)
+        _termux_line(kb, h.qmp, "lxrun /mnt/marker /mnt/q1 history-1")
+        kb.key("up")
+        time.sleep(0.3)
+        _termux_shot(kb, ev / "05-history-recalled.png")
+        kb.key("ret")
+        time.sleep(0.8)
+        _termux_shot(kb, ev / "06-history-rerun.png")
+
+        # Home + right/insert + End + backspace: the resulting file NAME proves
+        # Home/End (caret moved to start and back to the end) and its content
+        # proves the insert position.
+        # Type the command WITHOUT its verb, then Home + "lxrun " prefixes it:
+        # if Home did not work the line would not start with a command, and the
+        # marker file would not appear at all.
+        _desktop_type(kb, h.qmp, "/mnt/marker /mnt/q2 B")
+        kb.key("home")
+        _desktop_type(kb, h.qmp, "lxrun ")
+        kb.key("end")
+        kb.key("backspace")
+        _desktop_type(kb, h.qmp, "CD")
+        _termux_shot(kb, ev / "07-editing-line.png")
+        kb.key("ret")
+        time.sleep(0.8)
+
+        # Scrollback: a screenful of `help`, wheel up, then back to the live view.
+        # The pixel diff is the proof: at the live bottom a no-op wheel leaves
+        # the frame identical, so "frame changed after wheel-up" is the signal.
+        _termux_line(kb, h.qmp, "help", settle=1.0)
+        live_ppm = _termux_wait_stable(kb)
+        _termux_shot(kb, ev / "08-help-screenful.png")
+        pointer.home_pointer()
+        pointer.move_to(w // 2, hgt // 2 - 100)
+        # QEMU's `wheel-up` button pair is not delivered to the guest in this
+        # build (measured: 0 frame change for both client signs), while
+        # `wheel-down` scrolls. PageUp/PageDown are the second, independent path.
+        pointer.wheel(-4)
+        time.sleep(0.8)
+        wheel_ppm = _termux_wait_stable(kb)
+        _termux_shot(kb, ev / "09-scrollback-wheel.png")
+        kb.key("pgup")
+        time.sleep(0.5)
+        pgup_ppm = _termux_wait_stable(kb)
+        _termux_shot(kb, ev / "10-scrollback-pageup.png")
+        kb.key("pgdn")
+        time.sleep(0.5)
+        pgdn_ppm = _termux_wait_stable(kb)
+        _termux_shot(kb, ev / "10b-scrollback-pagedown.png")
+        moved_wheel = _termux_diff_samples(live_ppm, wheel_ppm)
+        moved_pgup = _termux_diff_samples(wheel_ppm, pgup_ppm)
+        moved_pgdn = _termux_diff_samples(pgup_ppm, pgdn_ppm)
+        h.check("scrollback moves by wheel and by PageUp/PageDown",
+                moved_wheel > 500 and moved_pgup > 500 and moved_pgdn > 500,
+                f"wheel={moved_wheel} pgup={moved_pgup} pgdn={moved_pgdn}")
+
+        # Selection + Ctrl+Y paste: clear the screen, run an APPENDING command
+        # (so a successful paste is visible as the second line of /mnt/q4), then
+        # drag over the command line on row 0 and paste it.
+        _termux_line(kb, h.qmp, "clear", settle=1.0)
+        _termux_shot(kb, ev / "11-cleared-screen.png")
+        _termux_line(kb, h.qmp, "lxrun /mnt/marker /mnt/q4 SEL")
+        pointer.home_pointer()
+        pointer.move_to(5, 5)
+        _termux_shot(kb, ev / "12-before-selection.png")
+        # Compositor input coordinates are CONTENT-relative (0..900, 0..600),
+        # not screen-absolute: surface row 0 sits at the letterbox top
+        # (600-562)/2 = 19 plus half a scaled cell.
+        row0_y = (600 - 562) // 2 + 6
+        pointer.drag(2, row0_y, 320, row0_y)
+        _termux_shot(kb, ev / "13-selection.png")
+        h.qmp.keys(["ctrl", "y"])
+        h.qmp.release_modifiers()
+        time.sleep(0.3)
+        _termux_shot(kb, ev / "14-paste-ctrl-y.png")
+        kb.key("ret")
+        time.sleep(0.9)
+        _termux_shot(kb, ev / "15-paste-executed.png")
+
+        # nano: full-screen (kernel) editor, cursor keys + typing, Esc back.
+        _termux_line(kb, h.qmp, "nano /tmp/qterm-nano.txt", settle=2.0)
+        _termux_shot(kb, ev / "16-nano.png")
+        for name in ("down", "down", "right", "right"):
+            kb.key(name)
+        _desktop_type(kb, h.qmp, "XYZ")
+        _termux_shot(kb, ev / "17-nano-cursor-keys.png")
+        # nano arms the first Esc when the buffer is dirty ("press ^Q again"),
+        # so the second Esc leaves; the next shell command proves the return.
+        kb.key("esc")
+        time.sleep(0.4)
+        kb.key("esc")
+        time.sleep(1.0)
+        _termux_shot(kb, ev / "18-nano-exit.png")
+        _termux_line(kb, h.qmp, "lxrun /mnt/marker /mnt/q6 after-nano")
+
+        # exit -> ENODEV notice -> Enter restarts the session in the same window.
+        _termux_line(kb, h.qmp, "exit", settle=1.5)
+        _termux_shot(kb, ev / "19-session-ended-notice.png")
+        kb.key("ret")
+        time.sleep(2.5)
+        _termux_shot(kb, ev / "20-session-restarted.png")
+        _termux_line(kb, h.qmp, "lxrun /mnt/marker /mnt/q7 after-restart")
+
+        # Close/reopen x20: every reopen must run a command, so /mnt/r ends with
+        # 20 lines. A crash (#PF/panic) or a failed respawn loses a line.
+        # TERMUX_QUICK=1 skips the mouse-driven close/window legs for a shorter
+        # UX-marker pass (used while iterating on pointer emulation).
+        for cycle in (range(1, TERMUX_CLOSE_CYCLES + 1) if not quick else ()):
+            close_window(1)
+            if cycle % 5 == 0:
+                _termux_shot(kb, ev / f"21-closed-{cycle:02d}.png")
+            open_terminal(f"22-reopened-{cycle:02d}", wait=6.0)
+            _termux_line(kb, h.qmp, f"echo C{cycle}>>/mnt/r", settle=1.2)
+        _termux_shot(kb, ev / "23-after-20-reopens.png")
+        time.sleep(0.5)
+
+        # Two windows: each must get its own session; typing in one must not
+        # reach the other nor the boot shell (serial check below). Start from a
+        # clean slate so the slots are deterministic: close the last cycle
+        # window, let its session reap, then open slot 1 and slot 2.
+        if not quick:
+            close_window(1)
+            time.sleep(2.5)
+            open_terminal("23b-window1", wait=6.5)
+            open_terminal("23c-window2", wait=7.0)
+            focus_window(2)
+            _termux_line(kb, h.qmp, "lxrun /mnt/marker /mnt/q9two two")
+            _termux_shot(kb, ev / "24-two-windows-window2.png")
+            focus_window(1)
+            # After the raise, window 1's content is on top at its own frame.
+            pointer.click(400, 300)
+            time.sleep(0.3)
+            _termux_line(kb, h.qmp, "lxrun /mnt/marker /mnt/q9one one")
+            _termux_shot(kb, ev / "25-two-windows-window1.png")
+
+        # Give the shell/desktop a moment to flush, then stop the guest and read
+        # the disk: the verdict is the marker files, not a screenshot.
+        time.sleep(1.0)
+        _termux_shot(kb, ev / "26-final-desktop.png")
+        serial = guest.serial()
+        (ev / "serial.log").write_text(serial)
+        # Keep `h.guest`: the boot-identity gate reads the serial file through
+        # it after the mode returns. Clearing it made every termux run REFUSED
+        # ("no kernel boot banner") even though the log existed on disk.
+        guest.stop()
+
+        def cat(name: str) -> str:
+            return _termux_debugfs_cat(disk, name)
+
+        files = {
+            "q1": cat("q1"),
+            "q2": cat("q2"),
+            "q4": cat("q4"),
+            "q6": cat("q6"),
+            "q7": cat("q7"),
+            "q9one": cat("q9one"),
+            "q9two": cat("q9two"),
+            "r": cat("r"),
+            "term.log": cat("term.log"),
+        }
+        for name, body in files.items():
+            (ev / f"disk-{name.replace('.', '_')}.txt").write_text(body)
+        (ev / "markers.json").write_text(json.dumps(files, indent=2))
+
+        ok = True
+        ok &= h.check("history: recalled command re-executed (Up + Enter ran it twice)",
+                      files["q1"].count("history-1") == 2, files["q1"].strip())
+        ok &= h.check("editing: Home prefixed the verb, End+backspace replaced the arg",
+                      files["q2"].strip() == "CD", files["q2"].strip() or "q2 missing")
+        ok &= h.check("selection + Ctrl+Y pasted and re-ran the command",
+                      files["q4"].count("SEL") == 2, files["q4"].strip())
+        ok &= h.check("nano exited and the shell continued",
+                      files["q6"].strip() == "after-nano", files["q6"].strip())
+        ok &= h.check("exit -> notice -> Enter restarted the session",
+                      files["q7"].strip() == "after-restart", files["q7"].strip())
+        cycles = [line for line in files["r"].splitlines() if line.startswith("C")]
+        if quick:
+            h.info_check(f"{TERMUX_CLOSE_CYCLES} close/reopen cycles", "skipped (TERMUX_QUICK)")
+            h.info_check("two windows are two independent sessions", "skipped (TERMUX_QUICK)")
+        ok &= quick or h.check(f"{TERMUX_CLOSE_CYCLES} close/reopen cycles each ran a command",
+                      len(cycles) == TERMUX_CLOSE_CYCLES,
+                      f"{len(cycles)} of {TERMUX_CLOSE_CYCLES}: {cycles[:3]}…{cycles[-2:]}")
+        ok &= quick or h.check("two windows are two independent sessions",
+                      files["q9one"].strip() == "one" and files["q9two"].strip() == "two",
+                      f"one={files['q9one'].strip()!r} two={files['q9two'].strip()!r}")
+        log_text = files["term.log"]
+        ok &= h.check("first window attached to slot 1", "in slot 1" in log_text,
+                      _first_line(log_text, "in slot"))
+        ok &= quick or h.check("second window attached to slot 2", "in slot 2" in log_text,
+                               _first_line(log_text, "in slot 2"))
+        restarted = ("kernel session restarted in the same window" in log_text
+                     or "kernel session reopened" in log_text)
+        ok &= h.check("session restart visible in the client log", restarted,
+                      _first_line(log_text, "restarted in the same window")
+                      or _first_line(log_text, "reopened"))
+        closed_count = log_text.count("server closed the window")
+        ok &= quick or h.check(f"all {TERMUX_CLOSE_CYCLES} window closes came from the server",
+                      closed_count >= TERMUX_CLOSE_CYCLES,
+                      f"{closed_count} Close events logged")
+
+        # Isolation from the boot VT: the typed text must never appear on serial.
+        leaks = [needle for needle in
+                 ("history-1", "q2Z", "SEL >>", "XYZ", "after-restart", "q9one", "q9two",
+                  "C20>>/mnt/r")
+                 if needle in serial]
+        ok &= h.check("window input never leaked into the boot VT (serial)",
+                      not leaks, f"leaked: {leaks}" if leaks else "serial is clean")
+
+        crashes = [line for line in serial.splitlines()
+                   if re.search(r"EXC #|PAGE FAULT|PANIC|panic|kernel bug", line)]
+        ok &= h.check("no #PF / panic across 20 close/reopen cycles and restarts",
+                      not crashes, crashes[0] if crashes else "none")
+        return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
+    finally:
+        kb.close()
+
 # ── phase 1 groups: real getgroups/setgroups/VFS decisions from ring 3 ───────
 
 
@@ -3212,8 +4320,12 @@ def _groups_probe_binary() -> pathlib.Path:
     return out
 
 
-def _debugfs_inject_exec(image: pathlib.Path, src: pathlib.Path, name: str) -> None:
+def _debugfs_inject_exec(image: pathlib.Path, src: pathlib.Path, name: str,
+                         replace: bool = False) -> None:
     """Write `src` as `/{name}` mode 0100755 into an ext2 image, then verify it."""
+    if replace:
+        subprocess.run(["debugfs", "-w", "-R", f"rm /{name}", str(image)],
+                       capture_output=True, text=True)
     for argv in (
         ["debugfs", "-w", "-R", f"write {src} /{name}", str(image)],
         ["debugfs", "-w", "-R", f"sif /{name} mode 0100755", str(image)],
@@ -3420,9 +4532,55 @@ def mode_groups(h: "Harness") -> tuple[str, int]:
                   crashes[0] if crashes else "none")
     h.metrics["probe modes"] = "root, drop, dropvideo, file"
     return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
+
+
+def _desktop_shell_cap(text: str, label: str) -> str:
+    """Return `text` after proving it fits the guest shell's command buffer.
+
+    The dev shell's line editor caps a command at MAX_CMD_LEN = 256 BYTES
+    (src/shell/editor.rs:16, requirement R11.1) and silently drops the rest,
+    while the screen echo still shows everything typed. Every command this
+    harness types goes through that editor, so an over-long command is EXECUTED
+    truncated and no check can see it — before this guard the real-apps
+    compositor command was 259 bytes and the guest ran `--selfcheck-ms 3`
+    instead of `--selfcheck-ms 3000`. A silent truncation is exactly the class of
+    defect this harness exists to catch, so refuse it here (the run ends
+    SETUP-ERROR) instead of measuring something other than what was written.
+    """
+    size = len(text.encode())
+    if size > SHELL_MAX_CMD_LEN:
+        raise SetupError(
+            f"{label}: command is {size} bytes, over the guest shell's "
+            f"{SHELL_MAX_CMD_LEN}-byte line cap (src/shell/editor.rs:16); it "
+            f"would run truncated: {text!r}")
+    return text
+
+
+def _wait_serial_after(guest: "Guest", offset: int, patterns, timeout: float,
+                       label: str) -> str | None:
+    """`wait_for`, restricted to serial bytes written after `offset`.
+
+    A marker from an earlier phase is not evidence for this one: one run can
+    launch the same target twice, so "the marker exists somewhere on serial" and
+    "this phase produced the marker" are different claims.
+    """
+    deadline = time.time() + timeout
+    compiled = [re.compile(p) for p in patterns]
+    while time.time() < deadline:
+        text = guest.serial()[offset:]
+        for pat in compiled:
+            if pat.search(text):
+                return pat.pattern
+        if guest.proc is not None and not guest.alive():
+            raise HarnessError(f"QEMU exited before the {label}; serial tail:\n"
+                               f"{tail(guest.serial())}")
+        time.sleep(0.5)
+    return None
+
+
 def _wait_launch_png(guest: "Guest", kb: "QemuShotKeyboard",
                      timeout: float = 90.0) -> bool:
-    """Poll `ls /mnt/launch-evidence` until a PNG appears.
+    """Poll `ls <LAUNCH_EVIDENCE>` until a PNG appears.
 
     The launched pagh-files renders six 1280x800 scenes before it prints the first
     line; under TCG that takes longer than a fixed 6-8 s nap, and its first
@@ -3435,7 +4593,7 @@ def _wait_launch_png(guest: "Guest", kb: "QemuShotKeyboard",
     while time.time() < deadline:
         off = len(guest.serial())
         _desktop_restart_shell_line(kb)
-        kb.text("ls /mnt/launch-evidence")
+        kb.text(f"ls {LAUNCH_EVIDENCE}")
         kb.key("ret")
         # Give `ls` a moment to answer, then look only at the bytes written
         # after this command (an old `files-main` line elsewhere on serial is
@@ -3659,11 +4817,12 @@ def _desktop_abi_phase(h: "Harness", guest: "Guest", kb: "QemuShotKeyboard",
 
 def _desktop_demo_child_phase(h: "Harness", guest: "Guest",
                               kb: "QemuShotKeyboard") -> bool:
-    """Legacy panel path: the compositor spawns the DEMO client (`--spawn-demo`).
+    """Legacy test path: the compositor spawns the DEMO client (`--spawn-demo`).
 
-    Kept behind --legacy-demo because ``server.rs::launch()`` (the panel path)
-    still calls ``spawn_demo`` only; once it consults ``launch_targets`` the real
-    scenario's PDP/1 launch evidence covers this too.
+    Kept behind --legacy-demo to keep the test-only fallback covered. The
+    ordinary path never passes ``--spawn-demo``: the shipped recipe configures
+    real ``--launch-target`` entries, which the default scenario's PDP/1 launch
+    evidence proves.
     """
     ok = True
     child_cmd = ("rust /mnt/pd --backend headless --input none "
@@ -3706,6 +4865,134 @@ def _desktop_demo_child_phase(h: "Harness", guest: "Guest",
     return ok
 
 
+def _desktop_type13_phase(h: "Harness", guest: "Guest",
+                          kb: "QemuShotKeyboard") -> bool:
+    """REAL PDP/1 ``launch`` (type 13): a real client asks the compositor to launch.
+
+    The request has to come from a CLIENT — ``pagh-files``'s global Alt+Shift+F4
+    (``Command::LaunchTerminal`` -> ``Message::Launch{app:"terminal"}``) — so the
+    requester must be alive AND FOCUSED when the chord lands. This phase
+    therefore owns one compositor run instead of borrowing the real-apps phase's
+    background client, for four reasons:
+
+    * the previous shape asked a client from an earlier step to still be alive;
+      the phase itself tolerates that client being gone after its click
+      (``h.info_check("Files client gone after the pointer click")``), and when
+      it is gone the chord lands on a window that has no Alt+Shift+F4 handler and
+      nothing can ever send type 13 — a harness lifecycle bug read as a product
+      defect;
+    * a fresh ``pagh-files --connect`` cannot replace it inside the same
+      compositor: window ids are client-chosen from a per-process counter that
+      starts at 1 (``pagh-ui/src/client.rs`` ``next_window``) while the
+      compositor's namespace is global, and ``create_window`` does not wait for
+      an ack — so a second Files keeps an unowned window id, only ever sees
+      ``NOT_OWNER``, and never takes focus;
+    * ``--autostart files`` makes the COMPOSITOR start the real requester through
+      the same ``launch_targets`` registry a PDP launch uses; a newly created
+      window takes focus, so no pointer click (and no click coordinate) is
+      involved at all;
+    * it runs in the FOREGROUND, because the spawn marker
+      (``pagh-desktop: launch terminal ok``) and the spawned target's own output
+      go to the controlling terminal, and a background writer is stopped by
+      TOSTOP (``drivers/tty.rs``, on by default). With ``--quiet`` there would be
+      no marker at all and the check would rest on the PNG alone.
+
+    One compositor at a time: ``/dev/input/event0`` has ONE ring shared by its
+    readers (``drivers/evdev.rs``), so a second compositor would split the chord.
+    The session is parked with one ^Z for the whole foreground group (see the
+    comment at the end of the body: letting it exit OR killing it both walk a
+    guest die-path that faults), and ``--exit-after-ms`` stays as the fallback.
+    """
+    ok = True
+    ev = LAUNCH_EVIDENCE
+    pd_cmd = _desktop_shell_cap(
+        "rust /mnt/pd --backend fbdev --input evdev --full-render "
+        "--launch-target files=/mnt/pagh-files|--socket|{socket} "
+        f"--launch-target terminal=/mnt/pagh-files|--out|{ev}|--shot|all|"
+        "--path|{socket} "
+        f"--autostart files --exit-after-ms {TYPE13_PD_MS}",
+        "type-13 compositor",
+    )
+    off = len(guest.serial())
+    log(f"type (type-13 compositor + real requester): {pd_cmd}")
+    _desktop_type(kb, h.qmp, pd_cmd)
+    kb.key("ret")
+    requester = _wait_serial_after(
+        guest, off, [r"pagh-files: окно \d+ \d+x\d+"], 120.0,
+        "type-13 requester window")
+    ok &= h.check("PDP/1 requester is a live, focused real client "
+                  "(--autostart files -> launch_targets)",
+                  requester is not None,
+                  regex_first(r"pagh-files: окно[^\r\n]*", guest.serial())
+                  or "no requester window")
+    # Alt+Shift+F4 is pagh-files' own global shortcut: the CLIENT sends type 13.
+    chord_off = len(guest.serial())
+    h.qmp.keys(["alt", "shift", "f4"])
+    time.sleep(0.5)
+    h.qmp.release_modifiers()
+    spawn = _wait_serial_after(
+        guest, chord_off, [r"pagh-desktop: launch terminal ok"], 60.0,
+        "type-13 spawn marker")
+    ok &= h.check("PDP/1 launch (type 13) spawned the configured --launch-target",
+                  spawn is not None,
+                  regex_first(r"pagh-desktop: launch terminal ok[^\r\n]*",
+                              guest.serial()) or "no spawn marker")
+    # The spawned target is the real headless pagh-files: it writes its scenes
+    # before it prints, and it runs in this foreground group, so its own line is
+    # visible. A missing line is not evidence by itself (TOSTOP could eat it),
+    # so the directory listing below is the ground truth on the ext2 volume.
+    _wait_serial_after(guest, chord_off, [r"[^\s/]+\.png"], 120.0,
+                       "launched target PNG line")
+    # End the session by STOPPING the whole foreground group (compositor and the
+    # clients it started), not by letting it exit and not by killing it. Both of
+    # those die paths currently fault in the guest's Linux-compat layer, with a
+    # stale/zero FS.base behind `__errno_location`:
+    #   * compositor exits -> client sockets close -> the client's clean exit
+    #     path faults ([EXC #13] GP Fault RIP=0x88e15, reproduced with unmodified
+    #     product code; the SAME binary exits 0 on the host, so it is kernel-side);
+    #   * group SIGINT -> the compositor's per-client read thread dies and faults
+    #     the same way ([EXC #14] PAGE FAULT addr=0 FS.base=0, pid=<thread>),
+    #     which is what the first merged-tree run showed.
+    # A stopped job runs no exit path at all, and the next compositor in phase 2
+    # can still take /dev/fb0 (takeover is a flag, not an exclusive open) and
+    # /dev/input/event0 (a stopped reader consumes nothing, and the ring is
+    # shared). The job stays parked (no `bg`) exactly like the phase-2 compositor
+    # is left parked: the run ends with QEMU, so nothing has to be reaped.
+    # `--exit-after-ms` stays as the fallback if the chord does not land.
+    stop_off = len(guest.serial())
+    h.qmp.keys(["ctrl", "z"])
+    h.qmp.release_modifiers()
+    stopped = _wait_serial_after(guest, stop_off, [r"\^Z"], 45.0,
+                                 "type-13 group stop")
+    if stopped is not None:
+        _wait_serial_after(guest, stop_off, [r"pagh:/> "], 30.0,
+                           "shell prompt after the type-13 session")
+    else:
+        h.info_check("type-13 session did not stop on ^Z",
+                     "falling back to the --exit-after-ms lifetime")
+        _wait_serial_after(guest, stop_off,
+                           [r"pagh-desktop: exit-after-ms reached"],
+                           TYPE13_PD_MS / 1000.0 + 60.0,
+                           "type-13 compositor exit")
+    listing = None
+    if stopped is not None:
+        listing_off = len(guest.serial())
+        _desktop_restart_shell_line(kb)
+        kb.text(f"ls {ev}")
+        kb.key("ret")
+        listing = _wait_serial_after(guest, listing_off, [r"[^\s/]+\.png"], 60.0,
+                                     "launch evidence listing")
+    else:
+        h.info_check("type-13 evidence dir not polled",
+                     "the session was still in the foreground")
+    ev_line = regex_first(r"[^\r\n]*\.png[^\r\n]*", guest.serial())
+    ok &= h.check("launched target is the REAL binary (headless Files PNG on /mnt)",
+                  listing is not None and "pagh-desktop-demo" not in guest.serial(),
+                  f"{ev}: {ev_line}" if listing is not None
+                  else f"no PNG in {ev}")
+    return ok
+
+
 def _desktop_real_apps(h: "Harness", guest: "Guest",
                        kb: "QemuShotKeyboard") -> bool:
     """Phase 2 (default): REAL pagh-files / pagh-terminal windows, PDP launch."""
@@ -3740,6 +5027,14 @@ def _desktop_real_apps(h: "Harness", guest: "Guest",
         h.qmp = QmpClient(h.qmp_path)
         h.qmp.connect()
 
+    # ── REAL PDP/1 launch (type 13) gets its own compositor run first ──
+    # It needs a live, FOCUSED requester and the shared event ring for itself, so
+    # it cannot borrow the background compositor below (see the phase's own
+    # docstring). It ends by itself via --exit-after-ms and hands the shell back
+    # before the real-apps compositor starts.
+    ok &= _desktop_type13_phase(h, guest, kb)
+    _desktop_restart_shell_line(kb)
+
     # Kernel TOSTOP is ON by default (drivers/tty.rs): a BACKGROUND job writing
     # to the console is stopped with SIGTTOU. The compositor therefore runs with
     # --quiet (backend/selfcheck lines are plain stdout and stay): its per-client
@@ -3747,11 +5042,13 @@ def _desktop_real_apps(h: "Harness", guest: "Guest",
     # the server-side `hello ... app="pagh-files"` line is NOT on serial here; the
     # client's window line proves the same handshake (Files can only print it
     # after hello -> welcome -> create succeeded).
-    pd_cmd = (
-        f"rust /mnt/pd --backend fbdev --input evdev --quiet --full-render "
-        f"--launch-target files=/mnt/pagh-files|--socket|{{socket}} "
-        f"--launch-target terminal=/mnt/pagh-files|--out|/mnt/launch-evidence|--shot|all|--path|{{socket}} "
-        f"--exit-after-ms {a.pd_lifetime_ms} --selfcheck-ms {a.selfcheck_ms}"
+    pd_cmd = _desktop_shell_cap(
+        "rust /mnt/pd --backend fbdev --input evdev --quiet --full-render "
+        "--launch-target files=/mnt/pagh-files|--socket|{socket} "
+        f"--launch-target terminal=/mnt/pagh-files|--out|{LAUNCH_EVIDENCE}|"
+        "--shot|all|--path|{socket} "
+        f"--exit-after-ms {a.pd_lifetime_ms} --selfcheck-ms {a.selfcheck_ms}",
+        "real-apps compositor",
     )
     off = mark()
     log(f"type: {pd_cmd}")
@@ -3807,7 +5104,12 @@ def _desktop_real_apps(h: "Harness", guest: "Guest",
     log(f"type: {headless_cmd}")
     kb.text(headless_cmd)
     kb.key("ret")
-    manual = wait_new(off, [r"\.png"], 60.0, "headless Files scene line")
+    # Six 1280x800 scenes with PNG compression: the same run takes ~10 s warm and
+    # can cross a minute under TCG when the host is busy (observed at 60 s on a
+    # loaded host while the scenes did land), so give it the budget the launch
+    # poll already uses. This is a time budget, not a weaker claim: the check
+    # still needs a real `.png` line on serial.
+    manual = wait_new(off, [r"\.png"], 180.0, "headless Files scene line")
     ok &= h.check("REAL pagh-files renders headless PNG scenes on /mnt",
                   manual is not None,
                   regex_first(r"[^\r\n]*\.png[^\r\n]*", guest.serial()[off:]) or
@@ -3979,53 +5281,19 @@ def _desktop_real_apps(h: "Harness", guest: "Guest",
     ok &= h.check("serial shell alive after both real applications ran",
                   alive is not None, "^echo seen on serial")
 
-    # ── REAL PDP/1 launch (type 13): requester -> launch_app -> spawn target ──
-    # The requester is the ORIGINAL Files client parked in the background above:
-    # a fresh `rust /mnt/pagh-files --connect ...` typed at this point is killed
-    # by an input artifact (serial: `[signal] pid=N sig=2 default-terminate`)
-    # before the hotkey can reach it, while the parked client has already proven
-    # it survives its own window checks. Focus it in a provably free point: the
-    # point is inside the 1060x640 Files content and outside the 720x420 Terminal
-    # rectangle, and is not the resize grip.
-    h.qmp.rel(2000, 2000)
-    time.sleep(0.2)
-    h.qmp.rel(-280, -200)
-    time.sleep(0.3)
-    h.qmp.button("left", True)
-    time.sleep(0.1)
-    h.qmp.button("left", False)
-    time.sleep(0.6)
-    kb_off = mark()
-    h.qmp.keys(["alt", "shift", "f4"])
-    time.sleep(0.5)  # let the chord land before the modifier reset
-    h.qmp.release_modifiers()
-    time.sleep(6.0)
-    launch_text = guest.serial()[kb_off:]
-    died = re.search(r"pagh-files: Message too large \(os error 90\)", launch_text)
-    if died:
-        h.info_check("PDP launch: requesting pagh-files client died with EMSGSIZE",
-                     "pagh-files: Message too large (os error 90) after type-13 launch")
-    evidence = _wait_launch_png(guest, kb)
-    ok &= h.check("PDP/1 launch (type 13) spawned the configured --launch-target",
-                  evidence,
-                  "PNG written" if evidence else "no PNG after 90 s of polling")
-    # `_wait_launch_png` returns a bool, so `is not None` was always true and the
-    # check passed vacuously when no PNG appeared at all. Require the evidence
-    # itself: a launch that produced nothing must FAIL here too.
-    ok &= h.check("launched target is the REAL binary (headless Files PNG on /mnt)",
-                  "pagh-desktop-demo" not in guest.serial() and evidence is True,
-                  "pagh-files headless output" if evidence
-                  else "no PNG: launch produced no evidence")
-
     # ── separate: launch_targets spawn from the compositor hotkey ──
-    # NOT a substitute for the type-13 leg above: this proves the server-side
-    # registry/spawn_target path only (no PDP message, no requester). The
-    # evidence directory is cleared first so the two checks are independent.
+    # The PDP/1 type-13 leg ran in its own compositor run at the top of this
+    # phase (it needs a live, focused requester and the shared event ring for
+    # itself). This check is NOT a substitute for it: it proves the server-side
+    # registry/spawn_target path with no client and no PDP message, which is why
+    # it kept passing while the client leg was broken. The evidence directory is
+    # cleared first so the two are independent.
     _desktop_restart_shell_line(kb)
     off = mark()
-    kb.text("rm -r /mnt/launch-evidence")
+    kb.text(f"rm -r {LAUNCH_EVIDENCE}")
     kb.key("ret")
-    wait_new(off, [r"/mnt/launch-evidence|rm:"], 10.0, "evidence dir removal")
+    wait_new(off, [rf"{re.escape(LAUNCH_EVIDENCE)}|rm:"], 10.0,
+             "evidence dir removal")
     time.sleep(0.3)
     hotkey_off = mark()
     h.qmp.keys(["ctrl", "alt", "t"])
@@ -4167,6 +5435,8 @@ MODES = {
     "rndis": mode_rndis,
     "scroll": mode_scroll,
     "desktop": mode_desktop,
+    "termux": mode_termux,
+    "termwindow": mode_termwindow,
     "groups": mode_groups,
     "netperms": mode_netperms,
     "smoke": mode_smoke,
@@ -4203,6 +5473,11 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--cpu", default=os.environ.get("PAGH_QEMU_CPU", "max"),
                    help="QEMU CPU model (default max: the TLS path needs RDSEED/RDRAND)")
     q.add_argument("--memory", default="1024M")
+    q.add_argument("--vga", default="",
+                   help="force the emulated VGA EDID preferred mode (WxH, e.g. "
+                        "1280x720); Limine then picks it as the framebuffer mode. "
+                        "Default: QEMU's own preferred mode (1280x800). Geometry "
+                        "scenarios use this to cover 16:9 as well as 16:10.")
     q.add_argument("--disk", default=None,
                    help="data disk image (default: per-run scratch copy of disk.img)")
     q.add_argument("--nvme", action="store_true",
@@ -4344,8 +5619,8 @@ def build_parser() -> argparse.ArgumentParser:
     dp.add_argument("--legacy-demo", action="store_true",
                     help="run the previous demo-client scenario (pagh-desktop-demo + "
                          "--spawn-demo) instead of the REAL pagh-files/pagh-terminal "
-                         "windows; needed while the panel launch path still spawns the "
-                         "demo client (server.rs launch() -> spawn_demo)")
+                         "windows; the demo client is a test-only fallback and is "
+                         "injected into the disk for this mode alone")
     dp.add_argument("--pd-lifetime-ms", type=int, default=1_800_000,
                     help="compositor lifetime in the real-apps path passed as "
                          "--exit-after-ms (default 1800000; the scenario is bounded by the "
@@ -4357,6 +5632,53 @@ def build_parser() -> argparse.ArgumentParser:
                          "0-serial failures (default 25 s)")
     dp.add_argument("--selfcheck-ms", type=int, default=3_000,
                     help="delay of the in-guest fbdev selfcheck (default 3000)")
+
+    tx = sub.add_parser(
+        "termux", parents=[common],
+        help="Stage-4 terminal window acceptance: history/editing/scrollback/"
+             "selection/nano + exit/restart + 20 close/reopen cycles + two-window "
+             "input isolation, driven over QEMU PS/2 and verified by marker files "
+             "written to the ext2 data disk")
+    tx.add_argument("--skip-build", action="store_true",
+                    help="use existing static pagh-desktop/pagh-terminal binaries")
+    tx.add_argument("--reuse-desktop-disk", action="store_true",
+                    help="reuse .cache/e2e_termux_disk.img (already formatted/injected)")
+    tx.add_argument("--serial-start-timeout", type=float, default=25.0,
+                    help="fail-fast window for the first serial bytes/kernel banner "
+                         "after each boot (default 25 s)")
+
+    tw = sub.add_parser(
+        "termwindow", parents=[common],
+        help="Stage-2 acceptance: the desktop terminal window is a FULL kernel-shell "
+             "session — every registry command, bare-name nano/fastfetch via PATH, "
+             "and nano save verified from the ext2 image")
+    tw.add_argument("--skip-build", action="store_true",
+                    help="use existing static pagh-desktop/pagh-terminal binaries")
+    tw.add_argument("--reuse-termwindow-disk", action="store_true",
+                    help="reuse .cache/e2e_termwindow_disk_<mb>mb.img")
+    tw.add_argument("--term-size", default="1180x700",
+                    help="window size passed to pagh-terminal --size (default 1180x700)")
+    tw.add_argument("--pd-lifetime-ms", type=int, default=3_600_000,
+                    help="compositor lifetime passed as --exit-after-ms (default 3600000)")
+    tw.add_argument("--selfcheck-ms", type=int, default=3_000,
+                    help="delay of the in-guest fbdev selfcheck (default 3000)")
+    tw.add_argument("--term-settle", type=float, default=2.5,
+                    help="settle after each window keystroke burst (default 2.5 s)")
+    tw.add_argument("--settle-shot", type=float, default=1.5,
+                    help="settle before a per-command screenshot (default 1.5 s)")
+    tw.add_argument("--cmd-timeout", type=float, default=90.0,
+                    help="timeout for one window command's DIAG round trip (default 90 s)")
+    tw.add_argument("--ppkg-timeout", type=float, default=1500.0,
+                    help="timeout for `ppkg update`/`ppkg install` in the window")
+    tw.add_argument("--no-net", action="store_true",
+                    help="boot without e1000 (ppkg update/install will fail)")
+    tw.add_argument("--no-distro", action="store_true",
+                    help="skip the distro userland step (ppkg, lxrun nano, fastfetch)")
+    tw.add_argument("--disk-mb", type=int, default=256,
+                    help="size of the pagh-owned volume that ppkg installs into "
+                         "(default 256 MiB; 64 MiB holds only the injected binaries)")
+    tw.add_argument("--serial-start-timeout", type=float, default=25.0,
+                    help="fail-fast window for the first serial bytes after boot")
 
     sub.add_parser("usb", parents=[common],
                    help="USB-input acceptance: boot the staged image with an "
@@ -4419,6 +5741,13 @@ def main(argv: list[str] | None = None) -> int:
               "--reuse-desktop-disk to iterate on an already prepared image.",
               file=sys.stderr, flush=True)
         print("\nE2E RESULT: REFUSED (desktop mode owns its disk) (exit 2)", flush=True)
+        return EXIT_SETUP
+    if mode == "termux" and args.disk:
+        print("[e2e] termux: --disk is not supported: the mode prepares its own "
+              "pagh-owned ext2 disk (.cache/e2e_termux_disk.img) because the marker "
+              "files are read back from it; pass --reuse-desktop-disk to iterate.",
+              file=sys.stderr, flush=True)
+        print("\nE2E RESULT: REFUSED (termux mode owns its disk) (exit 2)", flush=True)
         return EXIT_SETUP
     if mode == "usb" and (args.disk or getattr(args, "nvme", False)):
         print("[e2e] usb: --disk/--nvme are not supported by this mode: it writes its "

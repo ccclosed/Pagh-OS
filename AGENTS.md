@@ -38,8 +38,8 @@ CI: локальный зелёный необходим, но недостат�
 ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку.
 
 Ядру нужен запиненный nightly (`rust-toolchain.toml`) с `rust-src` (build-std) и
-`rust-lld`; линковка идёт через `linker.ld` в `pagh.elf`. На Windows используйте
-`run.cmd build|run`; на Linux — `./build.sh` / `./run.sh`. `OVMF.fd` и `disk.img` локальны и
+`rust-lld`; линковка идёт через `linker.ld` в `pagh.elf`. Кроссплатформенно:
+`python tools/build.py build|run`; на Linux ещё `./build.sh` / `./run.sh`. `OVMF.fd` и `disk.img` локальны и
 git-ignored — никогда их не коммитьте. Загрузчик Limine версионно-агностичен: любое дерево
 `limine*/` git-ignored; `tools/limine.py` находит его (или автоматически скачивает
 последний бинарный релиз в `limine/`) — не хардкодьте версии Limine в скриптах.
@@ -56,7 +56,6 @@ git-ignored — никогда их не коммитьте. Загрузчик 
 ```text
 kernel-build      -> tools/build.py          # builder: cargo + linker; `stage` writes the ESP
 kernel-run        -> run.sh                  # Linux/QEMU launcher (build.sh = toolchain guard)
-kernel-run-legacy -> run.cmd                 # Windows-only legacy launcher (run.cmd build|run)
 kernel-e2e        -> tools/e2e.py            # in-guest E2E driver (Linux/CI, no pwsh)
 kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (need pwsh), same scenarios
 ```
@@ -153,6 +152,49 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
       `check_node_access`/`check_dir_mutation`; изменения ids идут через метод перехода
       `Creds`, никогда не по полям в обработчике.
     Контракт и точный список пробелов: `docs/security-model.md`.
+12. **`inputd` — единственный диспетчер физического ввода.** Производители (PS/2 IRQ1/IRQ12,
+    USB HID) только кладут элемент в кольцо `src/drivers/input_ring.rs`; доставляет его ровно
+    поток `inputd` (`src/drivers/inputd.rs`), который зовёт `ps2_kbd::deliver_physical` и
+    раскладывает байт в `/dev/input/event0`, shell-кольцо и сборщик `ps2_mouse`. Поэтому
+    dedup-правило `vtinput` (и проверка «клиент уже владеет клавиатурой») живёт в одном месте и
+    в одном потоке: IRQ-контекст не зовёт потребителей, иначе символ приходит дважды — двойное
+    эхо, два элемента истории, повтор команды. Дренаж сериализован спинлоком (маскирует `IF`):
+    элемент доставляется один раз и в порядке поступления, переполнение кольца (256) отвергает
+    **новый** элемент и считается в `dropped` (вытеснение старого разорвало бы пару
+    make/break). Boot-меню идёт до потоков и с выключенными прерываниями, поэтому дренирует
+    очередь синхронно после `xhci::poll()`. Один CPU — один `inputd`; SMP не заявляется, и
+    per-CPU очередей здесь быть не должно. Host-свойство — P66.
+13. **`FS.base` пишется на каждой активации задачи: значение compat-состояния или 0.**
+    `activate_task` (`src/task/scheduler.rs`) обязан выставлять регистр при **каждом**
+    переключении. Пропуск (прежнее поведение: «пишем только когда у задачи есть compat-состояние»)
+    оставляет задаче без compat-состояния — kernel-потоку, нативной ring-3 задаче, потоку после
+    `finish_compat_exit` — 32-ТиБ `FS.base` предыдущей compat-задачи, и первое обращение musl к
+    errno/TLS через `%fs:0` уходит в чужое (или уже снятое) адресное пространство: на реальном
+    железе это `[EXC #14] addr=FS.base+0` с `RIP=__errno_location`. Idle пропускается: ring-3
+    кода и `%fs`-относительных инструкций в ядре нет.
+14. **Двойной клик синтезирует клиент, а не PDP/1.** Протокол несёт отдельные press/release;
+    `pagh-ui::client` (`rust-apps/pagh-ui/src/client.rs`) склеивает пару: второй press **левой**
+    кнопки не позже `DOUBLE_CLICK_INTERVAL` (400 мс) после первого и не дальше
+    `DOUBLE_CLICK_SLOP` (4 px по каждой оси) — это `Click::Double`, а третий press начинает
+    новую пару (тройного клика нет). Сервер о двойном клике не знает, поэтому приложение,
+    которое его не обрабатывает, честно видит два обычных клика; менять числа или переносить
+    синтез в протокол — ломать оба клиента (`pagh-files`, `pagh-terminal`) и золотые кадры.
+15. **Обычный запуск desktop — только через `--launch-target`.** Композитор не угадывает
+    приложение: без цели PDP/1 `launch` (type 13) отвечает `ERR_UNSUPPORTED`, а подсказка
+    называет `--launch-target APP=PROGRAM[|ARG…]`. Обычный носитель несёт `/mnt/etc/autorun`
+    (`tools/mkimage.py --autorun` ставит рецепт `rust-apps/pagh-desktop/desktop-autorun`) с
+    реальными целями `files=`/`terminal=`. Демо-клиент `pagh-desktop-demo` и флаги
+    `--spawn-demo`/`--demo-window` — **только тестовые** (`tools/e2e.py desktop --legacy-demo`)
+    и в рецепт не попадают: демо-фолбэк не является обычным путём запуска.
+16. **TinyGL: один `Context` на процесс и плотный буфер.** `rust-apps/tinygl` держит upstream
+    `gl_ctx` глобальным, поэтому второй живой `Context` — `FbError::ContextAlreadyLive`, а не
+    «второй контекст». Поверхность принимается только плотной: `width % 4 == 0`,
+    `pixels.len() == width * height` (то есть `stride == width * 4`; TinyGL не выражает
+    паддинг), сторона `1..=4096` (`MAX_SURFACE_DIM` совпадает с пределом композитора), а
+    `resize` разрешён лишь в площадь не больше исходной ёмкости буфера — рост требует нового
+    `Surface`/`Context`. Ошибки валидации — наши `FbError` **до** входа в C: upstream на
+    невалидном входе уходит в `gl_fatal_error` = `exit(1)` или C-`assert`. Static-pie-гейт —
+    `INTERP` пуст (`tinygl-probe --check-interp`).
 
 ## Философия тестирования
 
@@ -169,7 +211,8 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
   другое состояние ядра), делает проходы расходящимися — так нашли ELF-fuzz-рутину,
   вычерпывавшую весь пул.
 - **Linux-compat end-to-end → `selftest_lx`** (фича-гейтед harness'ы) плюс гостевой драйвер
-  `tools/e2e.py` (режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`):
+  `tools/e2e.py` (режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell` и
+  остальные — актуальный список и флаги в `tools/README.md`):
   локальный mini-repo, живой `ppkg update`, bigindex-репро, многомегабайтный TLS-поток через
   `lx_tlsbig`. Harness'ы `tools/e2e_*.ps1` — Windows-only legacy-эквиваленты тех же
   сценариев, см. *Canonical entry points*; новая работа идёт в `tools/e2e.py` (Linux и CI
@@ -209,7 +252,13 @@ Semver `MAJOR.MINOR.PATCH` — именно в этом стандартном �
 зелёный до слияния); стабилизация релиза сливает `dev` в `main` через `--no-ff`, без
 изменений кода помимо релизных метаданных. Release candidates приходят только из `dev` и
 только как `vX.Y.Z-rc.N` (канала `-pre.N` нет); стабильные релизы тегируются `vX.Y.Z` из
-`main`, а старые голые числовые теги репозитория остаются историей. Hotfix ограничен
+`main`, а старые голые числовые теги репозитория остаются историей. **Demo-канал — третий и
+нестабильный: demo-релиз (тег содержит `-demo`, как `2.24.0-demo`, ИЛИ образ, собранный из
+ветки `integration/demo`) ОБЯЗАН быть помечен GitHub Pre-release (`prerelease: true`) и
+никогда не Latest/production-ready — Latest остаётся только за stable `vX.Y.Z` из `main`.**
+`.github/workflows/release.yml` demo-теги не публикует (его format guard принимает только
+`vX.Y.Z` и `vX.Y.Z-rc.N`), поэтому demo-релиз создаётся вручную, и `--prerelease` в
+`gh release create` — обязательный шаг; чек-лист — в `RELEASING.md`. Hotfix ограничен
 critical/high verified security finding или регрессией, блокирующей релиз, в выпущенной
 версии: ответвляется от `main`, тегируется сразу в stable **без** RC и сливается обратно в
 `dev` через `--no-ff`. Строка версии `main` ниже описывает только stable-релиз — `dev` её
@@ -233,8 +282,12 @@ critical/high verified security finding или регрессией, блоки�
 - **PATCH** — фиксы, диагностика, доки, тулинг, обновления vendored-зависимостей без
   изменения поведения. Docs-only коммиты (этот файл, README'шки) версию не бампают.
 
-**Текущие версии и недавняя история.** **`dev` currently reads 2.24.0**; **`main` reads 2.22.9** — hotfix раунда 4:
-read-only out-указатель сисколла больше не вешает CPU, FPU/SSE изолированы между
+**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — MINOR-bump первого коммита
+серии гибридного IPC (этап S1: только `#[repr(C)]`-ABI и host-свойство, без сисколлов);
+**`main` reads 2.24.0** — это stable-релиз `v2.24.0` (2026-11-20). `dev` был слит в `main`
+через `--no-ff` (PR #146) на 2.24.0, после чего копил следующий релиз, пока bump не сделан в PR,
+который его выпускает. `main` до этого читал 2.22.9 — hotfix раунда 4: read-only out-указатель
+сисколла больше не вешает CPU, FPU/SSE изолированы между
 процессами, установщик не разворачивает чужие pre-existing symlink'и, `SFMASK` как в
 Linux, fd-таблица ограничена на всех путях. До него 2.22.8 — перевод комментариев и
 документации на русский; 2.22.7 — USB-клавиатура/мышь на реальном xHCI (boot-протокол,
@@ -267,6 +320,91 @@ host-тесты ABI (`fb_abi`, `input_event`, `cmsg`) + шесть in-QEMU routi
 `desktop-b::*` (fb ioctl/mmap/пиксель, event0 read/poll, memfd coherence,
 MAP_SHARED после fork, SCM_RIGHTS fd passing, SCM_RIGHTS truncation/errors).
 Пробелы: DMA-BUF/GPU, Wayland, EV_ABS/touch, fb modeset.
+
+**`dev` после stable `v2.24.0`** (версия та же, bump не делался — эти изменения тоже состояние `dev`):
+`inputd`/`netd` — диспетчер физического ввода вынесен в kernel-поток (`ps` печатает `[inputd]`,
+`[netd]`); `FS.base` пишется на каждой активации задачи и равен 0 без compat-состояния;
+двойной клик синтезирует клиент `pagh-ui` (400 мс / 4 px), протокол его не несёт; голое имя
+программы в shell и `lxrun` ищется по `PATH` (execvp-семантика), а `mount`/`umount` остаются
+честными заглушками до `mount(2)`; рендер — предкомпонованное кольцо тени окна, widget-damage
+со статическим слоем и `opt-level=3` для кода рендера терминала/Files, `row-store`-заливки;
+Files подписывает устройства «Системный диск (/)»/«Диск данных (/mnt)»; вендорен TinyGL 0.4.1
+(PR1 — build-probe, PR2 — FFI-core, headless: desktop-демо нет); терминальная kernel-сессия
+stage 1 — `/dev/vtfb1` + `/dev/vtinput1` (offscreen-экран и ввод сессии,
+`docs/terminal-session.md`), привязка окна к ней по умолчанию — открытый PR #147; USB mass
+storage (S1 и UX-спека) — открытые ветки, в `dev` его нет.
+
+**`dev` 2.25.0 — гибридный IPC, этап S1** (`feat/hybrid-ipc-s1`): новый `core`-only модуль
+`src/ipc/` (`mod.rs`, `abi.rs`, `README.md`) без `unsafe` и без подключения к диспетчеру
+сисколлов. `#[repr(C)]` `CallerCtx`/`Sqe`/`Cqe`/`MapReq`/`DmaReq`/`IrqReq`, константы
+опкодов/флагов, приватный диапазон `SYS_*` с `0x5000` и чистая валидация: неизвестный
+опкод/флаг — `EINVAL`, а `tag`/`caller` в `decode_sqe` обнуляются (их назначает ядро через
+`bind_caller`). Host-свойство P69 (`host-tests/src/properties/p69.rs`) покрывает round trip,
+размеры/выравнивание, отказ на неизвестном и отсутствие паник на произвольных байтах.
+
+**`dev` 2.25.0 — гибридный IPC, этап S2** (`feat/hybrid-ipc-s2`): восемь номеров
+`SYS_SCHEME_CREATE`…`SYS_IRQ_ACK` (`0x5000`–`0x5007`) подключены к
+`arch/x86_64/linux/abi.rs` (константы `nr::`, `SUPPORTED_SYSCALLS` и независимый
+`EXPECTED`-литерал) и к `dispatch_supported`: каждая ветка пока возвращает `-ENOSYS`,
+поэтому запрос доходит до безопасной заглушки, а не до чужого обработчика; `wd_sys_name`
+называет их `ipc_*`. Для пиннинга чужого адресного пространства добавлен
+`memory::vmm::page_flags_in(pml4, virt)` — обход переданного PML4 (не активного CR3) с
+эффективными флагами листа, huge pages 2 МиБ/1 ГиБ и `None` на непокрытом или
+повреждённом пути; `page_flags` теперь делегирует ему. Чистая половина обхода вынесена
+в `core`-only `memory/pte_walk.rs`, host-свойство P70
+(`host-tests/src/properties/p70.rs`) фиксирует уровень листа, границы страницы и
+`AND`-семантику флагов. Проверка состояния ветки: `python3 tools/host_tests.py` —
+926 passed / 0 failed, нумерованные свойства `p01`–`p70`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S3** (`feat/hybrid-ipc-s3`): `CompatState`
+публикует физический PML4 процесса в поле `pml4` (0 = не опубликовано), а
+`compat::compat_pml4(pid)` — единственный способ найти адресное пространство
+клиента по pid: `Tcb.cr3` живёт только в ready/stopped/pending-reap задачах и
+пересобирается из RSP ядра на каждом тике. Слот заполняют ровно четыре перехода:
+`run_linux_binary` (свежий PML4), `fork_current_compat` (свежий PML4 ребёнка),
+`clone_current_compat` (общий PML4 потока, сверенный с активным CR3) и
+`exec_linux_image` (PML4 нового образа). Публикуется только ненулевой
+выровненный неядерный адрес; невыровненный или ядерный PML4 `compat_pml4`
+отвергает, чтобы `capture_user` не пошёл по физическому нулю, а fork не оставил
+ребёнку чужое пространство. Чистая политика — `core`-only `src/task/space.rs`,
+host-свойство P71 (`host-tests/src/properties/p71.rs`); in-QEMU рутина
+`ipc: CompatState publishes the client PML4 (S3)`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S4** (`feat/hybrid-ipc-s4`): `ipc::capture::capture_user`
+захватывает диапазон клиента для сервера. По pid находится PML4 (`compat_pml4`), отсутствующие
+ленивые страницы `brk`/анонимных `mmap` подпираются временным переключением CR3 на PML4 клиента,
+права листа проверяет чистая политика `ipc::pin`, RAM-кадры пиннятся `memory::pin`
+(`memory/pin_table.rs`): `pmm::free_frame` откладывает возврат кадра в битмап до последнего
+`unpin_frame`, поэтому `munmap`/exit клиента во время вызова не освобождают память под сервером.
+Страницы временно мапятся в окно сервера (`CompatState.ipc_window`, `IPC_WINDOW_BASE..IPC_WINDOW_END`,
+аллокатор `ipc/window.rs`) с маркером `vmm::IPC_BIT`; невыровненные голова/хвост идут через
+bounce-страницу и копируются обратно для записи. `CapturedRange::release` снимает отображения,
+отпускает пинны и возвращает VA. `IPC_BIT` не наследуется fork/exec-клонированием, а снос
+адресного пространства сервера отпускает пинн, но не освобождает кадр клиента сам. Host-свойства
+P72–P74 (`host-tests/src/properties/p72.rs`–`p74.rs`); in-QEMU рутина
+`ipc: capture_user pins, maps and releases a client range (S4)`. Проверка ветки:
+`python3 tools/host_tests.py` — 940 passed / 0 failed.
+
+**`dev` 2.25.0 — гибридный IPC, этап S5a** (`feat/hybrid-ipc-s5`): объект `Scheme`
+(`src/ipc/scheme.rs`) с очередями SQE/CQE и kernel-assigned tag, реестр
+`SchemeId → Weak<Scheme>` (схему держит capability-fd, а не глобальная таблица),
+`OpenObject::Scheme` в `FdTable` и реальный `SYS_SCHEME_CREATE(flags, out_scheme_id)`:
+создаёт схему текущего процесса, кладёт fd и пишет id в пользовательский `out`
+(0 — не писать), отвергая ненулевые флаги и невалидный указатель с откатом fd.
+`SYS_CALL`, каналы и ожидание CQE остаются на S5b. In-QEMU рутина
+`ipc: scheme registry and SYS_SCHEME_CREATE (S5a)`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S5b** (`feat/hybrid-ipc-s5b`): `SYS_CALL` стал
+реальным. `scheme::submit` назначает tag/`caller`, захватывает CQE-слот клиента и ставит
+SQE в очередь; `flags == 0` забирает SQE серверу, захватывает payload клиента в его
+адресное пространство и переписывает `args[1]` на серверный указатель;
+`CALL_FLAG_RESPOND` пишет CQE в слот клиента и освобождает оба захвата. `READ` даёт
+серверу запись с копией обратно при release, `WRITE` — чтение; пустая очередь `EAGAIN`,
+неизвестный tag `EINVAL`. In-QEMU рутина
+`ipc: SQE/CQE round trip through a scheme (S5b)`.
+
+Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
+нумерованные свойства `p01`–`p67`.
 Предыдущая версия `dev`:
 
 **`dev` до 2.24.0** (2.23.0) — USB-тетеринг телефона: нативный RNDIS поверх xHCI.
@@ -344,7 +482,8 @@ user-out вне `with_current_compat` — `rt_sigprocmask`/`sigaltstack` с read
 документированной парой `lib64 -> usr/lib64`, всё остальное — `UnsafePath` до записи
 (атомарный preflight всего пакета); (4) `SFMASK` = TF|DF|IF|IOPL|AC|NT как в Linux; (5)
 `FD_TABLE_LIMIT` принуждается на `alloc`/`pipe`/`set`, `pipe()` → `EMFILE`, `dup2`/`dup3`
-на `newfd >= 1024` → `EBADF`. Host-тесты: 561/0.
+на `newfd >= 1024` → `EBADF`. Host-тесты на момент релиза: 561/0 (историческое число
+2.22.9; актуальное состояние `dev` — в блоке выше).
 
 **2.22.8** = перевод комментариев и документации на русский по всему дереву, без
 изменений поведения. Переведена проза `//!`/`///`/`//` в `src/vfs`, `src/fs`,
@@ -354,8 +493,8 @@ user-out вне `with_current_compat` — `rt_sigprocmask`/`sigaltstack` с read
 `docs/**` — тоже. Удалён task/round/field/photo-нарратив, audit-ID сведены к
 `SECURITY.md`, длинные эссе сжаты; `R…`/`P…`/`§`/`REQ`/тест-ссылки, код,
 идентификаторы, строки, пути и `SAFETY`-маркеры сохранены. Добавлен
-`COMMENT_STYLE.md`. Функциональных изменений нет: host-tests 556/0, USB e2e,
-selftest и CI зелёные.
+`docs/COMMENT_STYLE.md`. Функциональных изменений нет: host-tests 556/0 (на момент 2.22.8),
+USB e2e, selftest и CI зелёные.
 
 Сжатая история предыдущих релизов (подробности — `CHANGELOG.md`): 2.22.6 — четыре high
 раунда 3 (ring-3 исключения, `F_DUPFD` cap, epoll/signalfd deadlock, installer spelling);
@@ -414,14 +553,19 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   таймера задаче без сисколлов реализованы. SIGCHLD ставится родителю в очередь на
   exit/stop/continue ребёнка (2.15.0). Настоящие process groups теперь есть в `CompatState`
   (`pgid`, `setpgid`/`getpgid`/`getpgrp`/`setsid`, `kill(0)`/`kill(-pgid)` адресуют группу)
-  с 2.16.0. Terminal job control пришёл вместе с ними: консоль — управляющий терминал с
-  одной foreground process group (`drivers::tty`, чистые правила в
+  с 2.16.0. Terminal job control пришёл вместе с ними: каждая консольная сессия
+  (boot-консоль и каждое терминальное окно) — свой управляющий терминал с собственной
+  foreground process group (`drivers::tty`, чистые правила и `struct winsize` в
   `arch/x86_64/linux/tty.rs`, host-свойство `tty_job`), `TIOCGPGRP`/`TIOCSPGRP` отвечают
   как `tcgetpgrp`/`tcsetpgrp`, фоновое чтение получает `SIGTTIN`, а (при `TOSTOP`) фоновая
-  запись — `SIGTTOU`, и `^Z` останавливает foreground GROUP. Остающиеся отклонения названы
-  в модуле, а не подразумеваются: нет сессий (правило сессии `tcsetpgrp`
-  аппроксимируется), фоновый доступ возвращает `EINTR` вместо перезапуска после `SIGCONT`,
-  а `TOSTOP` по умолчанию включён там, где Linux выключает.
+  запись — `SIGTTOU`, `TIOCGWINSZ`/`TIOCSWINSZ` + `SIGWINCH` двигают размер окна, и `^Z`
+  останавливает foreground GROUP. `TOSTOP` по умолчанию ВЫКЛЮЧЕН, как в Linux (иначе
+  фоновый композитор desktop'а парковался на фоновой записи); порядок `^C`/`^Z`/`fg`/`bg`
+  и таблица jobs — на сессию. Остающиеся отклонения названы в модуле, а не
+  подразумеваются: нет `setsid`/`TIOCSCTTY` и PTY (правило сессии `tcsetpgrp`
+  аппроксимируется консольной сессией), фоновый доступ возвращает `EINTR` вместо
+  перезапуска после `SIGCONT`, а полного `termios` нет — действуют `ICANON`/`ECHO`/`ISIG`/
+  `TOSTOP`.
 - Устройства ввода: PS/2-клавиатура/мышь (IRQ1/IRQ12) и USB HID через xHCI-контроллер,
   которым ядро управляет само (`drivers::xhci`, `drivers::usb_hid`, опрос из потока `usb` и
   напрямую из boot-меню). Весь путь проверен в QEMU с эмулированными контроллером и
@@ -429,9 +573,13 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   boot protocol, interrupt-IN отчёты и печатаемый текст, доходящий и до shell, и до
   boot-меню. Четыре реальных бага стояли между «код написан» и «код работает», все
   исправлены в 2.18.2. **Не проверено: реальное железо** (следующий полевой тест его
-  прогонит); нигде не реализованы: хабы (только корневые порты), изохронные передачи,
-  teardown слота при отключении и USB mass storage — поэтому disk image загрузочного
-  носителя монтируется как RAM-диск, а не читается со флешки. USB-RNDIS (тетеринг
+  прогонит); не реализованы хабы (только корневые порты) и изохронные передачи.
+  USB mass storage S1 (BOT/SCSI, `usbN`/`usbNpM`, `/dev/uevent` v2,
+  `mount(2)`/`umount2(2)`, hot-unplug) реализован в ветке `feat/usb-ms-s1`
+  (PR #170; в `dev` он появится только после merge — до этого считать его
+  готовым в `dev` нельзя): только 512-байтовый логический блок, LBA ≤ 32 бит,
+  LUN 0, хабы/UAS/EHCI вне Phase 1; QEMU `usb-storage` проверен, реальное
+  железо — нет. USB-RNDIS (тетеринг
   телефона) добавлен в 2.23.0: он использует тот же xHCI-контроллер, поддерживает
   INITIALIZE/QUERY/SET/keepalive и bulk-пару, но не опрашивает interrupt-IN
   уведомления и не разбирает hot-unplug; реальное железо не проверено.
@@ -463,3 +611,11 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   override для `stat` (ramfs `/tmp` с фазы 2 хранит `mode`/`owner` на узле); SMEP —
   единственная аппаратная митигация (SMAP/KPTI отсутствуют). `access(2)` проверяет real
   ids; `stat` сообщает реальные метаданные inode.
+- **В работе, а не в `dev`** (не описывайте как готовое): USB mass storage (stage S1 и
+  UX-спека — открытые ветки) и всё, что от него зависит (чтение флешки вместо RAM-диска);
+  привязка терминального окна к kernel-сессии по умолчанию (открытый PR #147 — до него окно
+  запускает собственный shell-потомок через pipe'ы, `--mirror-vt` остаётся диагностикой);
+  PTY/полный job control и per-window `^Z`/`fg`/`bg` (управляющий терминал один, его
+  держит boot-shell — `docs/terminal-session.md` §6); TinyGL desktop-демо и GL-клиент
+  композитора (в дереве только headless FFI-core `rust-apps/tinygl`); SMP (один CPU, один
+  `inputd`, один планировщик). Эти границы названы в подсистемных README, а не спрятаны.

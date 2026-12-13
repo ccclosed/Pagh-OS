@@ -1,28 +1,8 @@
 //! Реестр команд: единственная статическая таблица `CommandSpec`, ведущая
-//! диспетчеризацию и `help`.
-//!
-//! Модуль — каркас registry-driven модели диспетчеризации (R6). Он определяет
-//! форму [`CommandSpec`], [`ShellCtx`], который получают обработчики, таблицу
-//! [`COMMANDS`] и хелперы [`lookup`] / [`command_names`], используемые
-//! диспетчеризацией, `help` и Tab-дополнением.
-//!
-//! Таблица [`COMMANDS`] заполнена; сами тела команд по-прежнему в
-//! `mod.rs::execute_command`, а диспетчеризация идёт через [`lookup`].
-//! Дополнение потребляет [`command_names`]. Эти элементы не упоминаются внутри
-//! иначе, отсюда `#[allow(dead_code)]`, чтобы сборка `#![no_std]` оставалась без
-//! предупреждений.
 
 /// Общее изменяемое состояние, с которым обработчик команды работает за один
-/// вызов.
 
 /// По замыслу здесь собраны сервисы, нужные обработчикам, чтобы они оставались
-/// развязаны с глобальными. В этой версии каркаса полей нет; он будет наполняться
-/// по мере миграции команд.
-///
-/// Обработчики получают текущий рабочий каталог через
-/// [`crate::shell::path::cwd`] / [`crate::shell::path::set_cwd`] и рендерят вывод
-/// через хелперы `crate::shell::render`. Ничего в этой структуре не должно
-/// вызывать `render` — этот модуль подключается отдельно.
 #[allow(dead_code)]
 pub struct ShellCtx;
 
@@ -41,10 +21,6 @@ impl Default for ShellCtx {
 }
 
 /// Метаданные и обработчик одной команды, единица реестра.
-///
-/// Одна строка `CommandSpec` ведёт и диспетчеризацию (через `handler`), и `help`
-/// (через `name` / `description` / `usage`), так что добавление команды — правка
-/// одной строки без других изменений (R6.5, R9.5).
 #[allow(dead_code)]
 pub struct CommandSpec {
     /// Слово команды, набираемое в промпте (например `"ls"`).
@@ -54,15 +30,10 @@ pub struct CommandSpec {
     /// Строка usage для `help <cmd>` и ошибок аргументов.
     pub usage: &'static str,
     /// Обработчик, вызываемый с контекстом вызова и разобранными аргументами
-    /// (токены после имени команды).
     pub handler: fn(ctx: &mut ShellCtx, args: &[&str]),
 }
 
 /// Единственный источник истины для команд shell.
-///
-/// Диспетчеризация, `help` и дополнение читают этот срез, так что добавление
-/// строки — единственная правка, нужная чтобы выставить команду (R6.5, R9.5).
-/// Порядок здесь — порядок, в котором `help` перечисляет команды.
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "help",
@@ -96,8 +67,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ls",
-        description: "List a directory; -l shows mode, links, owner and size",
-        usage: "ls [-l] [path]",
+        description:
+            "List a directory; -l long format, -a accepted (all entries are always listed)",
+        usage: "ls [-l] [-a] [path]",
         handler: super::commands::cmd_ls,
     },
     CommandSpec {
@@ -179,9 +151,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         handler: super::commands::cmd_disk,
     },
     CommandSpec {
+        name: "mount",
+        description: "Not implemented: kernel mount(2) is deferred (USB S1); use `disk`",
+        usage: "mount -t ext2 <device> <point>  (not implemented)",
+        handler: super::commands::cmd_mount,
+    },
+    CommandSpec {
+        name: "umount",
+        description: "Not implemented: kernel umount2(2) is deferred (USB S1); use `disk`",
+        usage: "umount <point>  (not implemented)",
+        handler: super::commands::cmd_umount,
+    },
+    CommandSpec {
         name: "df",
-        description: "Show mounted filesystems and capacity",
-        usage: "df",
+        description: "Show mounted filesystems and capacity; -h binary and -H SI units",
+        usage: "df [-h] [-H]",
         handler: super::commands::cmd_df,
     },
     CommandSpec {
@@ -192,8 +176,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ps",
-        description: "List compat processes (PID/PPID/STAT/COMMAND)",
-        usage: "ps",
+        description: "List compat processes and kernel threads; -f adds UID and full command line",
+        usage: "ps [-e] [-f]",
         handler: super::commands::cmd_ps,
     },
     CommandSpec {
@@ -258,8 +242,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "id",
-        description: "Show uid/gid/groups of the session or a user",
-        usage: "id [user]",
+        description: "Show uid/gid/groups of the session or a user; -u/-g/-G select, -n names",
+        usage: "id [-u|-g|-G] [-n] [user]",
         handler: super::commands::cmd_id,
     },
     CommandSpec {
@@ -336,6 +320,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         handler: super::commands::cmd_stat,
     },
     CommandSpec {
+        name: "exit",
+        description: "End a terminal session (the boot shell cannot exit)",
+        usage: "exit",
+        handler: super::commands::cmd_exit,
+    },
+    CommandSpec {
         name: "sleep",
         description: "Sleep for N seconds",
         usage: "sleep <seconds>",
@@ -344,7 +334,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "nano",
         description: "Configurable editor: undo, replace, clipboard and backups",
-        usage: "nano <path> | nano --settings ...",
+        usage: "nano [path] | nano --settings [show|reset|set <key> <value>]",
         handler: super::commands::cmd_nano,
     },
     CommandSpec {
@@ -410,8 +400,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "lxrun",
-        description: "Run an installed static Linux binary",
-        usage: "lxrun <path> [args...]",
+        description: "Run a Linux ELF by path or by bare name searched in PATH",
+        usage: "lxrun [path|program] [args...]",
         handler: super::commands::cmd_lxrun,
     },
     CommandSpec {
@@ -441,17 +431,12 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 /// Найти команду по точному имени линейным сканом [`COMMANDS`].
-///
-/// Возвращает `None`, когда ни одна команда не совпала.
 #[allow(dead_code)]
 pub fn lookup(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|spec| spec.name == name)
 }
 
 /// Итерировать зарегистрированные имена команд в порядке таблицы.
-///
-/// Используется Tab-дополнением (имена команд) и `help`, чтобы перечислять
-/// доступные команды, не выставляя раскладку таблицы.
 #[allow(dead_code)]
 pub fn command_names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|spec| spec.name)

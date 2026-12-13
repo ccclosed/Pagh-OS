@@ -21,7 +21,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 | `mod.rs` | Ядро VFS: трейт `VfsNode`, `VfsError`, `FsStat`, резолв путей (`lookup_path`), монтирование (`mount_at`/`MountNode`), синтетический `/dev` (`NullDevice`, `SerialDevice`, `DevDirectory`), корень (`RootDirectory`), `init()` |
 | `ramfs.rs` | In-memory ФС для `/tmp`; единственная in-memory-ФС с настоящими `create_dir`/`create_file`/`remove` (на диске то же умеет ext2-каталог под `/mnt`) |
 | `memfd.rs` | `memfd_create`-узел: анонимный файл, чьи страницы — кадры PMM в карте `page_index -> phys`. `read`/`write`/`truncate` и `mmap(MAP_SHARED)` видят одни байты; файл держит pin-ссылку кэша, отображения — свои (`SHARED_BIT`), поэтому `munmap`/exit/fork не вырывают страницы из-под живого отображения. Kernel-only |
-| `desktop_dev.rs` | Символьные устройства desktop-варианта B: `/dev/fb0` (`FramebufferDevice`, `root:video 0660`), `/dev/input/event0` (`EventDevice`, `root:input 0660`), `/dev/vtconsole0` (read-only shared VT surface, `root:tty 0660`), `/dev/vtinput` (write-only, `root:input 0660`) + `DeviceDirectory` для `/dev/input`. Реальная работа (ioctl/mmap/read/poll) — в syscall-слое; групповые права — `docs/security/groups.md` |
+| `desktop_dev.rs` | Символьные устройства desktop-варианта B: `/dev/fb0` (`FramebufferDevice`, `root:video 0660`), `/dev/input/event0` (`EventDevice`, `root:input 0660`), `/dev/vtconsole0` (read-only shared VT surface, `root:tty 0660`), `/dev/vtinput` (write-only, `root:input 0660`), `/dev/vtfb1` (read-only пиксельная поверхность терминальной сессии, `root:tty 0660`) и `/dev/vtinput1` (write-only VT-байты сессии, `root:input 0660`) + `DeviceDirectory` для `/dev/input`. Реальная работа (ioctl/mmap/read/poll) — в syscall-слое; групповые права — `docs/security/groups.md` |
 | `procfs.rs` | Синтетический `/proc`: узлы `ProcDir`/`ProcFile`, ленивый рендер текста на `size()`/`read()`, источники — PMM/heap/тики/счётчики планировщика/`CompatState`/CPUID. `DirKind::TaskDir(tgid)` листает живые треды группы из `compat::thread_group_pids`, узел `task/<tid>` — это `pid_dir(tid)`. Kernel-only |
 | `procfs_format.rs` | Чистое (`core`+`alloc`) форматирование текстов procfs (включая `/proc/version`, `/proc/filesystems`, `/proc/loadavg`, `/proc/sys/kernel/*`, `fdinfo` и `limits`), таблица путей и inode'ов (`pid_task_dir_ino`) — включается в host-tests (свойства `procfs_*`) |
 | `elf.rs` | Эффектный загрузчик ELF64: `ElfLoader::load` (нативный `ET_EXEC`), `ElfLoader::load_linux` (`ET_EXEC`, static-PIE `ET_DYN` и glibc-dynamic образы — `PT_INTERP` подшивается отдельно через `map_interpreter`), `ElfLoader::map_interpreter`; `ElfProcess` |
@@ -32,12 +32,19 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 
 - `VfsResult<T>`, `VfsError::{NotFound, NotSupported, InvalidArgument, IoError, AlreadyExists}`.
 - `FsStat { block_size, blocks_total, blocks_free, inodes_total, inodes_free }` — для `statfs`/`fstatfs`.
+  `fs_stat() == None` означает «ФС не ведёт учёта ёмкости» (псевдо-ФС `/dev`,
+  `/proc`, ramfs `/tmp`): слой Linux-compat отвечает на `statfs` для таких узлов
+  `f_type = RAMFS_MAGIC` и нулевыми блоками, а **не** счётчиками кадров PMM —
+  иначе RAM выдавалась бы за ёмкость диска (`fastfetch` печатал `Disk (/)` равным
+  объёму памяти). Реальную ёмкость отдаёт ext2 через `Some(FsStat)`; гостевой `/`
+  резолвится в его корень.
 - `trait VfsNode: Send + Sync` — обязательные только `name`/`is_directory`; дефолты:
   `read/write/truncate/readdir/create_dir/create_file/remove/create_symlink/link` →
   `Err(NotSupported)`, `lookup` → `Err(NotFound)`, `fs_stat` → `None`, `size`/`fs_ino` → `0`,
   `is_symlink` → `false`, `read_link` → `None`, `nlink` → `1`, `sync` → no-op.
   Desktop-устройства добавляют `fb_info()`/`is_fbdev()`/`is_evdev()`/`shared_page()`/
-  `is_memfd()`/`is_vtconsole()`/`vtconsole_info()`/`vtconsole_page()`/`is_vtinput()`
+  `is_memfd()`/`is_vtconsole()`/`vtconsole_info()`/`vtconsole_page()`/`is_vtinput()`/
+  `is_vtfb1()`/`vtfb_info()`/`vtfb_page()`/`is_vtinput1()`
   (все с дефолтами `None`/`false`; `MountNode` форвардит).
 - `init()`, `mount_at(path, node)`, `lookup_path(path)` (одношаговый, **не** следует за ссылкой),
   `lookup_path_walk(path, follow_final)` (обход с переходом по ссылкам → `link_walk::WalkError`)
@@ -147,7 +154,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   дерево и тексты — in-QEMU рутинами `procfs::tree, rendered files and ENOENT matrix` и
   `procfs::fdinfo and limits (slice 5)` в `src/test.rs`.
 
-### Симлинки и обход путей (контракт `EXT2-LINKS.md` §4/§7)
+### Симлинки и обход путей (контракт `docs/EXT2-LINKS.md` §4/§7)
 - Трейт расширен аддитивно: `is_symlink()`, `read_link() -> Option<String>`, `nlink()`,
   `create_symlink(name, target)`, `link(name, target_node)`; `MountNode` форвардит их
   (`nlink` — чтобы `stat("/mnt")` показывал `i_links_count` корня ext2).

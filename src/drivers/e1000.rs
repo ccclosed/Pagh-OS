@@ -1,34 +1,5 @@
 //! Драйвер NIC Intel 8254x (e1000) — QEMU `-device e1000`.
-//!
-//! Это собственный драйвер NIC ядра: полностью заменяет `virtio-net` и не требует
-//! внешнего крейта. Работает на реальном Intel PRO/1000, QEMU, VirtualBox и VMware.
-//! Устройство ведётся в POLLING-режиме из сетевого потока (`net::poll`) — IRQ-
-//! обработчик не регистрируется, что держит весь стек вне контекста прерываний
 //! (дисциплина локинга, на которую опирается остальной сетевой код: каждая точка
-//! входа выполняется в thread-контексте).
-//!
-//! ## Модель железа
-//!
-//! * BAR 0 (MMIO, 128 KiB) держит файл регистров. Каждый доступ — volatile u32
-//!   чтение/запись по фиксированному смещению.
-//! * MAC-адрес живёт в подключённой EEPROM; читается пословно через регистр EERD.
-//! * TX и RX — descriptor ring'и в физически непрерывной памяти:
-//!   * legacy TX descriptor: 16 байт {addr, len, cso, cmd, status, css, special}
-//!   * legacy RX descriptor: та же 16-байтовая форма {addr, len, checksum, status,
-//!     errors, special}
-//!
-//!   NIC DMA'ит кадры в/из per-descriptor data-буферов, которые драйвер тоже
-//!   аллоцирует из физически непрерывных кадров PMM.
-//! * Polling RX: у принятого дескриптора выставлен STATUS.DD; после потребления мы
-//!   сбрасываем DD и возвращаем буфер, продвигая RDT.
-//! * Polling TX: CMD.RS просит NIC выставить STATUS.DD, когда кадр ушёл;
-//!   дескриптор можно переиспользовать, только увидев его DD.
-//!
-//! ## Дисциплина памяти
-//!
-//! Вся DMA-память берётся из `pmm::alloc_frames_contiguous` и доступна через окно
-//! HHDM (`vmm::phys_to_virt`). Descriptor ring'и и оба пула буферов аллоцируются
-//! один раз при attach и никогда не освобождаются, пока работает ядро (устройство
 //! владеет ими всю жизнь). На путях send/receive heap-аллокаций нет.
 
 use crate::drivers::pci::{PciDevice, VENDOR_INTEL};
@@ -97,12 +68,10 @@ const TXD_STATUS_DD: u8 = 1 << 0; // descriptor done
 /// Descriptors per ring. Both rings share this depth.
 const DESC_COUNT: usize = 64;
 /// Per-descriptor data buffer size. Must be >= max frame (1514 + VLAN slack);
-/// 2048 matches RCTL BSIZE=2048 so one RX descriptor always holds one frame.
 const BUF_SIZE: usize = 2048;
 /// Ring bytes (TDLEN/RDLEN take BYTES).
 const RING_BYTES: usize = DESC_COUNT * core::mem::size_of::<Desc>();
 /// Frames per ring allocation (both 16-byte descriptor rings fit in one page,
-/// but request them separately for clarity).
 const RING_FRAMES: usize = RING_BYTES.div_ceil(4096);
 /// Buffer-pool pages: 64 buffers x 2048 bytes = 128 KiB = 32 pages.
 const POOL_FRAMES: usize = (DESC_COUNT * BUF_SIZE).div_ceil(4096);
@@ -112,17 +81,12 @@ const RESET_SPINS: u32 = 1_000_000;
 const LINK_SPINS: u32 = 5_000_000;
 
 /// Set after the first oversized-TX-frame warning, so a caller pushing huge
-/// buffers in a loop does not flood the console.
 static OVERSIZED_WARNED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 // ─── Descriptors ─────────────────────────────────────────────────────────────
 
 /// Legacy transmit/receive descriptor (16 bytes). The trailing halfwords mean
-/// different things per direction:
-///   TX: [length][cso|cmd][status|css][special]
-///   RX: [length][checksum ][status|errs][special]
-/// i.e. the DD status byte sits at offset 12 in BOTH directions.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Desc {
@@ -131,7 +95,6 @@ struct Desc {
     /// RX: full 16-bit checksum. TX: low byte cso, high byte cmd.
     meta0: u16,
     /// Both directions: low byte = status (DD lives here).
-    /// TX high byte: css. RX high byte: errors.
     meta1: u16,
     special: u16,
 }
@@ -226,7 +189,6 @@ impl E1000 {
     }
 
     /// Read the 48-bit MAC from EEPROM words 0..=2. Falls back to a fixed local
-    /// address when the EEPROM is unreadable (should not happen under QEMU).
     fn read_mac(&self) -> [u8; 6] {
         let mut mac = [0u8; 6];
         let mut ok = true;
@@ -376,7 +338,6 @@ impl E1000 {
     }
 
     /// Reclaim completed TX descriptors (STATUS.DD), returning their buffer
-    /// slots to the pool. Called opportunistically from [`send_frame`].
     fn reclaim_tx(&mut self) {
         while self.tx_free < DESC_COUNT {
             let done = self.tx_ring[self.tx_head].status_byte() & TXD_STATUS_DD != 0;
@@ -390,8 +351,6 @@ impl E1000 {
     }
 
     /// Send one Ethernet frame. Returns the number of bytes queued to the NIC
-    /// (frame length on success), or 0 when the TX ring is momentarily full or
-    /// the frame is too large for a single TX buffer (dropped, not truncated).
     pub fn send_frame(&mut self, data: &[u8]) -> usize {
         self.reclaim_tx();
         if self.tx_free == 0 {
@@ -400,9 +359,6 @@ impl E1000 {
         let max = BUF_SIZE - 4;
         if data.len() > max {
             // A frame larger than one DMA buffer cannot be split across
-            // descriptors here; silently truncating it sent a corrupt packet
-            // whose length lied to the receiver. Normal Ethernet frames are
-            // at most 1514 bytes, so drop this one and say so (once).
             if !OVERSIZED_WARNED.swap(true, core::sync::atomic::Ordering::AcqRel) {
                 warn!(
                     "e1000: dropped {}-byte TX frame (max {}); oversized frames are not splittable",
@@ -437,7 +393,6 @@ impl E1000 {
     }
 
     /// Try to receive one frame into `dst`. Returns `Some(n)` with the copied
-    /// length, or `None` when no completed descriptor is pending.
     pub fn recv_frame(&mut self, dst: &mut [u8]) -> Option<usize> {
         let idx = self.rx_head;
         if self.rx_ring[idx].status_byte() & RXD_STATUS_DD == 0 {
@@ -454,7 +409,6 @@ impl E1000 {
         }
 
         // Return the buffer to the NIC: clear DD/length, advance head, publish
-        // the new tail.
         d.length = BUF_SIZE as u16;
         d.clear_status_dd();
 
@@ -485,7 +439,6 @@ fn is_e1000(dev: &PciDevice) -> bool {
 }
 
 /// Read BAR 0 (offset 0x10) and return its physical MMIO base. Only memory-
-/// mapped 32-bit BARs are supported (that is what QEMU programs).
 fn bar0_mmio_base(addr: crate::drivers::pci::PciAddress) -> Result<u64, ()> {
     let raw = crate::drivers::pci::config_read_u32(addr, 0x10);
     if raw & 0x1 != 0 {
@@ -496,12 +449,6 @@ fn bar0_mmio_base(addr: crate::drivers::pci::PciAddress) -> Result<u64, ()> {
 }
 
 /// Find an e1000 device among `devices` (from `pci::enumerate()`), map its
-/// MMIO registers, initialise the rings, and park the device handle in the
-/// module-global slot. Returns the NIC's MAC address.
-///
-/// Errors (`Err(())`) mean "no usable e1000 present / init failed"; callers log
-/// and continue booting without networking (same policy as the old virtio-net
-/// attach path, R17.3).
 pub fn attach(devices: &[PciDevice]) -> Result<[u8; 6], ()> {
     let already = E1000_DEV.lock().is_some();
     if already {
@@ -529,8 +476,6 @@ pub fn attach(devices: &[PciDevice]) -> Result<[u8; 6], ()> {
     })? as usize;
 
     // Build the driver object. Ring/pool allocation happens in init_rings; the
-    // initial ring slices are empty over an aligned dangling pointer (never
-    // dereferenced before init_rings replaces them).
     let dangling = core::ptr::NonNull::dangling().as_ptr();
     let mut nic = E1000 {
         mmio_base: mmio_virt,
@@ -571,7 +516,6 @@ pub fn attach(devices: &[PciDevice]) -> Result<[u8; 6], ()> {
 }
 
 /// Send one raw Ethernet frame through the e1000. Returns bytes enqueued
-/// (0 = TX ring full or no device).
 pub fn send(data: &[u8]) -> usize {
     let mut guard = E1000_DEV.lock();
     match guard.as_mut() {
@@ -581,7 +525,6 @@ pub fn send(data: &[u8]) -> usize {
 }
 
 /// Receive one raw Ethernet frame into `dst`. Returns `Some(bytes_copied)`
-/// or `None` when nothing is pending (or no device is attached).
 pub fn recv(dst: &mut [u8]) -> Option<usize> {
     let mut guard = E1000_DEV.lock();
     guard.as_mut()?.recv_frame(dst)
@@ -601,9 +544,6 @@ pub fn is_attached() -> bool {
 }
 
 /// Состояние линка подключённой карты (`STATUS.LU`); нет карты — `false`.
-///
-/// Модульная обёртка над [`E1000::link_up`]: `net::link::running` и ioctl
-/// спрашивают «линк поднят?» у канала, не имея доступа к экземпляру драйвера.
 pub fn link_up() -> bool {
     let guard = E1000_DEV.lock();
     guard.as_ref().map(|nic| nic.link_up()).unwrap_or(false)

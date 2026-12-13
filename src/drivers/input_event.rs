@@ -1,14 +1,4 @@
 //! Чистый кодек evdev-совместимого ввода: `struct input_event`, PS/2 set-1
-//! скан-коды → Linux keycodes и раскладка относительного указателя.
-//!
-//! Модуль `core`-only, поэтому host-tests включают его через `#[path]` и
-//! проверяют ту же таблицу/кодирование, что компилирует ядро. Очередь событий и
-//! привязка к железу живут в [`super::evdev`]: здесь нет ни спинлоков, ни
-//! `crate::`, только байты ABI.
-//!
-//! Формат события — Linux x86_64 `struct input_event` (24 байта):
-//! `struct timeval { i64 tv_sec; i64 tv_usec; }`, затем `u16 type`, `u16 code`,
-//! `i32 value`. Проверено `gcc -offsetof(linux/input.h)`: 0/8/16/18/20.
 
 /// `EV_SYN` — разделитель пакета событий.
 pub const EV_SYN: u16 = 0x00;
@@ -58,25 +48,12 @@ pub fn encode_input_event(sec: u64, usec: u64, ev: Event) -> [u8; INPUT_EVENT_SI
 }
 
 /// Linux keycode для PS/2 set-1 скан-кода (без бита release).
-///
-/// Обычный блок set-1 совпадает с keycodes Linux (`0x1E` — `KEY_A`, `0x02` —
-/// `KEY_1`, `0x3B` — `KEY_F1`), поэтому общая таблица не нужна. Отдельно
-/// переводятся только extended-клавиши (`E0`), где номера расходятся: правый
-/// Ctrl — 97, а не 29; стрелки — 103..109, а не 72..80; `E0 1C` — `KEY_KPENTER`
-/// (96), а не обычный Enter.
-///
-/// Возвращает `None` для префиксов/служебных байтов, которые не являются
-/// keycode (fake shift от PrintScreen, Pause-последовательность, ACK `0xFA`):
-/// они не должны превращаться в выдуманное нажатие.
 pub fn set1_keycode(extended: bool, code: u8) -> Option<u16> {
     if code == 0 {
         return None; // buffer overrun
     }
     if !extended {
         // Set-1 не любое число: 0xFA — ACK, 0x00 — overrun, а «коды» вроде
-        // 0x7A/0x59 не являются клавишами и не должны становиться keycode.
-        // Диапазоны ниже — реальные клавиши set-1 (Esc..F10, NumLock,
-        // ScrollLock, цифровой блок, 102nd и F11/F12).
         let valid = (0x01..=0x44).contains(&code)
             || code == 0x45
             || code == 0x46
@@ -109,7 +86,6 @@ pub fn set1_keycode(extended: bool, code: u8) -> Option<u16> {
 }
 
 /// Государственный автомат потока set-1: собирает `E0`/`E1`-префиксы и
-/// превращает make/break-коды в [`Event`] `EV_KEY`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScancodeDecoder {
     extended: bool,
@@ -126,13 +102,11 @@ impl ScancodeDecoder {
     }
 
     /// Сбросить недособранное состояние (между переоткрытиями устройства или в
-    /// selftest, чтобы прошлый тест не оставил висящий `E0`).
     pub fn reset(&mut self) {
         *self = Self::new();
     }
 
     /// Скормить один байт PS/2 set-1. Возвращает событие `EV_KEY` для настоящей
-    /// клавиши; префиксы и служебные байты возвращают `None`.
     pub fn feed(&mut self, byte: u8) -> Option<Event> {
         if self.skip != 0 {
             self.skip -= 1;
@@ -145,7 +119,6 @@ impl ScancodeDecoder {
             }
             0xE1 => {
                 // Pause/Break: E1 1D 45 (make) и E1 9D C5 (break) — три байта
-                // на последовательность, ни один из них не keycode.
                 self.extended = false;
                 self.skip = 2;
                 return None;
@@ -240,7 +213,6 @@ mod tests {
     #[test]
     fn fake_shifts_and_service_bytes_are_not_keys() {
         // PrintScreen — E0 2A E0 37: fake shifts and the extended 0x37 are not
-        // keys themselves, so nothing may be emitted as a spurious keystroke.
         assert!(decode(&[0xE0, 0x2A, 0xE0, 0x37]).is_empty());
         // ACK / overrun / Pause sequence produce nothing.
         assert!(decode(&[0xFA, 0x00, 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5]).is_empty());

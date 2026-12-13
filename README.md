@@ -11,34 +11,38 @@
   <img alt="no_std" src="https://img.shields.io/badge/%23!%5Bno__std%5D-yes-informational.svg">
   <img alt="Bootloader: Limine" src="https://img.shields.io/badge/boot-Limine-purple.svg">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg">
-  <a href="https://github.com/ccclosed/Pagh-OS/releases/tag/2.18.12-demo"><img alt="Try it: bootable demo image" src="https://img.shields.io/badge/try%20it-bootable%20demo%20image-brightgreen.svg"></a>
+  <a href="https://github.com/ccclosed/Pagh-OS/releases/tag/2.24.0-demo"><img alt="Try it: bootable demo image" src="https://img.shields.io/badge/try%20it-bootable%20demo%20image-brightgreen.svg"></a>
 </p>
 
 <p align="center">
   <a href="docs/demo.mp4"><img src="docs/demo.gif" width="960" alt="pagh booting in QEMU: the shell, the paint app drawing a house, the nano+ editor and the settings panel with live themes"></a>
   <br>
-  <sub><i>24 с реальной загрузки QEMU/OVMF, записанные с framebuffer — boot, shell, paint, nano+, темы. <a href="docs/demo.mp4">MP4</a></i></sub>
+  <sub><i>24 с реальной загрузки QEMU/OVMF, записанные с framebuffer — boot, shell, paint, nano+, темы
+  (запись 2.18.12: консольный вариант A; desktop-вариант B — <a href="docs/desktop-b.md">docs/desktop-b.md</a>). <a href="docs/demo.mp4">MP4</a></i></sub>
 </p>
 
 <p align="center">
   <b>Попробовать одной командой — тулчейн Rust не нужен:</b><br>
   <code>tar xzf pagh-demo-x86_64.tar.gz &amp;&amp; cd pagh-demo-x86_64 &amp;&amp; ./run.sh</code><br>
-  <sub>скачайте загрузочный образ из <a href="https://github.com/ccclosed/Pagh-OS/releases/tag/2.18.12-demo">релиза demo bundle</a> · нужны <code>qemu-system-x86_64</code> + OVMF · <code>Ctrl+Alt+G</code> отпускает мышь, затем <code>quit</code></sub>
+  <sub>образ — из <a href="https://github.com/ccclosed/Pagh-OS/releases/tag/2.24.0-demo">demo-релиза 2.24.0</a>
+  (GitHub <b>Pre-release</b>: демо-канал нестабилен и Latest не занимает — Latest остаётся за stable <code>vX.Y.Z</code>) ·
+  внутри desktop-вариант B стартует сам · нужны <code>qemu-system-x86_64</code> + OVMF · <code>Ctrl+Alt+G</code> отпускает мышь, затем <code>quit</code></sub>
 </p>
 
 ### Что уже работает
 
 - **Загрузка:** Limine/UEFI → консоль framebuffer 1280×800 с цветным prompt'ом и статус-строкой.
 - **Shell:** редактирование строки, история, tab completion, прокрутка консоли (колесо мыши / PageUp / PageDown), `ls`/`ls -l`/`tree`/`chmod`/`chown`/`df`/`free`/`date`/`head`/`tail`/`wc`/`grep`/`ifconfig`/`ps`, файловые операции ext2, `selftest`.
-- **GUI-приложения:** управляемый мышью `paint` (инструменты фигур, 16-цветная палитра, размеры кисти, undo, сохранение в ext2), полноэкранный редактор `nano+` и `settings` с живыми цветовыми темами и обоями.
+- **GUI-приложения (вариант A, в ядре):** управляемый мышью `paint` (инструменты фигур, 16-цветная палитра, размеры кисти, undo, сохранение в ext2), полноэкранный редактор `nano+` и `settings` с живыми цветовыми темами и обоями.
+- **Desktop-вариант B:** ядро отдаёт примитивы, экран рисует userspace-композитор — `/dev/fb0` (takeover scanout-буфера + `FBIOGET_*SCREENINFO` + `mmap(MAP_SHARED)`), `/dev/input/event0` (24-байтные `input_event`), `memfd_create`/`ftruncate` + общий `MAP_SHARED`, `sendmsg`/`recvmsg` с `SCM_RIGHTS`. Приложения — `pagh-desktop` (композитор, панель, меню, damage-only коммит), `pagh-files` (файловый менеджер) и `pagh-terminal` (VT100-терминал) по протоколу PDP/1; живой кадр доказан E2E. Детали и честные границы — [`docs/desktop-b.md`](docs/desktop-b.md).
 - **Хранилище:** ext2-совместимая read/write файловая система с журналом write-ahead-log, на реальном virtio-blk или NVMe-диске (или RAM-диске с загрузочного носителя).
 - **Сеть:** стек TCP/IP поверх e1000 или USB-RNDIS (USB-тетеринг телефона): DHCP/ARP/TCP/UDP; `ifconfig` показывает живой lease, `/proc/net/dev` — живые байтовые/пакетные счётчики `eth0`, а `SIOCGIFADDR`/`SIOCGIFFLAGS`/`SIOCGIFHWADDR`/`SIOCGIFNETMASK`/`SIOCGIFMTU`/`SIOCGIFINDEX`/`SIOCGIFNAME`/`SIOCGIFCONF` на `AF_INET`-сокете отдают userspace те же адрес/маску/флаги/MAC из ядра.
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 пользовательские процессы, `SYSCALL`/`int 0x80`.
 
-*Не показано в демо выше (реализовано, но не задействовано в этой записи):* `apt`-подобный
-менеджер пакетов Debian по HTTPS/TLS с проверенными через OpenPGP метаданными, слой
-совместимости с Linux-x86_64-бинарниками и CPython 3.16, а также восстановление после
-краша ext2 WAL (`fscrash`). См. глубокие доки ниже.
+*Не показано в демо выше (реализовано, но не задействовано в этой записи):* `ppkg`-менеджер
+пакетов Debian по HTTPS/TLS с проверенными через OpenPGP метаданными, слой
+совместимости с Linux-x86_64-бинарниками и CPython 3.16, восстановление после
+краша ext2 WAL (`fscrash`), а также desktop-вариант B (пункт выше). См. глубокие доки ниже.
 
 **Сборка и запуск из исходников** (Rust nightly с `rust-src`, QEMU + OVMF; Limine
 скачивается автоматически):
@@ -50,6 +54,7 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 
 **Глубокие доки:** [Быстрый старт](#быстрый-старт) · [Вывод загрузки](#вывод-загрузки) ·
 [Команды shell](#команды-shell) · [Графика и paint](#графика-и-приложение-paint) ·
+[Desktop-вариант B](#desktop-вариант-b-экран-рисует-userspace) ·
 [Архитектура](#архитектура) · [Корректность и тесты](#свойства-корректности-и-тестирование) ·
 [Linux-бинарники и пакеты](#linux-бинарники-и-пакеты-debian) · [Модель безопасности](SECURITY.md) ·
 [Участие в проекте](CONTRIBUTING.md)
@@ -72,7 +77,7 @@ minimize/maximize/close и кнопкой на панели задач). Он т
 ELF-бинарники — статически слинкованные или динамически слинкованные против glibc (вплоть
 до CPython 3.16) —** в ring 3 через слой совместимости с Linux-сисколлами (`fork`/`clone` +
 потоки, `epoll`/`eventfd`, unix-сокеты и VT100-совместимый терминал с raw-mode `termios`),
-включает **`apt`-подобный менеджер пакетов**, который скачивает и ставит Debian-пакеты
+включает **`ppkg`** — `apt`-подобный менеджер пакетов, который скачивает и ставит Debian-пакеты
 `.deb` по имени через HTTP/HTTPS, и умеет **устанавливать базовый glibc + Python userland**
 на свой ext2-диск по запросу из shell (`ppkg update` + `ppkg install python3`) — сама
 загрузка никогда не останавливается, чтобы что-то спросить.
@@ -117,7 +122,7 @@ ELF-бинарники — статически слинкованные или 
 > цепочке, хотя их транспорт не аутентифицирован. Оставшиеся пробелы (распространение
 > отзыва, replay целой старой тройки на suite'ах без `Valid-Until`, команда `pkg` без
 > индекса) перечислены в `SECURITY.md`. Для fail-closed сборки используйте
-> `cargo build --no-default-features`. См. `HARDENING.md`.
+> `cargo build --no-default-features`. См. `docs/HARDENING.md`.
 
 ---
 
@@ -212,6 +217,17 @@ IDEMPOTENCY`, когда прогонов больше одного); экран
   консоли — Fira Code в ячейке 8×18, растеризованная офлайн в `assets/font8x18.bin`
   генератором `tools/gen_font.py` — ядро смешивает 8-битное покрытие на пиксель, поэтому
   края глифов антиалиасятся, а парсера TrueType оно не несёт.
+- **Диспетчер ввода `inputd`.** Производители ввода не доставляют события сами:
+  PS/2 IRQ1/IRQ12 кладут байт (USB-путь — переведённые скан-коды или готовый
+  пакет мыши) в кольцо kernel-потока `inputd`, а поток раз в тик дренирует его в
+  `/dev/input/event0`, shell-кольцо и сборщик `ps2_mouse`. Правило
+  дедупликации `vtinput` поэтому существует ровно в одном месте, а IRQ-контекст
+  больше не зовёт потребителей. Дренаж сериализован спинлоком (маскирует `IF`):
+  элемент доставляется один раз и в порядке поступления, переполнение кольца
+  (256) отвергает новый элемент и считается в `dropped`. Boot-меню работает до
+  потоков и с выключенными прерываниями, поэтому дренирует очередь синхронно
+  после `xhci::poll()`. `ps` показывает `[shell]`, `[inputd]`, `[netd]`, `[usb]`
+  и `[logd]`. Это один CPU и один диспетчер — SMP не заявляется.
 - **USB-ввод (xHCI + HID).** Встроенный драйвер xHCI без прерываний
   (`drivers/xhci.rs`) перечисляет устройства на корневых портах, а
   `drivers/usb_hid.rs` переводит их отчёты ровно в тот поток PS/2-сканкодов и
@@ -252,6 +268,22 @@ IDEMPOTENCY`, когда прогонов больше одного); экран
   Ограничения: хабы, hot-unplug и interrupt-IN уведомления RNDIS не
   обрабатываются; onboard Realtek RTL8125 не поддерживается — это отдельный
   драйвер, не e1000.
+- **USB-накопители (xHCI + BOT/SCSI).** `drivers/usb_msc.rs`, `usb_scsi.rs` и
+  `usb_msc_proto.rs` перечисляют Bulk-Only Transport (class 8/subclass 6/protocol
+  0x50) на том же xHCI-контроллере, читают `GET_MAX_LUN` и гоняют SCSI через BOT
+  (CBW 31 B / CSW 13 B, STALL→ClearFeature+Reset Endpoint, Reset Recovery,
+  30-секундное ожидание CSW). Флешка появляется как `usbN`, разделы GPT/MBR — как
+  `usbNpM` (тот же `drivers::partition`), а `/proc/partitions` и read-only
+  `/dev/block/<name>` дают диагностику. `/dev/uevent` v2 (144 B) отдаёт
+  `ADD/REMOVE/CHANGE/ERROR/MOUNTED/UNMOUNTED` с `mount[16]`/`uuid[16]`; root-
+  композитор монтирует pagh-том через `mount(2)` (nr 165)/`umount2(2)` (nr 166),
+  ядро само на hotplug не монтирует. Выдёргивание замечается по `PORTSC.CCS`,
+  канал помечается dead (I/O → `EIO`), clean `umount2` делает
+  `SYNCHRONIZE CACHE(10)` и только затем `safe_to_remove`. Ограничения Phase 1:
+  только 512-байтовый логический блок (4K — явный `unsupported_block`), только
+  LBA ≤ 32 бит (>2 TiB — `capacity_overflow`, без усечения), LUN>0 логируется и
+  не обслуживается, хабы/UAS/EHCI не поддерживаются, реальное железо не
+  проверялось (QEMU `usb-storage` проверен).
 - **Хранилище:** перечисление PCI, блочные устройства virtio-blk и NVMe, **поддержка
   разделов GPT/MBR** (каждый раздел становится отдельным блочным устройством, поэтому pagh
   может владеть одним разделом, а не всем диском) и ext2-совместимая read/write файловая
@@ -296,12 +328,13 @@ IDEMPOTENCY`, когда прогонов больше одного); экран
   `/proc/<pid>/{fd,fdinfo}/<n>` и per-thread представление `/proc/<pid>/task/<tid>/` (с
   `/proc/self/task`); `/proc/<pid>/fdinfo/<n>` сообщает реальные `pos`/`flags`/`mnt_id`/`ino`
   дескриптора.
-- **Пакеты:** `apt` по имени (`update`/`install`/`show`/`list`/`setmirror`), который
+- **Пакеты:** `ppkg` по имени (`update`/`install`/`show`/`list`/`setmirror`; внутренние модули
+  остались `pkg::apt*`, команда `apt` удалена), который
   скачивает Debian-индекс `Packages` по HTTP/HTTPS, потоково разжимает gzip/xz/zstd в
   компактный in-RAM arena-индекс, разрешает зависимости и ставит `.deb` на ext2 `/mnt`
   (tar-симлинки/hardlink'и создаются настоящими ссылками на ext2).
 - **Провижининг:** идемпотентный first-boot flow засеивает `/mnt`; userland glibc + CPython
-  ставится через `apt` (fallback декодирования индекса gz→xz, честная диагностика
+  ставится через `ppkg` (fallback декодирования индекса gz→xz, честная диагностика
   декодирования, прогресс на serial) по запросу из shell (`ppkg update` + `ppkg install
   python3`). Загрузка больше не останавливается, чтобы спросить: консольный вопрос без
   таймаута — не то, что загрузка может себе позволить.
@@ -381,17 +414,17 @@ python3` (≈50 MB загрузки, прогресс на serial). Удалит
 Кроссплатформенные Python-эквиваленты по-прежнему доступны через `tools/build.py` и
 `Makefile`.
 
-#### Windows
+#### Windows и кроссплатформенно
 
-Скрипт `run.cmd` проводит весь конвейер:
+`tools/build.py` проводит весь конвейер (на Linux его оборачивают `run.sh`/`build.sh`):
 
-```bat
-run.cmd build           :: cargo build + link PAGH.elf only
-run.cmd run             :: build + link + boot in QEMU (default)
-run.cmd run release     :: release build
+```sh
+python tools/build.py build            # cargo build + link PAGH.elf only
+python tools/build.py run              # build + link + boot in QEMU (default)
+python tools/build.py run --release    # release build
 ```
 
-`run.cmd`:
+`build.py`:
 1. запускает `cargo build`, получая статическую библиотеку `libpagh.a`,
 2. линкует её в `PAGH.elf` через `rust-lld` по `linker.ld`,
 3. застейдживает `iso_root/` (ядро + `BOOTX64.EFI` + сгенерированный `limine.conf`),
@@ -455,10 +488,44 @@ soft-float и никогда не трогает векторные регист
 исполняемый в ring 3 через сисколл `SYS_WRITE`. DHCP-lease асинхронно получает поток
 сетевого poll'а после включения прерываний, поэтому он появляется после prompt'а. На
 свежем диске загрузка только засеивает скелет файлов (release-метаданные, `/etc`, пример);
-userland glibc + `python3` ставится по запросу из shell командами `ppkg update` + `apt
+userland glibc + `python3` ставится по запросу из shell командами `ppkg update` + `ppkg
 install python3` (прогресс на serial; зеркало лога во framebuffer приостанавливается).
 Prompt показывает текущий рабочий каталог и рендерится в цвете на framebuffer (serial
 остаётся простым текстом).
+
+### Идентификация ОС: `Pagh-OS`, а не Linux-дистрибутив
+
+Pagh — самостоятельная ОС с Linux-совместимым syscall ABI. Каноническое имя ОС —
+`Pagh-OS` (`ID=pagh`); версия — `CARGO_PKG_VERSION`. `provision.rs` создаёт
+стандартный `/etc/os-release` на первом boot'е, досоздаёт его на уже
+провижиненном диске и обновляет `VERSION`, если ядро обновилось (файл с чужой
+идентичностью не трогается):
+
+```text
+NAME="Pagh-OS"
+ID=pagh
+VERSION="2.25.0"
+VERSION_ID="2.25.0"
+PRETTY_NAME="Pagh-OS 2.25.0"
+ARCH=x86_64
+```
+
+Поэтому os-release-совместимые инструменты видят правильное имя; например,
+`lxrun /mnt/usr/bin/fastfetch` печатает строку `OS: Pagh-OS 2.25.0 x86_64`.
+Системная конфигурация `/etc/fastfetch/config.jsonc` (её засеивает
+`provision.rs` вместе с ASCII-логотипом `/etc/fastfetch/pagh-logo.txt`) заменяет
+пингвина на figlet-логотип `PAGH` и оформляет строку `Kernel` как
+`Pagh-OS 6.1.0-pagh`; `Disk (/)` показывает реальную ёмкость
+ext2, а не объём RAM. `/proc/sys/kernel/ostype` отвечает `Pagh`,
+`/proc/sys/kernel/osrelease` и `/proc/version` несут настоящую версию.
+
+`uname(2).sysname` при этом остаётся `Linux` — это **UTS-идентификатор
+Linux-совместимости**, а не имя ОС: его опрашивают Linux-бинарники, `configure` и
+`config.guess`, и смена на `Pagh` сломала бы совместимость, ради которой слой
+`arch/x86_64/linux/` существует. Поэтому `uname -s` — не способ узнать имя ОС;
+используйте `cat /etc/os-release` или `cat /proc/sys/kernel/ostype`. Полная
+модель, диагноз старого `linux-pagh` (это была строка `Kernel: Linux 6.1.0-pagh`,
+а не имя ОС) и ограничения — [`docs/os-identity.md`](docs/os-identity.md).
 
 ### Прокрутка консоли
 
@@ -488,7 +555,7 @@ Prompt показывает текущий рабочий каталог и ре
 | `date`               | Показать настенные часы RTC в UTC (ISO-дата, время, Unix-секунды) |
 | `pwd`                | Напечатать текущий рабочий каталог                              |
 | `cd [path]`          | Сменить каталог (относительный или абсолютный; без аргумента → `/`) |
-| `ls [-l] [path]`     | Листинг каталога; `-l` добавляет mode, links, owner/group и размер |
+| `ls [-l] [-a] [path]` | Листинг каталога; `-l` добавляет mode, links, owner/group и размер; `-a` принимается (все записи и так перечисляются) |
 | `tree [-L N] [path]` | Рекурсивный листинг с ограничением глубины (по умолчанию 4) и счётчиками в конце |
 | `cat path`           | Напечатать содержимое файла                                     |
 | `head [-n N] path`   | Напечатать первые N строк файла (по умолчанию 10)               |
@@ -507,7 +574,7 @@ Prompt показывает текущий рабочий каталог и ре
 | `sync`               | Сбросить смонтированную файловую систему                        |
 | `fscrash`            | Демо replay журнала + персистентность (запись → remount → проверка) |
 | `sleep <seconds>`    | Спать N секунд                                                  |
-| `nano <path>`        | Полноэкранный редактор: undo/redo, поиск/замена, goto, клипборд  |
+| `nano [path]`        | Полноэкранный редактор: undo/redo, поиск/замена, goto, клипборд; `nano --settings …` — настройки |
 | `rust <path> [...]`  | Запустить статический Linux ELF (например, нативный Rust musl-бинарник) через Linux-слой |
 | `rustc <file.rs>`    | Запустить установленный `/mnt/usr/bin/rustc` через Linux-слой (встроенный mini-Rust удалён) |
 | `cargo …`            | Запустить установленный `/mnt/usr/bin/cargo` через Linux-слой  |
@@ -519,20 +586,21 @@ Prompt показывает текущий рабочий каталог и ре
 | `pci`                | Список перечисленных PCI-устройств (virtio помечены)            |
 | `usb`                | Состояние xHCI-контроллера и статус каждого порта (диагностика) |
 | `disk [list\|setup\|mount <n>\|format <n> [--force]\|cancel]` | Список блочных устройств; форматировать одно как ext2 и смонтировать в `/mnt` |
+| `mount` / `umount`   | Shell-команды нет. `mount(2)` nr 165 / `umount2(2)` nr 166 ядро поддерживает для pagh-ext2 USB-томов (`usb0p1` → `/usb0p1`); вызывает root-композитор, а не shell |
 | `ifconfig`           | Показать сетевой интерфейс (IP, gateway, MAC)                   |
 | `ping <ip>`          | Отправить один ICMP echo и напечатать RTT                       |
-| `df [-h]`            | Смонтированные файловые системы: blocks/size, used, available, use%, mount point |
+| `df [-h\|-H]`        | Смонтированные файловые системы: blocks/size, used, available, use%, mount point; `-h` — двоичные единицы, `-H` — десятичные (SI) |
 | `free [-h]`          | RAM и куча ядра: total/used/free в KiB, `-h` — человеческие единицы |
-| `ps`                 | Процессы: PID, PPID, STAT, COMMAND — compat-процессы из `/proc/<pid>/*`, потоки ядра как `[shell]`/`[net]`/`[usb]` |
-| `id [user]`          | Показать uid/gid/groups сессионной идентичности или пользователя из `/etc/passwd` |
-| `groups [user]`      | Имена групп сессии или пользователя из `/etc/group`             |
+| `ps [-e] [-f]`       | Процессы: PID, PPID, STAT, COMMAND — compat-процессы из `/proc/<pid>/*`, потоки ядра в скобках: `[shell]`/`[inputd]`/`[netd]`/`[usb]`/`[logd]`; `-f` добавляет UID и полную командную строку |
+| `id [-u\|-g\|-G] [-n] [user]` | Показать uid/gid/groups сессионной идентичности или пользователя из `/etc/passwd`; `-u`/`-g`/`-G` выбирают поле, `-n` — имена вместо чисел |
+| `groups [--] [user]` | Имена групп сессии или пользователя из `/etc/group`             |
 | `su [-p] [user]`     | Сменить сессионную идентичность: из root-сессии пароль не нужен, из не-root — пароль цели (`lxrun` запускает программы от неё) |
 | `login [-p] <user>`  | Аутентифицировать и сменить сессионную идентичность; цель обязательна |
 | `passwd [user]`      | Задать пароль в `/etc/shadow` без эха (root может менять любую запись) |
 | `whoami`             | Имя пользователя по effective uid сессии                    |
 | `nc <ip> <port> [text]` | Открыть TCP-соединение и отправить строку                    |
 | `jobs` / `fg` / `bg` | Таблица jobs shell; возобновить последнюю остановленную job на переднем/фоновом плане |
-| `lxrun <path> […]`   | Загрузить и запустить Linux x86_64 ELF (статический или glibc) в ring 3 |
+| `lxrun [path\|program] […]` | Загрузить и запустить Linux x86_64 ELF (статический или glibc) в ring 3; голое имя без `/` ищется по PATH (`/mnt/usr/bin:/usr/bin:/bin`) |
 | `pkg <host> <path> [port]` | Скачать `.deb` по HTTP(S) и установить в /mnt            |
 | `ppkg <subcmd> …`     | Менеджер пакетов: `update`/`install`/`show`/`list`/`setmirror`  |
 | `warn <on\|off>`     | Показывать/скрывать строки `[WARN]` ядра на экране (serial логирует всегда) |
@@ -542,9 +610,14 @@ Prompt показывает текущий рабочий каталог и ре
 
 **Редактирование строки и UX.** Shell поддерживает перемещаемую каретку (Left/Right/Home/End),
 вставку/Backspace/Delete в середине строки, историю команд (Up/Down) и Tab completion для имён
-команд и VFS-путей. Неизвестные команды получают подсказку ближайшего совпадения «did you
-mean …?». Пути резолвятся относительно текущего рабочего каталога (поддерживаются `.`/`..`),
-а prompt/ошибки/успех кодируются цветом на framebuffer.
+команд и VFS-путей. Если набранное имя — не встроенная команда и не содержит `/`, shell
+сам ищет его по `PATH` тем же поиском, что `lxrun` (execvp-семантика), и запускает найденный
+Linux ELF: `fastfetch` работает без префикса `lxrun`. Встроенные команды (`nano`, `id`, `df`,
+`ps`, `rust`, …) имеют приоритет и не затеняются; для ненайденного имени печатается
+`command not found in PATH` **со списком каталогов**, где искали, — другого бинаря молча не
+запускается. Неизвестные команды дополнительно получают подсказку ближайшего совпадения
+«did you mean …?». Пути резолвятся относительно текущего рабочего каталога (поддерживаются
+`.`/`..`), а prompt/ошибки/успех кодируются цветом на framebuffer.
 
 > Замечание о консоли: framebuffer-консоль поддерживает только деструктивный backspace и
 > не имеет недеструктивного позиционирования курсора, поэтому при редактировании в
@@ -573,6 +646,47 @@ mean …?». Пути резолвятся относительно текуще
   clear (`x`), maximize (`m`) и сохранение/загрузка canvas в `/mnt/paint.img` (`s`/`g`)
   через ext2 FS.
 - **Выход:** кнопка close, `Esc` или `q` возвращает в shell.
+
+### Desktop-вариант B: экран рисует userspace
+
+Второй, и на `dev` основной, вариант — ядро-примитивы под **свой** композитор. Kernel-консоль
+остаётся (вариант A), но `pagh-desktop` забирает экран и рисует кадры сам:
+
+```sh
+# обычный носитель несёт /mnt/etc/autorun с настоящими целями запуска
+lxrun /mnt/pd --backend fbdev --input evdev \
+  --launch-target files=/mnt/pagh-files|--socket|{socket} \
+  --launch-target terminal=/mnt/pagh-terminal|--socket|{socket} --autostart files
+```
+
+- **Экран.** `/dev/fb0` — Limine scanout: первый `open`/`mmap(MAP_SHARED)` останавливает
+  kernel-консольный flush (takeover; serial-логи идут), `FBIOGET_VSCREENINFO` (0x4600)/
+  `FBIOGET_FSCREENINFO` (0x4602) отдают `fb_var/fix_screeninfo`, fb-листья помечены MMIO-битом
+  и никогда не возвращаются в PMM. **Ввод** — `/dev/input/event0`: evdev-подобный поток
+  24-байтных `input_event` из PS/2 и USB HID (blocking/`O_NONBLOCK`/`poll`/`select`).
+- **Кадры между процессами.** `memfd_create` + `ftruncate` (76/77) + `mmap(MAP_SHARED)` дают
+  общие физические страницы (не COW), `sendmsg`/`recvmsg` (46/47) несут `SCM_RIGHTS`, поэтому
+  клиент передаёт композитору свой `memfd`, а по сокету идут только damage-прямоугольники.
+- **Терминал — kernel-сессия (stage 1).** `/dev/vtfb1` + `/dev/vtinput1` — offscreen-экран и
+  ввод **второй** kernel-shell сессии (тот же REPL, реестр команд, редактор, scrollback,
+  `nano+`, `paint`), плюс `/dev/vtconsole0` + `/dev/vtinput` — общая поверхность boot-VT.
+  Привязка окна к сессии по умолчанию (`feat/terminal-kernel-client`) ещё в открытом PR;
+  до неё окно запускает собственный shell-потомок через pipe'ы. Контракт и границы —
+  [`docs/terminal-session.md`](docs/terminal-session.md).
+- **Двойной клик** синтезирует клиент (`pagh-ui`): второй press левой кнопки ≤400 мс и ≤4 px —
+  `Click::Double`; протокол PDP/1 о двойном клике не знает.
+- **Files** подписывает устройства по роли: «Системный диск (/)», «Диск данных (/mnt)».
+- **Производительность кадра.** Тень окна — предкомпонованное кольцо (`shadow_cache`), у Files
+  widget-damage поверх статического слоя (`copy_rect`) вместо хэширования всего холста, код
+  рендера терминала/Files собирается `opt-level=3`, заливки — построчно (`row-store`). Замеры и
+  их дата — в [`rust-apps/pagh-desktop/README.md`](rust-apps/pagh-desktop/README.md).
+- **CPU-OpenGL subset.** `rust-apps/tinygl` вендорит TinyGL 0.4.1 (MIT) и оборачивает его
+  безопасным FFI: PR1 — build-probe с эталонным пиксельным дайджестом, PR2 — FFI-core
+  (матрицы, примитивы, depth/cull, `ZB_resize`). Это **headless**-библиотека: desktop-демо и
+  GL-клиента композитора пока нет (см. `rust-apps/tinygl/README.md`).
+- **Чего ещё нет** (не заявляется): PTY/full job control и per-window `^Z`/`fg`/`bg`, USB mass
+  storage (stage S1 и UX-спека — в работе), DMA-BUF/GPU/Wayland, EV_ABS/touch, fb modeset,
+  SMP. Приёмка живого пути — `python3 tools/e2e.py desktop`.
 
 ### Проверка сети с хоста
 
@@ -649,9 +763,23 @@ ppkg update
 ppkg install busybox-static
 lxrun /mnt/bin/busybox
 
+# the same binary by bare name: bash-style PATH lookup, no lxrun prefix needed
+busybox ls /mnt
+
 # CPython 3.16 (installed from the shell with `ppkg install python3`)
 python
 ```
+
+- **PATH и Fallback.** `lxrun` ищет по `PATH`, только когда в имени программы нет `/`:
+  база — `/mnt/usr/bin:/usr/bin:/bin` (по умолчанию) плюс непустые компоненты `PATH` из
+  окружения, в котором `lxrun` запускает ребёнка. `/usr/bin` и `/bin` в этой ОС — каталоги
+  Debian-диска под `/mnt`, поэтому поиск пробует и `/mnt`-вариант — тот же fallback, что у
+  полного пути (`/usr/bin/foo` исполняется из `/mnt/usr/bin/foo`). Программа, набранная
+  голым именем (`fastfetch`), ищется тем же путём самим shell: встроенные команды
+  (`nano`, `id`, `df`, `ps`, `rust`, …) имеют приоритет, а на ненайденное имя печатается
+  `command not found in PATH` со списком каталогов — молчаливого запуска «похожего»
+  бинаря нет. Относительный/абсолютный путь (`./fastfetch`, `/mnt/bin/x`) по-прежнему
+  означает путь: PATH-поиск к нему не применяется.
 
 - **Статические и динамические.** Работают и статически слинкованные бинарники, и
   glibc-dynamic: загрузчик мапит ELF-интерпретатор (`ld-linux-x86-64.so.2`) из `/mnt` (с
@@ -668,12 +796,16 @@ python
   возобновляется по `SIGCONT`; `wait4` сообщает `WUNTRACED` и `WCONTINUED`, а `SIGCHLD`
   ставится в очередь на exit/stop/continue ребёнка), и фатальный `tgkill`/`kill` без
   обработчика всё равно чисто завершает процесс (glibc `abort()` → exit 134).
-  Консоль — настоящий управляющий терминал: kernel-side foreground process group
-  (`tcgetpgrp`/`tcsetpgrp` через `TIOCGPGRP`/`TIOCSPGRP`), который `lxrun` передаёт
-  ребёнку и восстанавливает для shell на выходе; `SIGTTIN`, когда фоновая job читает
-  терминал, и `SIGTTOU`, когда она пишет при выставленном `TOSTOP` (pagh по умолчанию
-  включает `TOSTOP`; `tcsetattr` его снимает); `^Z` останавливает всю foreground-группу
-  терминала, а не только последний pid. Shell держит таблицу jobs (`jobs`/`fg`/`bg`).
+  Консоль — настоящий управляющий терминал, и терминал этот **свой у каждой консольной
+  сессии**: boot-консоль и каждое окно desktop'а имеют отдельную foreground process group
+  (`tcgetpgrp`/`tcsetpgrp` через `TIOCGPGRP`/`TIOCSPGRP`), которую `lxrun`/`fg` передают
+  ребёнку и восстанавливают для shell на выходе; `SIGTTIN`, когда фоновая job читает
+  терминал, и `SIGTTOU`, когда она пишет при выставленном `TOSTOP` (`TOSTOP` по умолчанию
+  выключен, как в Linux, — включённый по умолчанию останавливал фоновый композитор
+  desktop'а; `tcsetattr` его ставит); `^C`/`^Z` доставляются foreground-группе ЭТОЙ
+  сессии, а не одному последнему pid. У каждой сессии свои `TIOCGWINSZ`/`TIOCSWINSZ` и
+  `SIGWINCH` при resize окна. Shell держит таблицу jobs (`jobs`/`fg`/`bg`) — тоже на
+  сессию.
   Пока нет: сессий/`getsid`, `tcsetattr` из фоновой группы не генерирует `SIGTTOU`, а
   `kill(-pgid)` ставит одну копию лидеру группы, а не по одной на thread group (пути
   stop/continue терминала и shell используют broadcast на thread group).
@@ -712,7 +844,7 @@ python
   `[heap]`/`[stack]`/анонимные маппинги сохраняют честные `00:00 0`. Доставка сигналов
   реальна и в точке возврата из сисколла, и в точке возврата по тику таймера
   (`signal::tick_action`, поэтому задача, вообще не входящая в сисколл, всё равно получает
-  сигнал). Точный статус — в `LINUX-USERLAND.md`.
+  сигнал). Точный статус — в `docs/LINUX-USERLAND.md`.
 - **Транспорт.** Загрузки идут по HTTP или HTTPS. HTTPS аутентифицирует пира fail-closed:
   цепочка сертификата сервера проверяется против закоммиченного CA-бандла, hostname —
   против SAN-записей листа, применяются окна валидности (с жёстким clock gate — не
@@ -766,7 +898,9 @@ arch::cpu       gdt/idt         memory      apic      drivers      fs / net    v
 src/
 ├── lib.rs              # crate attrs, Limine request statics, global cells, panic handler, _start
 ├── boot.rs             # boot orchestrator: ordered, fallible init steps (incl. storage + net)
+├── boot_menu.rs        # disk menu (the only place a partition can be formatted)
 ├── log.rs              # leveled logging facade (error!/warn!/info!/debug!/trace!)
+├── logfile.rs          # rotating on-disk log mirror (flush thread)
 ├── provision.rs        # idempotent first-boot seeding (release metadata, /etc, examples)
 ├── test.rs             # in-kernel test/self-test harness (Properties P1–P29)
 ├── selftest_lx.rs      # boot-time Linux-compat + apt self-tests (features lx_selftest/lx_livetest/lx_bigindex/lx_tlsbig)
@@ -801,14 +935,27 @@ src/
 │   ├── pmm.rs          # bitmap physical frame allocator (single Spinlock; contiguous alloc)
 │   ├── vmm.rs          # 4-level paging, PageTableWalker, map_mmio, VmError
 │   └── heap.rs         # global allocator: IRQ-safe wrapper over galloc (O(1)-binned)
-├── drivers/
+├── drivers/            # полный список файлов и контрактов — src/drivers/README.md
 │   ├── mod.rs          # device registry (block/char/console traits, sector_count)
 │   ├── serial.rs       # 16550 UART (byte-accurate writes)
-│   ├── ps2_kbd.rs      # PS/2 keyboard (IRQ1)
+│   ├── ps2_kbd.rs      # PS/2 keyboard (IRQ1) + per-session rings
 │   ├── ps2_mouse.rs    # PS/2 mouse (IRQ12): packet assembler + absolute cursor state
+│   ├── inputd.rs       # the ONE physical-input dispatcher thread (+ input_ring.rs queue)
+│   ├── input_event.rs  # evdev codes/decoder; evdev.rs exposes /dev/input/event0
 │   ├── cursor.rs       # trailing-free software arrow cursor (save/restore under-pixels)
 │   ├── framebuffer.rs  # framebuffer console + 2D primitives (rect/line/circle/blit) + status bar
+│   ├── fb_surface.rs   # offscreen per-session surface (+ offscreen.rs) and fb_abi.rs (/dev/fb0)
+│   ├── session.rs      # task -> console session routing (+ session_route.rs, pure)
 │   ├── vt.rs           # ANSI/VT-100 terminal emulator on the framebuffer (CSI, charsets, ONLCR)
+│   ├── vtfb_abi.rs     # /dev/vtfb1 + /dev/vtinput1 ABI (+ vt_keys.rs, vtinput.rs, vtsurface.rs)
+│   ├── scrollback.rs   # console history ring (wheel/PageUp), pure model
+│   ├── tty.rs          # controlling terminal: foreground process group
+│   ├── e1000.rs        # Intel e1000 NIC (polled)
+│   ├── memdisk.rs      # Limine module -> RAM block device
+│   ├── nvme.rs         # polled NVMe (PRP lists, four commands in flight; nvme_prp.rs)
+│   ├── xhci.rs         # xHCI controller (root ports, hub policy in xhci_hub.rs)
+│   ├── usb_hid.rs      # HID boot-protocol keyboards/mice (report decoding in usb_hid_report.rs)
+│   ├── usb_rndis.rs    # USB tethering (RNDIS; descriptor scan in usb_desc.rs)
 │   ├── pci/            # PCI config-space access + bus enumeration
 │   └── virtio/         # virtio HAL (DMA frames + bounce buffers) + virtio-blk (write-through cache)
 ├── fs/
@@ -820,6 +967,9 @@ src/
 │   │   ├── inode.rs    #   inode read/write + block mapping
 │   │   └── dir.rs      #   directory entry iteration / insert / remove
 │   └── journal.rs      # write-ahead-log (WAL) journal: begin/log/commit/recover
+├── ipc/
+│   ├── mod.rs          # гибридный IPC S1–S4: ABI, план захвата, окно сервера
+│   └── abi.rs          # #[repr(C)] SQE/CQE + Map/Dma/Irq-запросы, константы, чистый кодек
 ├── net/
 │   ├── mod.rs          # stack state, poll loop, DHCP glue, UDP/TCP echo, nc client, resolve, ping
 │   ├── wire.rs         # own wire types: addresses, internet checksum, Eth/ARP/IP/ICMP/UDP/TCP codecs
@@ -845,9 +995,11 @@ src/
 ├── sync/
 │   └── spinlock.rs     # IRQ-safe spinlock (built on arch::cpu)
 ├── task/
-│   ├── scheduler.rs    # round-robin scheduler, TCB, idle task
+│   ├── scheduler.rs    # round-robin scheduler, TCB, idle task, FS.base per activation
 │   ├── switch.rs       # context-switch asm, kernel-thread trampoline, timer IRQ stub
 │   ├── process.rs      # ring-3 user process creation + embedded test ELF
+│   ├── fpu.rs          # FPU/SSE context (frame_uses_fp policy)
+│   ├── as_refs.rs      # pure address-space ownership policy (ready/stopped/reap)
 │   ├── compat.rs       # per-process Linux compat state registry (fds, vm regions)
 │   ├── fd.rs           # per-process file-descriptor table (VFS-backed)
 │   ├── fd_alloc.rs     # pure fd-number bookkeeping (lowest-free ≥ 3, EBADF)
@@ -856,6 +1008,9 @@ src/
 ├── vfs/
 │   ├── mod.rs          # VfsNode trait, root, lookup_path, mount_at, /dev/{null,serial}
 │   ├── ramfs.rs        # in-memory filesystem backing writable /tmp
+│   ├── procfs.rs       # synthetic /proc (+ procfs_format.rs, pure rendering)
+│   ├── memfd.rs        # memfd pages shared by mmap(MAP_SHARED) and SCM_RIGHTS
+│   ├── desktop_dev.rs  # fb/input/vt device nodes for the userspace desktop
 │   ├── elf.rs          # ELF64 validation + PT_LOAD loading (native + Linux static/PIE)
 │   └── elf_classify.rs # pure ELF classifier + static-PIE load-bias selection
 ├── security/
@@ -864,6 +1019,20 @@ src/
 └── debug/
     ├── mod.rs          # debug entry points (panic-time helpers)
     └── unwind.rs       # heap-free RBP-chain stack trace for panics
+```
+
+userspace-половина живёт отдельно, каждое приложение — самостоятельный крейт с собственным
+`[workspace]`/`.cargo/config.toml` (корневой конфиг — bare-metal), см.
+[`rust-apps/README.md`](rust-apps/README.md):
+
+```text
+rust-apps/
+├── pagh-desktop/   # композитор: PDP/1-сервер, панель, меню, fbdev/headless backend
+├── pagh-ui/        # клиентский тулкит: canvas, шрифт, виджеты, темы, PDP/1-клиент, PNG
+├── pagh-files/     # файловый менеджер (сайдбар, сетка/список, контекстное меню)
+├── pagh-terminal/  # терминал: VT100/ANSI, рендерер, клиент PDP/1, ShmSurface
+├── tinygl/         # CPU-only fixed-function GL (vendored TinyGL 0.4.1), headless
+└── hello/          # минимальный пример: статический musl ELF для `lxrun`
 ```
 
 ### Заметки о дизайне
@@ -939,7 +1108,7 @@ src/
   POSIX-сигналов реализована (`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`, `kill(2)` с
   process groups, `SIGSTOP`/`SIGCONT`, `SIGCHLD`, доставка и в возврате из сисколла, и в
   возврате по тику), а `futex` поддерживает блокировки glibc.
-- **Пакеты (apt).** `apt` скачивает Debian-индекс `Packages` и парсит его инкрементально из
+- **Пакеты (`ppkg`).** `ppkg` (модули `pkg::apt*`) скачивает Debian-индекс `Packages` и парсит его инкрементально из
   потокового gzip/xz/zstd-декомпрессора в **компактный byte-arena индекс** — одна
   растущая байтовая арена плюс ссылки `(offset,len)` и отсортированные таблицы поиска по
   целочисленным ключам вместо сотен тысяч per-field `String` — поэтому полный индекс `main`
@@ -974,10 +1143,13 @@ RAM-mock-устройства (без зависимости от железа).
 каталога:
 
 ```sh
-cd host-tests && cargo test
+cd host-tests && cargo test          # или: python3 tools/host_tests.py (то же, с host-triple)
 ```
 
-Host-набор несёт нумерованные модули свойств `p01`–`p56` плюс именованные модули для
+Прогон ветки гибридного IPC (2.25.0, этапы S1–S4): **940 passed / 0 failed**;
+исторический прогон `dev` 2026-11-21 (`origin/dev` = `7e8c4e07`) — 850 passed / 0 failed.
+
+Host-набор несёт нумерованные модули свойств `p01`–`p71` плюс именованные модули для
 областей, добавленных позже (`tty_job`, `kill_target`, `ext2_links`, `link_walk_paths`,
 `nvme_io`, `at_random`, `signal_stop`, семейство `procfs_*`, …). Сверх перечисленных ниже
 свойств ядра он покрывает добавленную позже логику Linux-compat и пакетов: классификатор
@@ -1053,7 +1225,7 @@ ELF и static-PIE bias, сборщик стека/auxv SysV, учёт fd-ном�
 `.kiro/`, `.idea/`).
 
 `OVMF.fd` хранится на диске, но игнорируется — он скачивается локально и требуется
-`run.cmd`. Загрузчик Limine автоматически скачивается в `limine/` через `tools/limine.py`,
+для запуска в QEMU. Загрузчик Limine автоматически скачивается в `limine/` через `tools/limine.py`,
 когда локального дерева нет. `disk.img` создаётся автоматически при первом запуске.
 
 ---
@@ -1079,7 +1251,7 @@ ELF и static-PIE bias, сборщик стека/auxv SysV, учёт fd-ном�
 историю тестов (in-QEMU `selftest` + host `proptest`) и инварианты сборки, которые нужно
 сохранять:
 
-- [`CONTRIBUTING.en.md`](CONTRIBUTING.en.md) (English)
+- [`docs/CONTRIBUTING.en.md`](docs/CONTRIBUTING.en.md) (English)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) (Русский)
 
 Баг-репорты и запросы фич используют шаблоны issue в
@@ -1089,3 +1261,8 @@ ELF и static-PIE bias, сборщик стека/auxv SysV, учёт fd-ном�
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+`rust-apps/tinygl` contains TinyGL 0.4.1 (MIT, Fabrice Bellard) — vendored
+upstream with a one-file `zfeatures.h` patch; see
+[`rust-apps/tinygl/THIRD_PARTY_NOTICES.md`](rust-apps/tinygl/THIRD_PARTY_NOTICES.md)
+and [`rust-apps/tinygl/LICENSE-TinyGL`](rust-apps/tinygl/LICENSE-TinyGL).
