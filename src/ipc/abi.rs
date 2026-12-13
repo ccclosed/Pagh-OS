@@ -53,8 +53,10 @@ pub const CQE_FLAGS_KNOWN: u16 = 0;
 
 /// `SYS_CALL.flags`: сервер отвечает по вызову (входной буфер — `Cqe`).
 pub const CALL_FLAG_RESPOND: u64 = 1 << 0;
+/// `SYS_CALL.flags`: клиент отправляет SQE и ждёт CQE в своём слоте.
+pub const CALL_FLAG_SUBMIT: u64 = 1 << 1;
 /// Маска определённых битов `SYS_CALL.flags`.
-pub const CALL_FLAGS_KNOWN: u64 = CALL_FLAG_RESPOND;
+pub const CALL_FLAGS_KNOWN: u64 = CALL_FLAG_RESPOND | CALL_FLAG_SUBMIT;
 
 /// `MapReq.prot`: страница читаема.
 pub const PROT_READ: u32 = 1 << 0;

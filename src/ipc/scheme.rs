@@ -5,7 +5,7 @@
 //! очереди SQE/CQE, kernel-assigned tag и состояния вызовов (захваченный payload
 //! и CQE-слот клиента).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -24,8 +24,12 @@ pub type SchemeId = u32;
 
 /// Один вызов в полёте.
 struct Call {
-    /// CQE-слот клиента, захваченный на запись: ядро пишет ответ прямо в него.
-    cqe: CapturedRange,
+    /// pid клиента: чьё адресное пространство захватывать.
+    client: u64,
+    /// Пользовательский адрес CQE-слота клиента.
+    cqe_va: u64,
+    /// CQE-слот, захваченный сервером на запись (наполняется в `recv`).
+    cqe: Option<CapturedRange>,
     /// Payload-диапазон клиента, если опкод его несёт.
     payload: Option<CapturedRange>,
 }
@@ -41,6 +45,8 @@ pub struct Scheme {
     cq: Spinlock<VecDeque<Cqe>>,
     /// Вызовы по tag: пока сервер не ответил, payload и CQE-слот закреплены.
     calls: Spinlock<BTreeMap<u32, Call>>,
+    /// Ответы, уже записанные в CQE-слот клиента: клиент забирает свой tag.
+    completed: Spinlock<BTreeSet<u32>>,
     /// Следующий kernel-assigned tag (пользователь его не задаёт, ABI §4.7).
     next_tag: AtomicU32,
 }
@@ -107,6 +113,7 @@ pub fn create(owner: u64) -> Arc<Scheme> {
         sq: Spinlock::new(VecDeque::new()),
         cq: Spinlock::new(VecDeque::new()),
         calls: Spinlock::new(BTreeMap::new()),
+        completed: Spinlock::new(BTreeSet::new()),
         next_tag: AtomicU32::new(1),
     });
     SCHEMES.lock().insert(id, Arc::downgrade(&scheme));
@@ -178,71 +185,135 @@ pub fn submit(
             _pad: 0,
         },
     );
-    let cqe = capture_user(client, cqe_ptr, CQE_SIZE as u64, CaptureAccess::Write)?;
     scheme.sq.lock().push_back(*sqe);
-    scheme.calls.lock().insert(tag, Call { cqe, payload: None });
+    scheme.calls.lock().insert(
+        tag,
+        Call {
+            client,
+            cqe_va: cqe_ptr,
+            cqe: None,
+            payload: None,
+        },
+    );
     Ok(tag)
 }
 
-/// Серверная половина: забрать SQE и захватить его payload в текущее
-/// адресное пространство сервера.
+/// Серверная половина: забрать SQE и захватить payload и CQE-слот клиента
+/// в ТЕКУЩЕЕ адресное пространство сервера.
 pub fn recv(scheme: &Arc<Scheme>, sqe_out: &mut Sqe) -> Result<u32, Errno> {
     let mut sqe = scheme.sq.lock().pop_front().ok_or(Errno::EAGAIN)?;
+    let tag = sqe.tag;
+    let mut call = match scheme.calls.lock().remove(&tag) {
+        Some(c) => c,
+        None => {
+            scheme.sq.lock().push_front(sqe);
+            return Err(Errno::EINVAL);
+        }
+    };
     if let Some((ptr, len, access)) = payload_request(&sqe) {
-        match capture_user(sqe.caller.pid as u64, ptr, len, access) {
+        match capture_user(call.client, ptr, len, access) {
             Ok(cap) => {
                 sqe.args[1] = cap.user_ptr();
-                let mut calls = scheme.calls.lock();
-                match calls.get_mut(&sqe.tag) {
-                    Some(call) => call.payload = Some(cap),
-                    None => {
-                        drop(calls);
-                        cap.release();
-                        scheme.sq.lock().push_front(sqe);
-                        return Err(Errno::EINVAL);
-                    }
-                }
+                call.payload = Some(cap);
             }
             Err(e) => {
+                scheme.calls.lock().insert(tag, call);
                 scheme.sq.lock().push_front(sqe);
                 return Err(e);
             }
         }
     }
+    match capture_user(
+        call.client,
+        call.cqe_va,
+        CQE_SIZE as u64,
+        CaptureAccess::Write,
+    ) {
+        Ok(cap) => call.cqe = Some(cap),
+        Err(e) => {
+            if let Some(payload) = call.payload.take() {
+                payload.release();
+            }
+            scheme.calls.lock().insert(tag, call);
+            scheme.sq.lock().push_front(sqe);
+            return Err(e);
+        }
+    }
+    scheme.calls.lock().insert(tag, call);
     *sqe_out = sqe;
-    Ok(sqe.tag)
+    Ok(tag)
 }
 
-/// Серверная половина: ответить по tag, скопировать CQE клиенту и отпустить
-/// захваты.
+/// Серверная половина: ответить по tag, скопировать CQE в слот клиента и
+/// отпустить захваты.
 pub fn respond(scheme: &Arc<Scheme>, cqe: &Cqe) -> Result<(), Errno> {
     let call = scheme.calls.lock().remove(&cqe.tag).ok_or(Errno::EINVAL)?;
+    let cqe_map = call.cqe.ok_or(Errno::EINVAL)?;
     // Payload первым: для write-направления release копирует данные клиенту.
     if let Some(payload) = call.payload {
         payload.release();
     }
-    let ptr = call.cqe.user_ptr();
+    let ptr = cqe_map.user_ptr();
     // SAFETY: ptr — живое отображение в текущем (серверном) адресном
     // пространстве, удерживаемое захватом; CQE пишется целиком в 32 байта,
     // которые покрывает диапазон.
     unsafe {
         core::ptr::copy_nonoverlapping(cqe as *const Cqe as *const u8, ptr as *mut u8, CQE_SIZE);
     }
-    call.cqe.release();
+    cqe_map.release();
+    scheme.completed.lock().insert(cqe.tag);
     Ok(())
+}
+
+/// Забрать отметку о готовом ответе (для блокирующего клиента).
+pub fn take_completed(scheme: &Arc<Scheme>, tag: u32) -> bool {
+    scheme.completed.lock().remove(&tag)
+}
+
+/// Клиентская половина: отправить SQE и ждать, пока сервер ответит.
+///
+/// Спит по тикам, поэтому сервер успевает выполняться; остановка/убийство
+/// клиента в ожидании обрабатывается обычным путём планировщика.
+pub fn submit_and_wait(
+    scheme: &Arc<Scheme>,
+    client: u64,
+    sqe: &mut Sqe,
+    cqe_ptr: u64,
+) -> Result<u32, Errno> {
+    let tag = submit(scheme, client, sqe, cqe_ptr)?;
+    while !take_completed(scheme, tag) {
+        scheduler::sleep_ticks(1);
+    }
+    Ok(tag)
 }
 
 /// `SYS_CALL(fd, sqe*, cqe*, flags, meta*)`.
 ///
 /// `flags == 0` — сервер принимает запрос (`sqe*` — выходной буфер SQE).
 /// `flags & CALL_FLAG_RESPOND` — сервер отвечает (`cqe*` — входной буфер CQE).
-pub fn sys_call(fd: u64, sqe_ptr: u64, cqe_ptr: u64, flags: u64, _meta: u64) -> Result<u64, Errno> {
+/// `flags & CALL_FLAG_SUBMIT` — клиент отправляет SQE (`sqe*` входной) и
+/// блокируется до CQE в своём `cqe*`-слоте.
+pub fn sys_call(fd: u64, sqe_ptr: u64, cqe_ptr: u64, flags: u64, meta: u64) -> Result<u64, Errno> {
     let scheme = scheme_from_fd(fd as u32)?;
-    if flags & !abi::CALL_FLAGS_KNOWN != 0 {
+    if flags & !abi::CALL_FLAGS_KNOWN != 0 || meta != 0 {
         return Err(Errno::EINVAL);
     }
+    if flags & abi::CALL_FLAG_SUBMIT != 0 {
+        if flags & abi::CALL_FLAG_RESPOND != 0 || sqe_ptr == 0 || cqe_ptr == 0 {
+            return Err(Errno::EINVAL);
+        }
+        crate::arch::x86_64::linux::mem_sys::populate_user_in(sqe_ptr, SQE_SIZE as u64)?;
+        let bytes = checked_user_bytes(sqe_ptr, SQE_SIZE as u64)?;
+        let mut sqe = abi::decode_sqe(&bytes).map_err(|_| Errno::EINVAL)?;
+        abi::validate_sqe(&sqe).map_err(|_| Errno::EINVAL)?;
+        if check_user_range(cqe_ptr, CQE_SIZE as u64) != PtrCheck::Ok {
+            return Err(Errno::EFAULT);
+        }
+        let tag = submit_and_wait(&scheme, scheduler::current_pid(), &mut sqe, cqe_ptr)?;
+        return Ok(tag as u64);
+    }
     if flags & abi::CALL_FLAG_RESPOND != 0 {
-        if sqe_ptr != 0 {
+        if sqe_ptr != 0 || cqe_ptr == 0 {
             return Err(Errno::EINVAL);
         }
         crate::arch::x86_64::linux::mem_sys::populate_user_in(cqe_ptr, CQE_SIZE as u64)?;
@@ -251,7 +322,7 @@ pub fn sys_call(fd: u64, sqe_ptr: u64, cqe_ptr: u64, flags: u64, _meta: u64) -> 
         respond(&scheme, &cqe)?;
         return Ok(0);
     }
-    if cqe_ptr != 0 {
+    if cqe_ptr != 0 || sqe_ptr == 0 {
         return Err(Errno::EINVAL);
     }
     let mut sqe = Sqe::default();
