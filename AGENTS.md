@@ -410,6 +410,16 @@ P72–P74 (`host-tests/src/properties/p72.rs`–`p74.rs`); in-QEMU рутина
 In-QEMU рутина `ipc: client SYS_CALL waits for the server response (S5c)` гоняет
 клиента и поток-сервер в разных адресных пространствах.
 
+**`dev` 2.25.0 — гибридный IPC, этап S5d** (`feat/hybrid-ipc-s5d`): namespace схем и
+долгоживущий fmap. `SCHEME_CREATE_BIND` привязывает имя (`[A-Za-z0-9_-]{1,64}`) в
+`name → SchemeId`; `SYS_OPENAT` маршрутизирует `<name>:<number>` в
+`OpenObject::SchemeLocal { scheme, number }`, неизвестный префикс уходит в VFS.
+`MMAP_PREP` + ответ `PROVIDE_MMAP` мапит кадры сервера в IPC-окно клиента
+(`SHARED_BIT`; MMIO не пиннится), а `munmap` снимает PTE и отпускает только взятую
+ссылку, никогда не освобождая кадр сервера. In-QEMU рутины
+`ipc: namespace prefix routes NAME:NUMBER to a scheme (S5d)` и
+`ipc: fmap shares server pages into the client (S5d)`.
+
 Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
 нумерованные свойства `p01`–`p67`.
 Предыдущая версия `dev`:
