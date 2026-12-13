@@ -1,31 +1,5 @@
 //! Драйвер NVMe host-controller поверх PCIe — поллинг, без IRQ.
-//!
-//! Bring-up: PCI probe (class 01h/08h) → map BAR0 → выключить контроллер →
-//! запрограммировать AQA/ASQ/ACQ → включить → Identify Controller → создать I/O CQ + SQ →
-//! Identify активных namespace'ов → готово.
-//!
-//! Block I/O **на PRP-list и пакетный**:
-//!
-//! * Команда может передать до `IO_BUFFER_PAGES * 4 KiB` (с капом по MDTS из
-//!   Identify Controller). PRP1 называет первую страницу, PRP2 — вторую для
-//!   двухстраничной передачи, иначе указывает на 4-KiB PRP-list, чьи записи —
-//!   вторая, третья, … страницы. Чистая арифметика живёт в
-//!   [`crate::drivers::nvme_prp`], так что property-тестируется на хосте.
-//! * До [`IO_QUEUE_DEPTH`] команд отправляются до вычерпывания первого завершения.
 //!   Каждая in-flight команда владеет физически непрерывным data-слотом плюс своей
-//!   PRP-list-страницей, так что отправки не пересекаются. Завершения сопоставляются
-//!   командам по CID, а не по порядку прихода, а SQ doorbell звонится один раз на
-//!   пакет.
-//!
-//! Очереди завершения ПОЛЛЯТСЯ по phase bit в слове статуса; прерывания остаются
-//! замаскированными. Все доступы к регистрам — volatile u32.
-//!
-//! Записи с не-LBA-выровненным диапазоном идут read-modify-write путём (прочитать
-//! содержащий LBA, пропатчить байты вызывающего, записать обратно) вместо
-//! зануления (и порчи) соседних секторов.
-//!
-//! Размеры очередей, отдаваемые контроллеру, *zero-based* (`QSIZE = entries - 1`)
-//! и клампятся к CAP.MQES; host-ring'и используют то же число записей.
 
 use crate::drivers::nvme_prp::{
     build_prp, plan_chunk, queue_entries, CqRing, SqRing, PAGE_SIZE, PRP_LIST_ENTRIES,
@@ -64,13 +38,9 @@ const ADMIN_Q_ENTRIES: u32 = 32;
 const IO_Q_ENTRIES: u32 = 64;
 
 /// Number of commands kept in flight between two completion-drain passes.
-/// This is the queue depth the block API actually uses, not just a ring size.
 const IO_QUEUE_DEPTH: usize = 4;
 
 /// Largest data slot in 4 KiB pages (one command's maximum transfer).
-/// A physically-contiguous slot is allocated per in-flight command, so this
-/// bounds both the per-command transfer and the driver's DMA footprint
-/// (4 slots × 16 pages = 256 KiB).
 const IO_BUFFER_PAGES: usize = 16;
 const _: () = assert!(IO_BUFFER_PAGES.is_power_of_two());
 
@@ -79,8 +49,6 @@ const OPC_CREATE_IOSQ: u8 = 0x01;
 const OPC_CREATE_IOCQ: u8 = 0x05;
 const OPC_IDENTIFY: u8 = 0x06;
 // NVM opcodes (NVMe Base Spec, Figure 100): Flush=0x00, Write=0x01,
-// Read=0x02. 0x08 is Write Zeroes, whose old value here as "Flush" would have
-// silently zeroed data instead of making the WAL durable.
 const OPC_NVM_FLUSH: u8 = 0x00;
 const OPC_NVM_WRITE: u8 = 0x01;
 const OPC_NVM_READ: u8 = 0x02;
@@ -90,7 +58,6 @@ const IDENTIFY_CTRL: u32 = 1;
 const IDENTIFY_NS_ACTIVE_LIST: u32 = 2;
 
 /// Offset of the MDTS byte in the Identify Controller data structure
-/// (NVMe Base Spec, Figure 275).
 const ID_CTRL_MDTS_OFF: usize = 77;
 
 /// Spin bound for completion polling (~seconds even under TCG).
@@ -143,9 +110,6 @@ impl DmaFrame {
 }
 
 /// A physically-contiguous multi-page DMA buffer.
-///
-/// The PRP-list path relies on the pages being contiguous: page `i` is simply
-/// `phys + i * 4 KiB`, which is how the list entries are built.
 struct DmaBuffer {
     phys: u64,
     virt: usize,
@@ -233,8 +197,6 @@ pub struct NvmeCtrl {
 
     cid: u16,
     /// Set when the completion protocol is broken (timeout/unknown/duplicate
-    /// CID). Further I/O is refused rather than risking a mis-assigned
-    /// completion writing into the wrong caller buffer.
     io_failed: bool,
 
     nsid: u32,
@@ -275,7 +237,6 @@ impl NvmeCtrl {
     }
 
     /// Make all preceding memory writes (SQ entries, PRP lists, copied data)
-    /// visible before the MMIO doorbell write that starts DMA.
     #[inline]
     fn ring_sq(&self, qid: u32, tail: u32) {
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -289,7 +250,6 @@ impl NvmeCtrl {
     }
 
     /// Write one 64-byte submission entry. The doorbell is rung separately so a
-    /// batch of commands costs one MMIO write, not one per command.
     #[allow(clippy::too_many_arguments)]
     fn write_sq_entry(
         &self,
@@ -310,7 +270,6 @@ impl NvmeCtrl {
         unsafe {
             let p = e as *mut u32;
             // Spec offsets: DW0 cmd @0, NSID(DW1) @4, MPTR(DW4-5) @16,
-            // PRP1(DW6-7) @24, PRP2(DW8-9) @32, CDW10(DW10) @40.
             ptr::write_volatile(p.add(0), (cid as u32) << 16 | opcode as u32);
             ptr::write_volatile(p.add(1), nsid); // DW1 = NSID
             for k in 2..6 {
@@ -338,8 +297,6 @@ impl NvmeCtrl {
             // SAFETY: `head` indexes the admin CQ frame.
             let status = unsafe { ptr::read_volatile((e + 14) as *const u16) };
             // Gate on the PHASE TAG (status bit0): the host zeroes the queue
-            // memory, so empty slots read phase 0 while the first controller
-            // pass writes phase 1; the tag inverts on every wrap of the head.
             if self.admin_cq_ring.ready(status) {
                 // SAFETY: same CQ entry; DW0 and the CID echo are readable once
                 // the phase tag says the entry is fresh.
@@ -410,8 +367,6 @@ impl NvmeCtrl {
     }
 
     /// Reap `cids.len()` completions, matching by CID rather than arrival
-    /// order. Each CQE is consumed exactly once; the CQ head doorbell is rung
-    /// once after the batch.
     fn reap_io(&mut self, cids: &[u16]) -> Result<(), ()> {
         debug_assert!(!cids.is_empty() && cids.len() <= IO_QUEUE_DEPTH);
         let mut done = [false; IO_QUEUE_DEPTH];
@@ -428,7 +383,6 @@ impl NvmeCtrl {
                 spins += 1;
                 if spins > COMPLETION_SPINS {
                     // A completion may still arrive later; the next I/O would
-                    // then see it as an unknown CID, so refuse all further I/O.
                     self.io_failed = true;
                     warn!(
                         "[DIAG] nvme I/O completion TIMEOUT head={} phase={} still={}",
@@ -487,10 +441,6 @@ impl NvmeCtrl {
     }
 
     /// Submit a batch of Read/Write commands (one per slot) and reap them.
-    ///
-    /// All PRP plans are validated *before* the first SQ slot is written, so a
-    /// rejected plan cannot leave a half-built batch that the controller would
-    /// later consume.
     fn submit_io_batch(&mut self, ops: &[IoOp], lba_size: u64) -> Result<(), ()> {
         if ops.is_empty() || ops.len() > IO_QUEUE_DEPTH || ops.len() > self.io_slots.len() {
             return Err(());
@@ -508,7 +458,6 @@ impl NvmeCtrl {
             // exclusively owned by it; `PRP_LIST_ENTRIES` u64s exactly fill 4 KiB.
             let list = unsafe { core::slice::from_raw_parts_mut(list_ptr, PRP_LIST_ENTRIES) };
             // The command's data starts at slot offset 0 (the LBA boundary);
-            // `op.within` is only where the caller's bytes sit inside it.
             match build_prp(base, pages, 0, cmd_bytes, list_phys, list) {
                 Ok(plan) => prps[i] = (plan.prp1, plan.prp2),
                 Err(e) => {
@@ -550,13 +499,6 @@ impl NvmeCtrl {
     }
 
     /// NVM Flush (opcode 0x00): make every write this namespace has acknowledged
-    /// durable in non-volatile storage.
-    ///
-    /// No data transfer and no LBA range — CDW10..CDW12 stay zero, which the spec
-    /// defines as "flush everything". Issued unconditionally rather than gated on
-    /// the Identify-Controller VWC bit: for a controller with no volatile write
-    /// cache the command is a defined no-op, so the gate would only add a way to
-    /// silently lose the flush.
     fn io_flush(&mut self) -> Result<(), ()> {
         if self.io_failed {
             return Err(());
@@ -581,8 +523,6 @@ impl NvmeCtrl {
     }
 
     /// Correct, non-destructive write path for a byte range that does not cover
-    /// whole LBAs: read each overlapped LBA, patch the caller's bytes, write it
-    /// back. The aligned fast path never needs this.
     fn write_unaligned(&mut self, byte_off: u64, src: &[u8], lba_size: u64) -> Result<(), ()> {
         let mut off = byte_off;
         let mut done = 0usize;
@@ -633,10 +573,6 @@ static NVME_DEV: Spinlock<Option<NvmeCtrl>> = Spinlock::new(None);
 static NS_SIZE_SECTORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// High-water mark of commands submitted in one I/O batch.
-///
-/// A value of 1 means the block path never had more than one command in
-/// flight; the in-QEMU suite reads this to prove the queue-depth path was
-/// actually exercised (the driver itself does not branch on it).
 static IO_MAX_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 
 /// Largest batch submitted since boot (observability for `src/test.rs`).
@@ -653,11 +589,6 @@ fn bar0_mmio(dev_addr: pci::PciAddress) -> Result<usize, ()> {
     }
     let base_lo = lo & 0xFFFF_FFF0;
     // A BAR that reads back all ones (or zero) means the device implements no
-    // address here. Mapping it anyway asked `map_mmio` for a region at
-    // 0xFFFFFFF0, and on a BIOS boot that walk split a huge page in a part of the
-    // address space shared with the kernel image — the boot then died on an
-    // instruction fetch into its own text. Validate before mapping: a device
-    // without a usable BAR0 is not a device we can drive.
     if base_lo == 0 || base_lo == 0xFFFF_FFF0 || (base_lo == 0 && hi == 0) {
         crate::warn!(
             "nvme: BAR0 of {:02x}:{:02x}.{} reads {:#010x}{:08x}; no address assigned",
@@ -702,14 +633,12 @@ pub fn attach(devices: &[PciDevice]) -> Result<bool, ()> {
     let cap_lo = unsafe { ptr::read_volatile((mmio + CAP_CAP_LO) as *const u32) };
     let cap_hi = unsafe { ptr::read_volatile((mmio + CAP_CAP_HI) as *const u32) };
     // CAP[35:32] = DSTRD (doorbell stride) lives in the low nibble of the high
-    // dword. Reading the wrong bits only happens to work on DSTRD=0 controllers.
     let dstrd = cap_hi & 0xF;
     let mqes = (cap_lo & 0xFFFF).saturating_add(1);
     let mpsmin = (cap_hi >> 16) & 0xF;
     info!("nvme: MQES={} DSTRD={} MPSMIN={}", mqes, dstrd, mpsmin);
     if mpsmin != 0 {
         // CC.MPS below is 4 KiB; a controller requiring larger pages cannot be
-        // programmed by this driver.
         warn!("nvme: CAP.MPSMIN={} (only 4 KiB pages supported)", mpsmin);
         return Err(());
     }
@@ -809,7 +738,6 @@ pub fn attach(devices: &[PciDevice]) -> Result<bool, ()> {
 
     ctl.identify(IDENTIFY_CTRL, 0)?;
     // Identify Controller: Number of Namespaces (NN) lives at bytes 516..519
-    // (0x204), vendor ID at bytes 0..2, MDTS at byte 77.
     // SAFETY: `id_page` is a PMM frame and the identify completed successfully.
     let nn = unsafe { ptr::read_volatile((ctl.id_page.virt + 516) as *const u32) };
     let vid_lo = unsafe { ptr::read_volatile(ctl.id_page.virt as *const u16) };
@@ -876,7 +804,6 @@ pub fn attach(devices: &[PciDevice]) -> Result<bool, ()> {
     let lba_size = 1usize << ds;
 
     // A command may cover at most MDTS × MPS bytes, where MPS is 4 KiB here.
-    // MDTS=0 means "no limit"; either way the slot buffer is the real cap.
     let mdts_pages = if mdts == 0 {
         IO_BUFFER_PAGES
     } else {
@@ -903,12 +830,6 @@ pub fn attach(devices: &[PciDevice]) -> Result<bool, ()> {
     }
 
     // Create IOCQ (qid 1) then IOSQ (qid 1, bound to CQ 1).
-    //
-    // CDW10 layout for both commands: queue ID in bits 15:0 and QSIZE in bits
-    // 31:16 (zero-based, so a 64-entry ring is created with 63 — otherwise the
-    // controller wraps one entry later than the host and reads past the ring).
-    // CDW11 carries PC for both queues, plus the bound CQID in its bits 31:16
-    // for Create-IOSQ.
     let create_cdw10 = ((io_entries - 1) << 16) | 1;
     if ctl
         .admin(OPC_CREATE_IOCQ, 0, ctl.io_cq.phys(), 0, create_cdw10, 1)
@@ -937,9 +858,6 @@ pub fn attach(devices: &[PciDevice]) -> Result<bool, ()> {
     );
 
     // BlockDevice is sector-addressed (512 B), while the namespace is
-    // LBA-addressed. Report the whole namespace so ext2 can size a fresh
-    // filesystem; without this the device claims zero capacity and boot's
-    // blank-disk format path refuses with OutOfSpace.
     let bytes_per_lba = 1u64 << ds;
     let sectors = nsze.saturating_mul(bytes_per_lba / 512);
     NS_SIZE_SECTORS.store(sectors, Ordering::Relaxed);
@@ -972,8 +890,6 @@ impl BlockDevice for NvmeBlock {
     }
 
     /// NVMe FLUSH on the attached namespace (issue #15): the journal's ordering
-    /// guarantee is only real if the controller's volatile cache is drained at
-    /// transaction boundaries.
     fn flush(&self) -> Result<(), ()> {
         let mut guard = NVME_DEV.lock();
         match guard.as_mut() {
@@ -984,8 +900,6 @@ impl BlockDevice for NvmeBlock {
 }
 
 /// Chunked transfer: `start_byte = block * 512`, length = `buf.len()`. Each
-/// plan covers whole LBAs and up to `io_max_bytes`; up to `IO_QUEUE_DEPTH`
-/// plans are submitted before the first completion is reaped.
 fn rw_common(
     block: u64,
     src: Option<&[u8]>,
@@ -1014,8 +928,6 @@ fn rw_common(
     let end = byte_off.checked_add(total as u64).ok_or(())?;
 
     // A write may only be issued for whole LBAs (the controller writes every
-    // byte of an LBA). Unaligned writes use the read-modify-write path so the
-    // bytes outside the caller's range are preserved, not zeroed.
     if write && (byte_off % lba_size != 0 || (total as u64) % lba_size != 0) {
         let src = src.ok_or(())?;
         return c.write_unaligned(byte_off, src, lba_size);

@@ -14,7 +14,7 @@ tests. The fixtures are produced by the reference implementation (GnuPG 2.4),
 so a wrong digest trailer, a missing MPI left-pad, the wrong Ed25519 OID
 acceptance or a wrong clearsign canonicalization makes the property fail on real
 GnuPG bytes — which is exactly how the v4 hash rule and the canonicalization rule
-were established (see `OPENPGP-VERIFY-CONTRACT.md` §12).
+were established (see `docs/OPENPGP-VERIFY-CONTRACT.md` §12).
 
 The fixtures are COMMITTED. Re-running the script generates a NEW test keypair
 (key generation is random) and therefore a new fixture file: that is a

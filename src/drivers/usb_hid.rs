@@ -1,38 +1,4 @@
 //! USB HID boot protocol → существующий путь ввода ядра.
-//!
-//! Транслятор, а не второй стек ввода. Shell, редактор строки, защёлки ^C/^Z,
-//! stdin `lxrun` и все compat-процессы читают **PS/2 set-1 скан-коды** из одного
-//! ring buffer (`drivers::ps2_kbd`). USB-клавиатура присылает HID usage codes в
-//! 8-байтном boot-отчёте. Вместо обучения каждого потребителя второму источнику
-//! модуль переводит отчёт в ровно тот байтовый поток, который дал бы 8042, —
-//! включая префикс `0xE0` для extended-клавиш и break-коды со старшим битом — и
-//! кладёт его в очередь `inputd`, из которой то же кольцо `ps2_kbd` питает
-//! диспетчер. Ниже по потоку разницы не видно, поэтому ^C с USB-клавиатуры
-//! останавливает `lxrun`-программу, как и раньше.
-//!
-//! Boot protocol в первую очередь, report protocol — только документированный
-//! fallback. Boot-клавиатура всегда шлёт фиксированный 8-байтный отчёт
-//! `[modifiers, reserved, key0..key5]`, boot-мышь — 3-байтный
-//! `[buttons, dx, dy]`, поэтому нормальному пути разбор report descriptor не
-//! нужен (и не реализован). xHCI-драйвер отправляет SET_PROTOCOL(0) — boot —
-//! каждому boot-интерфейсу.
-//!
-//! FALLBACK REPORT-PROTOCOL. Устройство может отказать SET_PROTOCOL(0) (STALL) и
-//! слать раскладку своего report descriptor, которую драйвер без разбора не
-//! знает. В этом случае boot-формат слепо не парсится: для клавиатуры
-//! принимается 8-байтная boot-подобная раскладка (большинство report-клавиатур её
-//! и используют), а мышь разбирает
-//! [`crate::drivers::usb_hid_report::mouse_report`], который знает 7-байтную
-//! 16-битную раскладку E-Signal/Holtek и иначе считает оси 8-битными.
-//! Wheel/pan декодируются, но не доставляются (в PS/2-путь, который они кормят,
-//! нет wheel-байта); это документированное ограничение, а не молчаливое.
-//!
-//! Решения о буфере и формате живут в `usb_hid_report` — чистом модуле, который
-//! включают host-тесты, поэтому правила раскладки проверяются без USB-устройства.
-//!
-//! СОСТОЯНИЕ. Boot-отчёт — снимок зажатых клавиш, а не поток событий: транслятор
-//! хранит предыдущее множество, чтобы вывести make/break-коды, и так же сравнивает
-//! байт модификаторов.
 
 use crate::drivers::usb_hid_report::{self, HidClass, ReportMode};
 use crate::drivers::{ps2_kbd, ps2_mouse};
@@ -40,9 +6,6 @@ use crate::sync::spinlock::Spinlock;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// USB HID usage id → PS/2 set-1 скан-коды (без префикса `0xE0`).
-///
-/// Разреженная таблица по usage id; `0` означает «нет отображения» (медиа-клавиши,
-/// питание и vendor-диапазоны, которые boot-клавиатура и не должна слать).
 struct KeyMap {
     usage: u8,
     code: u8,
@@ -159,10 +122,6 @@ static MAP: [KeyMap; 102] = [
 ];
 
 /// Usage, которые в PS/2-потоке обязаны идти с префиксом `0xE0`.
-///
-/// Настоящий 8042 выдаёт префикс для «расширенной» половины клавиатуры: стрелки,
-/// навигационный блок, Enter и слэш цифрового блока и правые модификаторы. Ошибка
-/// здесь видна: ^C с правого Ctrl или стрелка пришли бы посторонним символом.
 fn is_extended(usage: u8) -> bool {
     matches!(usage, 0x49..=0x52 | 0x54 | 0x55 | 0x57 | 0x58 | 0x5E..=0x63 | 0x64)
 }
@@ -192,7 +151,6 @@ static KEYBOARD: Spinlock<KeyboardState> = Spinlock::new(KeyboardState {
 });
 
 /// Биты модификаторов в байте 0 boot-отчёта клавиатуры и скан-код каждого.
-/// `ext` отмечает правые варианты (префикс `0xE0`).
 const MODIFIERS: [(u8, u8, bool); 8] = [
     (1 << 0, 0x1D, false), // Left Ctrl
     (1 << 1, 0x2A, false), // Left Shift
@@ -216,7 +174,6 @@ fn emit(usage: u8, make: bool) {
 }
 
 /// Перевести один отчёт клавиатуры (8 байт, boot или boot-подобный) в PS/2
-/// скан-коды.
 fn feed_keyboard(report: &[u8]) {
     let Some((mods, held)) = usb_hid_report::keyboard_report(report) else {
         return;
@@ -266,11 +223,6 @@ fn feed_keyboard(report: &[u8]) {
 }
 
 /// Перевести один отчёт мыши в PS/2-пакет, который собирает драйвер мыши, чтобы
-/// курсор двигался тем же путём.
-///
-/// Boot-отчёты имеют фиксированную 3-байтную раскладку; report-protocol отчёты
-/// разбирает чистая политика раскладок (7 байт с 16-битными осями или 8-битные
-/// оси), а дельты зажимаются в диапазон PS/2-пакета вместо заворачивания.
 fn feed_mouse(report: &[u8], mode: ReportMode) {
     let Some(decoded) = usb_hid_report::mouse_report(report, mode) else {
         return;
@@ -279,19 +231,14 @@ fn feed_mouse(report: &[u8], mode: ReportMode) {
     let buttons = decoded.buttons;
     let dx = usb_hid_report::clamp_delta(decoded.dx);
     // HID boot-mouse отчёты имеют Y-вниз (положительный dy — к низу экрана), а
-    // PS/2-соглашение, которое реализует декодер ниже, — Y-вверх (драйвер считает
-    // `y - dy`). Перевернуть знак, чтобы USB-мышь двигала курсор как PS/2.
     // `saturating_neg` не даёт i16::MIN из report-протокола переполниться.
     let dy = usb_hid_report::clamp_delta(decoded.dy.saturating_neg());
     // PS/2-пакет: flags (бит 3 всегда 1, биты 0-2 — кнопки, биты 4/5 — знак dx/dy),
-    // затем две дельты как 9-битные байты в дополнительном коде.
     let flags = 0x08 | buttons | if dx < 0 { 0x10 } else { 0 } | if dy < 0 { 0x20 } else { 0 };
     ps2_mouse::inject_packet([flags, dx as u8, dy as u8]);
 }
 
 /// Подать один HID-отчёт с интерфейса, чьи `subclass`/`protocol` определяют его
-/// как boot-клавиатуру или мышь, в той раскладке, которую интерфейс сейчас шлёт.
-/// Интерфейсы, не являющиеся boot-клавиатурой/мышью, игнорируются.
 pub fn feed_iface(report: &[u8], subclass: u8, protocol: u8, mode: ReportMode) {
     match usb_hid_report::class_of(subclass, protocol) {
         HidClass::Keyboard => feed_keyboard(report),
@@ -301,14 +248,6 @@ pub fn feed_iface(report: &[u8], subclass: u8, protocol: u8, mode: ReportMode) {
 }
 
 /// Подать один boot-отчёт (точка входа selftest внутри QEMU).
-///
-/// Это ТЕСТОВЫЙ шов, а не рабочий путь: рабочий (`xhci::poll` → [`feed_iface`])
-/// только кладёт скан-коды в очередь `inputd`, а доставляет их поток. Здесь
-/// после трансляции вызывается `inputd::drain()`, чтобы in-QEMU-рутина видела
-/// результат в PS/2-кольце и evdev сразу — иначе она зависела бы от того,
-/// успел ли планировщик прогнать `inputd` между двумя строками теста. Дренаж
-/// сериализован (`inputd::DISPATCH`), поэтому параллельный `inputd` не может
-/// переупорядочить уже положенные элементы.
 pub fn feed(report: &[u8], protocol: u8) {
     feed_iface(
         report,

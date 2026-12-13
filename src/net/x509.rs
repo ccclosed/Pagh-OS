@@ -1,30 +1,7 @@
 //! Минимальный DER (ASN.1) reader + декодирование X.509-времени для
 //! верификатора TLS-сертификатов (issue #14 — TLS server authentication).
-//!
-//! Это фундамент, на котором строится верификатор сертификатов: намеренно
-//! крошечное fail-closed подмножество DER, покрывающее ровно те формы, что реально
-//! несёт цепочка TLS 1.3-сервера — SEQUENCE/SET-контейнеры, INTEGER/OID/строки,
-//! context-теги и два типа времени, которые использует X.509 `Validity`.
-//!
-//! Ограничения дизайна (следуют конвенции чистого модуля репозитория, R11.6):
-//!
-//!   * **Чистый `core`-only, самодостаточный** — без `alloc`, соседних зависимостей
-//!     и ссылок на ядро/арх, так что ровно этот исходник `#[path]`-включается в
-//!     `host-tests` и проверяется свойством P43 на враждебном вводе. Календарная
-//!     математика — ре-реализация `days_from_civil` Howard'а Hinnant (см. также
-//!     `arch/x86_64/linux/timeconv.rs`, на который нельзя ссылаться через
-//!     поддерево, не ломая standalone host-include; host-property перекрёстно
-//!     сверяет обе).
 //!   * **Fail-closed и panic-free**: каждый некорректный вход возвращает
-//!     [`Err(DerError)`]; нет индексации без проверки границ, нет `unwrap`, нет
-//!     пути с паникой. Парсер, работающий на недоверенных сетевых байтах внутри
 //!     ядра с `panic = "abort"`, не должен паниковать никогда.
-//!   * **DER, не BER**: indefinite-длины и не-минимальные кодировки длины
-//!     отвергаются. Сертификаты — DER по RFC 5280 §4.1, и строгость здесь —
-//!     бесплатное удаление поверхности атаки.
-//!   * **Без high-tag-number формы** (теги ≥ 31) и без разбора многобайтовых
-//!     тегов: в пути X.509-сертификата они не используются; встретить такой —
-//!     жёсткая ошибка, а не половинчато поддерживаемый путь.
 
 #![allow(dead_code)] // the DER tag vocabulary is deliberately complete.
 
@@ -58,10 +35,6 @@ pub const TAG_SEQUENCE: u8 = 0x30;
 pub const TAG_SET: u8 = 0x31;
 
 /// Tag-class mask: constructed context-specific tags (`[n]`) carry `0x80`.
-///
-/// X.509 wraps optional certificate fields in context tags — `[0]` around the
-/// explicit version, `[3]` around the extensions block — so the verifier needs
-/// to recognise the class, not the universal value.
 pub const CLASS_CONTEXT: u8 = 0x80;
 
 /// Lower tag-number bits of a tag byte (the high 3 bits are class + constructed).
@@ -73,13 +46,11 @@ pub fn tag_number(tag: u8) -> u8 {
 // ───────────────────────────── errors ─────────────────────────────
 
 /// Everything the DER subset can reject. `PartialEq` so properties can assert
-/// exact failure classes; `Copy` so it flows through small `Result`s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DerError {
     /// Input ended inside a tag, length, or content.
     Truncated,
     /// Length encoding is not DER: indefinite length, non-minimal long form,
-    /// or an over-long (> 4-byte) length the subset does not support.
     BadLength,
     /// A different tag was required at this position.
     UnexpectedTag {
@@ -89,11 +60,8 @@ pub enum DerError {
         got: u8,
     },
     /// The time string is not a Z-suffixed UTCTime/GeneralizedTime of the
-    /// exact RFC 5280 shape, or the calendar date it names does not exist.
     BadTime,
     /// A structural violation of the X.509 shapes themselves (wrong field
-    /// order, impossible version, malformed key material) — the DER is fine
-    /// but it is not a certificate the verifier accepts.
     BadCert,
 }
 
@@ -114,16 +82,9 @@ impl core::fmt::Display for DerError {
 // ───────────────────────────── TLV reading ─────────────────────────────
 
 /// Parse one DER TLV at the start of `buf`.
-///
-/// Returns `(tag, content, rest)`: the tag byte, the exactly-sized content
-/// slice, and everything after the element (which the caller may keep parsing
-/// as sibling elements). Empty `buf` or any encoding violation is an error —
-/// this function never panics on arbitrary bytes.
 pub fn der_tlv(buf: &[u8]) -> Result<(u8, &[u8], &[u8]), DerError> {
     let tag = *buf.first().ok_or(DerError::Truncated)?;
     // Only the low-tag-number form (numbers 0..=30) is supported; the
-    // high-tag-number form (first tag byte ending in 0x1f) is rejected
-    // outright — see the module docs.
     if tag & 0x1f == 0x1f {
         return Err(DerError::BadLength);
     }
@@ -137,12 +98,6 @@ pub fn der_tlv(buf: &[u8]) -> Result<(u8, &[u8], &[u8]), DerError> {
 }
 
 /// Read the DER length starting at `*pos`, advancing `*pos` past it.
-///
-/// Enforces full DER strictness:
-///   * short form for lengths < 0x80,
-///   * long form in 1..=4 length bytes, no leading zero byte, and only when
-///     the value actually requires it (`len >= 0x80`),
-///   * no indefinite length (`0x80`).
 fn read_len(buf: &[u8], pos: &mut usize) -> Result<usize, DerError> {
     let first = *buf.get(*pos).ok_or(DerError::Truncated)?;
     *pos += 1;
@@ -167,7 +122,6 @@ fn read_len(buf: &[u8], pos: &mut usize) -> Result<usize, DerError> {
     let first_len_byte = buf[*pos];
     *pos += n;
     // DER minimality: no leading zero length byte, and the long form must not
-    // be used when the short form would do.
     if first_len_byte == 0 || len < 0x80 {
         return Err(DerError::BadLength);
     }
@@ -175,9 +129,6 @@ fn read_len(buf: &[u8], pos: &mut usize) -> Result<usize, DerError> {
 }
 
 /// Expect an element with exactly `tag` at the start of `buf`.
-///
-/// Returns the content slice and the bytes after the element — the common
-/// "SEQUENCE-of" walk pattern of the certificate parser.
 pub fn der_expect(buf: &[u8], tag: u8) -> Result<(&[u8], &[u8]), DerError> {
     let (got, content, rest) = der_tlv(buf)?;
     if got != tag {
@@ -188,7 +139,6 @@ pub fn der_expect(buf: &[u8], tag: u8) -> Result<(&[u8], &[u8]), DerError> {
 
 /// Like [`der_tlv`] but returns the WHOLE element (tag + header + content)
 /// plus the rest — needed where a slice of the element itself must outlive
-/// the walk (certificate `Name`s, the `TBSCertificate` signature input).
 pub fn der_element(buf: &[u8]) -> Result<(&[u8], &[u8]), DerError> {
     let (_tag, _content, rest) = der_tlv(buf)?;
     let whole = &buf[..buf.len() - rest.len()];
@@ -196,10 +146,6 @@ pub fn der_element(buf: &[u8]) -> Result<(&[u8], &[u8]), DerError> {
 }
 
 /// Iterator over the sibling elements of a constructed element's content.
-///
-/// Stops at the first malformed element (returning `None` afterwards keeps
-/// `for r in .. { r? }` ergonomic at the call site) — the certificate parser
-/// owns the decision to fail closed on it.
 pub struct DerChildren<'a> {
     rest: &'a [u8],
 }
@@ -225,7 +171,6 @@ impl<'a> Iterator for DerChildren<'a> {
 }
 
 /// Iterate the children of a constructed element's `content` (e.g. the inner
-/// bytes of a `SEQUENCE`).
 pub fn der_children(content: &[u8]) -> DerChildren<'_> {
     DerChildren { rest: content }
 }
@@ -233,9 +178,6 @@ pub fn der_children(content: &[u8]) -> DerChildren<'_> {
 // ───────────────────────────── calendar math ─────────────────────────────
 
 /// Days since 1970-01-01 for the proleptic-Gregorian `(y, m, d)`.
-///
-/// Howard Hinnant's `days_from_civil` (same algorithm as
-/// `arch/x86_64/linux/timeconv.rs::days_from_civil`; duplicated because this
 /// module must stay subtree-local for the standalone host-tests include).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -249,7 +191,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// Days in `month` of `year` (proleptic Gregorian). `month` must be in
-/// `1..=12`; anything else yields 0 (which the time decoder treats as invalid).
 fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -266,11 +207,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// Convert a validated civil breakdown to Unix seconds (UTC assumed).
-///
 /// Signed: dates before 1970 yield negatives. The certificate verifier MUST
-/// compare against `rtc::now_unix() as i64` — clamping or wrapping this into
-/// an unsigned type would silently flip comparison directions (a pre-epoch
-/// `not_after` wrapped into `u64` would look like "never expires").
 fn civil_to_unix(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
     days_from_civil(year, month, day) * 86_400
         + (hour as i64) * 3600
@@ -281,22 +218,6 @@ fn civil_to_unix(year: i64, month: u32, day: u32, hour: u32, minute: u32, second
 // ───────────────────────────── X.509 times ─────────────────────────────
 
 /// Decode an X.509 `Validity` time into Unix seconds (UTC assumed).
-///
-/// Returns a **signed** count: pre-epoch instants (UTCTime reaches back to
-/// 1950) stay exact negatives, so validity comparisons keep their direction
-/// (`not_before <= now <= not_after` against `rtc::now_unix() as i64`).
-///
-/// Accepts exactly the RFC 5280 §4.1.2.5 shapes — this is fail-closed on
-/// purpose: fractional seconds and timezone offsets are not produced by
-/// conforming CAs, so anything but the canonical forms is a hard error.
-///
-///   * `UTCTime` (`tag == 0x17`): `"YYMMDDHHMMSSZ"` (13 ASCII bytes). The
-///     two-digit year maps `YY >= 50 → 19YY`, else `20YY`.
-///   * `GeneralizedTime` (`tag == 0x18`): `"YYYYMMDDHHMMSSZ"` (15 ASCII
-///     bytes), four-digit year.
-///
-/// The calendar date is fully validated (month, day-of-month, and time-of-day
-/// ranges), so e.g. `"230230120000Z"` (Feb 30) is rejected, not wrapped.
 pub fn decode_asn1_time(tag: u8, s: &[u8]) -> Result<i64, DerError> {
     // ASCII digit helper: '0'..='9' only — DER times carry no sign or space.
     fn digit(b: u8) -> Option<u32> {
@@ -361,19 +282,8 @@ pub fn decode_asn1_time(tag: u8, s: &[u8]) -> Result<i64, DerError> {
 }
 
 // ─────────────────────── X.509 certificate parsing ───────────────────────
-//
-// Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
-//                            signatureValue BIT STRING }
-//
-// Everything below borrows from the input DER — no allocation, so parsed
-// certificates live inside the handshake's existing buffers. The verifier
-// (later PRs) uses: `validity` against the RTC, `spki` for chain signature
-// checks, `issuer`/`subject` raw-DER equality for chain name matching, and
-// `tbs` as the bytes the certificate's own signature is computed over.
 
 /// AlgorithmIdentifier OIDs, as raw DER OID *content* bytes (comparison is a
-/// plain byte slice compare — no OID re-encoding needed).
-/// rsaEncryption (1.2.840.113549.1.1.1).
 pub const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 /// ecPublicKey (1.2.840.10045.2.1).
 pub const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -385,7 +295,6 @@ pub const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 pub const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 
 /// Extension OIDs (2.5.29.x arc).
-/// subjectAltName (2.5.29.17).
 pub const OID_EXT_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 /// basicConstraints (2.5.29.19).
 pub const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
@@ -397,9 +306,7 @@ pub fn oid_is(oid: &[u8], known: &[u8]) -> bool {
 }
 
 /// Strip the leading unused-bits byte of a BIT STRING content.
-///
 /// Key material must occupy whole bytes, so a non-zero unused-bits count is
-/// rejected (fail closed) rather than rounded down.
 pub fn bit_string_bytes(content: &[u8]) -> Result<&[u8], DerError> {
     let first = *content.first().ok_or(DerError::Truncated)?;
     if first != 0 {
@@ -409,8 +316,6 @@ pub fn bit_string_bytes(content: &[u8]) -> Result<&[u8], DerError> {
 }
 
 /// Strip the DER sign-padding byte of a non-negative INTEGER (`0x00` prefix
-/// when the high bit is set). Minimal DER allows at most one, so at most one
-/// is stripped.
 pub fn integer_bytes(content: &[u8]) -> Result<&[u8], DerError> {
     if content.is_empty() {
         return Err(DerError::Truncated);
@@ -422,9 +327,6 @@ pub fn integer_bytes(content: &[u8]) -> Result<&[u8], DerError> {
 }
 
 /// `Validity ::= SEQUENCE { notBefore Time, notAfter Time }` — decoded to
-/// Unix seconds (UTC assumed). Signed: pre-epoch instants stay exact
-/// negatives, so the verifier's `not_before <= now <= not_after` comparison
-/// against `rtc::now_unix() as i64` keeps its direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Validity {
     /// Earliest instant the certificate is valid.
@@ -434,9 +336,6 @@ pub struct Validity {
 }
 
 /// The public key carried by a `SubjectPublicKeyInfo`, restricted to the
-/// algorithms the verifier can actually check. Anything else — including
-/// well-formed-but-unknown algorithms — lands in [`SpkiKey::Unsupported`]
-/// and fails the handshake later, never silently passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpkiKey<'a> {
     /// rsaEncryption: modulus (big-endian, sign-stripped) and exponent.
@@ -464,14 +363,10 @@ pub struct SpkiRef<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CertificateRef<'a> {
     /// Raw DER of the whole `TBSCertificate` element — the exact bytes the
-    /// certificate's own signature is computed over.
     pub tbs: &'a [u8],
     /// Serial number, sign-stripped big-endian (raw bytes; uniqueness is the
-    /// CA's problem, not the verifier's).
     pub serial: &'a [u8],
     /// `tbsCertificate.signature` — the WHOLE inner AlgorithmIdentifier
-    /// element. RFC 5280 §4.1.1.2 requires it to be identical to the outer
-    /// `signatureAlgorithm`; `parse_certificate` enforces that byte-for-byte.
     pub sig_alg_der: &'a [u8],
     /// Algorithm OID content (from the TBS field; equal to the outer one).
     pub sig_alg: &'a [u8],
@@ -486,30 +381,15 @@ pub struct CertificateRef<'a> {
     /// RFC 5280 version number: 1 (absent field), 2, or 3.
     pub version: u8,
     /// The certificate's own signature — raw bytes of `signatureValue` (the
-    /// BIT STRING content with the unused-bits byte stripped): the DER
-    /// signature blob the chain verifier checks against the issuer's key.
     pub signature: &'a [u8],
 }
 
 /// Parse one `Certificate` at the start of `der`.
-///
-/// Returns the parsed certificate (borrowing from `der`) and the bytes AFTER
-/// the certificate element — so a buffer holding a TLS `Certificate`-message
-/// layout (leaf followed by intermediates) can be walked certificate by
-/// certificate. Any trailing bytes INSIDE the outer `Certificate` SEQUENCE
-/// (between `signatureValue` and the element end) are a hard reject: the
-/// certificate is either whole or it is not accepted. The outer
-/// `signatureAlgorithm` is checked to be byte-identical to the TBS field
-/// (RFC 5280 §4.1.1.2) and the raw `signatureValue` bytes land in
-/// [`CertificateRef::signature`] — everything the chain verifier needs to
-/// check a certificate against its issuer's key.
 pub fn parse_certificate(der: &[u8]) -> Result<(CertificateRef<'_>, &[u8]), DerError> {
     let (cert_content, rest) = der_expect(der, TAG_SEQUENCE)?;
     let (tbs_el, tail) = der_element(cert_content)?;
 
     // Outer fields first: signatureAlgorithm (the WHOLE element) and
-    // signatureValue (BIT STRING, unused-bits byte stripped) — the raw
-    // signature blob the chain verifier checks against the issuer's key.
     let (outer_alg_el, tail) = der_element(tail)?;
     let (sig_el, tail) = der_element(tail)?;
     let (sig_bits, _) = der_expect(sig_el, TAG_BIT_STRING)?;
@@ -518,14 +398,11 @@ pub fn parse_certificate(der: &[u8]) -> Result<(CertificateRef<'_>, &[u8]), DerE
     let cert = parse_tbs(tbs_el, signature)?;
 
     // The outer SEQUENCE must end right after signatureValue — trailing
-    // garbage inside the certificate element is a fail-closed reject.
     if !tail.is_empty() {
         return Err(DerError::BadCert);
     }
 
     // RFC 5280 §4.1.1.2: the outer signatureAlgorithm MUST be identical to
-    // the TBS field — compare the raw DER and fail closed on any divergence
-    // (a cert whose two algorithm fields disagree is malformed or hostile).
     if outer_alg_el != cert.sig_alg_der {
         return Err(DerError::BadCert);
     }
@@ -533,8 +410,6 @@ pub fn parse_certificate(der: &[u8]) -> Result<(CertificateRef<'_>, &[u8]), DerE
 }
 
 /// Parse the `TBSCertificate` element (tag + header included — `tbs` is kept
-/// verbatim as the signature input). `signature` is the already-stripped
-/// `signatureValue` byte string parsed by [`parse_certificate`].
 fn parse_tbs<'a>(tbs: &'a [u8], signature: &'a [u8]) -> Result<CertificateRef<'a>, DerError> {
     let (content, tail) = der_expect(tbs, TAG_SEQUENCE)?;
     if !tail.is_empty() {
@@ -559,7 +434,6 @@ fn parse_tbs<'a>(tbs: &'a [u8], signature: &'a [u8]) -> Result<CertificateRef<'a
     cur = rest;
 
     // signature AlgorithmIdentifier — keep the whole element (the outer
-    // field is checked byte-identical in `parse_certificate`) and the OID.
     let (sig_el, rest) = der_element(cur)?;
     let (sig_content, _) = der_expect(sig_el, TAG_SEQUENCE)?;
     let (sig_alg, _) = der_expect(sig_content, TAG_OID)?;
@@ -605,8 +479,6 @@ fn parse_tbs<'a>(tbs: &'a [u8], signature: &'a [u8]) -> Result<CertificateRef<'a
         signature,
     })
     // Optional issuerUniqueID [1] / subjectUniqueID [2] / extensions [3] are
-    // NOT consumed here: `find_extension` re-walks `tbs` on demand, keeping
-    // this parser allocation-free and the hot path short.
 }
 
 /// Require `buf` to start with exactly `tag` (whole-element check).
@@ -619,7 +491,6 @@ fn expect_tag(buf: &[u8], tag: u8) -> Result<(), DerError> {
 }
 
 /// Map the `[0]`-wrapped version INTEGER to the RFC 5280 version number.
-/// Encoded values are 0..=2 for v1..=v3; anything else fails closed.
 fn version_from_der(content: &[u8]) -> Result<u8, DerError> {
     match integer_bytes(content)? {
         [0x00] => Ok(1),
@@ -633,7 +504,6 @@ fn version_from_der(content: &[u8]) -> Result<u8, DerError> {
 fn parse_spki(spki_el: &[u8]) -> Result<SpkiRef<'_>, DerError> {
     let (content, _) = der_expect(spki_el, TAG_SEQUENCE)?;
     // alg_el must be the WHOLE algorithm element (der_element, not the
-    // content-returning der_expect) — its inner OID is parsed next.
     let (alg_el, key_el) = der_element(content)?;
     let (alg_content, _) = der_expect(alg_el, TAG_SEQUENCE)?;
     let (alg_oid, params) = der_expect(alg_content, TAG_OID)?;
@@ -693,11 +563,6 @@ fn parse_spki(spki_el: &[u8]) -> Result<SpkiRef<'_>, DerError> {
 }
 
 /// Look up an extension by OID in a parsed certificate.
-///
-/// Returns the *content* of the `extnValue` OCTET STRING (e.g. for SAN the
-/// DER `GeneralNames`, for basicConstraints the DER `SEQUENCE`). Re-walks
-/// [`CertificateRef::tbs`] on demand — the walk is cheap and the borrowed
-/// result needs no storage in the certificate struct.
 pub fn find_extension<'a>(
     cert: &CertificateRef<'a>,
     oid: &[u8],
@@ -710,15 +575,12 @@ pub fn find_extension<'a>(
         cur = rest;
     }
     // Skip the six REQUIRED fields: serial, signature, issuer, validity,
-    // subject, subjectPublicKeyInfo. A missing one is a BadCert — it could
-    // not have parsed in `parse_tbs`.
     for _ in 0..6 {
         let (_el, rest) = der_element(cur)?;
         cur = rest;
     }
 
     // Optional uniqueIDs then extensions; an EMPTY tail means the certificate
-    // ends after the SPKI (common for v1) — no extensions, not an error.
     if cur.is_empty() {
         return Ok(None);
     }
@@ -762,7 +624,6 @@ pub fn find_extension<'a>(
 }
 
 /// One `GeneralName` of a `subjectAltName` extension. Everything the verifier
-/// cannot match (rfc822, URI, otherName, ...) collapses to [`San::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum San<'a> {
     /// dNSName `[2]` IA5String — ASCII hostname content.
@@ -804,9 +665,6 @@ impl<'a> Iterator for SanIter<'a> {
 }
 
 /// Iterate the `GeneralNames` of a SAN `extnValue` OCTET STRING content.
-///
-/// The value is a DER `SEQUENCE OF GeneralName`, so this descends into the
-/// sequence first; a malformed container is an error, not an empty iterator.
 pub fn san_names(san_octets: &[u8]) -> Result<SanIter<'_>, DerError> {
     let (content, tail) = der_expect(san_octets, TAG_SEQUENCE)?;
     if !tail.is_empty() {
@@ -816,10 +674,6 @@ pub fn san_names(san_octets: &[u8]) -> Result<SanIter<'_>, DerError> {
 }
 
 /// Parse a `basicConstraints` extnValue OCTET STRING content:
-/// `SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }`.
-///
-/// Returns `is_ca`. DER omits a defaulted FALSE, so an empty sequence is
-/// `false`; anything but a leading BOOLEAN (when present) fails closed.
 pub fn parse_basic_constraints(der: &[u8]) -> Result<bool, DerError> {
     let (content, _) = der_expect(der, TAG_SEQUENCE)?;
     if content.is_empty() {
@@ -884,7 +738,6 @@ mod tests {
             Ok(2_493_072_000)
         );
         // 1950-01-01 is before the epoch; the conversion is exact (negative
-        // days_from_civil) and lands at the known pre-epoch value.
         assert_eq!(
             decode_asn1_time(TAG_UTC_TIME, b"500101000000Z"),
             Ok(-631_152_000)
@@ -974,8 +827,6 @@ mod tests {
     }
 
     /// Minimal v1 certificate: empty names, RSA SPKI, no extensions.
-    /// Exercises the whole `parse_certificate` walk (P44 builds on this with
-    /// generated certificates and real-world fixtures).
     #[test]
     fn parse_minimal_v1_certificate() {
         // BIT STRING content = 0x00 unused-bits + DER RSAPublicKey.
@@ -1082,7 +933,6 @@ mod tests {
         }
 
         // Outer signatureAlgorithm MUST equal the TBS field (RFC 5280
-        // §4.1.1.2): swapping it for a different algorithm is a hard reject.
         let other_alg = tlv(
             TAG_SEQUENCE,
             &[

@@ -1,6 +1,6 @@
 // Feature: ext2 links (issue #18) — host properties for the pure symlink
 // layout + hard-link accounting core (`src/fs/ext2/symlink.rs`), the rules the
-// kernel writer must follow exactly (contract `EXT2-LINKS.md` §2, §3, §8).
+// kernel writer must follow exactly (contract `docs/EXT2-LINKS.md` §2, §3, §8).
 //
 // The properties are deliberately format-level, not example-level:
 //

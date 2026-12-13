@@ -1,33 +1,7 @@
 //! Сетевой subsystem — СОБСТВЕННЫЙ TCP/IP-стек ядра.
-//!
-//! Это написанная с нуля замена прежней связки smoltcp + virtio-net. Слои,
-//! снизу вверх:
-//!
-//!   * [`link`] — канальный уровень: e1000 или USB RNDIS (поллинг, без IRQ).
-//!   * [`arp`] — решения по Ethernet-фреймингу + ARP-кэш/разрешение.
-//!   * [`ip`] — IPv4-маршрутизация/фрагментация/сборка + ICMP echo.
-//!   * [`udp`] — UDP-сокеты + DHCP-клиент.
-//!   * [`tcp`] — TCP state machine, окна, таймеры, congestion control.
-//!   * [`wire`] — чистые wire-форматы и checksum (host-тестируемо).
-//!
-//! Всё изменяемое сетевое состояние живёт в [`Stack`] под одним спинлоком
 //! ([`NET`]). Дисциплина локинга: каждая точка входа выполняется в THREAD-
-//! контексте (выделенный net-поток или потоки shell/сисколлов, ведущие bounded
 //! locked-step насосы). Ничто никогда не трогает эти структуры из контекста
 //! прерываний, так что вложенность локов не может дедлокнуться.
-//!
-//! Порядок поднятия:
-//!   1. [`init`] перечисляет PCI и выбирает канал: e1000, иначе USB RNDIS.
-//!      Если xHCI-контроллер есть, а телефон ещё не перечислен, стек строится
-//!      ненастроенным и ждёт появления канала в шаге [`Stack::step`].
-//!   2. [`net_thread`] многократно вызывает [`poll`]: RX-кадры вычерпываются и
-//!      диспетчеризуются, работает DHCP-клиент (с откатом на статический адрес
-//!      QEMU user-net `10.0.2.15/24` gw `10.0.2.2` после таймаута), выполняются
-//!      шаги TCP-вывода/ретрансмиссии и кормятся demo echo-сервисы.
-//!   3. ICMP echo отвечает нативно [`ip`]; `ping` использует его end-to-end.
-//!
-//! Если ни e1000, ни xHCI нет, [`init`] возвращает `Err(NetError::NoDevice)`;
-//! вызывающий пишет предупреждение, и загрузка продолжается (R17.3).
 
 pub mod arp;
 pub mod ca_bundle;
@@ -69,13 +43,10 @@ pub enum NetError {
     /// Пригодный NIC не найден, сеть недоступна.
     NoDevice,
     /// NIC найден, но инициализация упала, или сокетная операция не может
-    /// завершиться.
     DeviceInit,
 }
 
 /// Отказ `bind(2)`/`listen(2)` на AF_INET-сокете.
-///
-/// Отдельный от [`NetError`] тип, потому что Linux различает «порт занят» и
 /// «сети нет»: `bind(2)` обязан вернуть `EADDRINUSE`, а не общий отказ стека.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindError {
@@ -86,19 +57,15 @@ pub enum BindError {
 }
 
 /// Статический fallback-адрес, когда DHCP не завершился (R13.3). Для e1000 это
-/// общеизвестные значения QEMU user-mode networking.
 const FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const FALLBACK_PREFIX: u8 = 24;
 const FALLBACK_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
 /// Fallback для USB-тетеринга телефона: подсеть, которую раздаёт Android по
-/// умолчанию. Используется, только если DHCP не ответил; обычно телефон выдаёт
-/// адрес по DHCP и эти значения не нужны.
 const RNDIS_FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 21);
 const RNDIS_FALLBACK_GW: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 129);
 
 /// QEMU user-mode networking всегда отвечает DNS на этом адресе, так что это
-/// резолвер последней надежды (R13.3).
 const QEMU_DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
 /// Число подсказок `spin_loop` на шаг между шагами насоса DNS (как у `nc_echo`).
@@ -106,15 +73,12 @@ const DNS_STEP_SPIN: u32 = 20_000;
 /// Таймаут DNS-разрешения (~700 мс).
 const DNS_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(700);
 /// Интервал ретрансмиссии DNS-запроса: если ответ не пришёл за столько тиков,
-/// тот же запрос (тот же id) посылается снова до дедлайна.
 const DNS_RESEND_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(100);
 /// Жёсткий верхний предел итераций насоса DNS, независимый от часов.
 const DNS_MAX_STEPS: u32 = 20_000;
 /// Таймаут DHCP (~5 с) до применения статического fallback (R13.3).
 const DHCP_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(5_000);
 /// RNDIS-телефону даётся больше времени: первый bulk-обмен идёт через
-/// USB-транзакции, а DHCP-клиент стартует сразу после перечисления. 5 секунд
-/// на медленном контроллере/TCG — это ещё не «DHCP не отвечает».
 const RNDIS_DHCP_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(15_000);
 
 /// Текущая IP-конфигурация, показываемая `ifconfig` (см. [`ip_config`]).
@@ -132,17 +96,12 @@ pub struct IpConfig {
 #[derive(Debug, Clone)]
 pub enum NcResult {
     /// Соединение не установлено (refused / unreachable / таймаут до состояния
-    /// `Established`).
     Failed,
     /// Соединение установлено; `bytes` содержит всё, что пришло в ответ
-    /// (для echo-сервера это отражённый отправленный payload).
     Echoed(Vec<u8>),
 }
 
 /// Всё изменяемое сетевое состояние под одним локом.
-///
-/// Подмодули обращаются к этим полям напрямую (`pub(crate)`), что держит слои
-/// плоскими: каждый слой — простая функция над `&mut Stack`.
 pub struct Stack {
     // Интерфейс
     pub(crate) mac: Mac,
@@ -189,7 +148,6 @@ pub struct Stack {
 static NET: Spinlock<Option<Stack>> = Spinlock::new(None);
 
 /// Свежий псевдослучайный u32 для ISS/xid. Аппаратная энтропия, когда есть,
-/// иначе tick-mixed xorshift (здесь никогда не security-critical).
 pub(crate) fn random_u32() -> u32 {
     static STATE: Spinlock<u32> = Spinlock::new(0x9E37_79B9);
     let mut g = STATE.lock();
@@ -202,16 +160,11 @@ pub(crate) fn random_u32() -> u32 {
 }
 
 /// Выделить эфемерный локальный порт, не занятый сейчас ни одним TCP- или
-/// UDP-сокетом. ДОЛЖНО вызываться с уже взятым `NET` (см.
-/// [`ephemeral_port_locked`]); оставлено как документация дисциплины.
 fn _ephemeral_port_requires_held_lock() {}
 
 // ─── Init ────────────────────────────────────────────────────────────────────
 
 /// Построить ненастроенный стек над выбранным каналом (или без него).
-///
-/// `mac_bytes` — нули, пока RNDIS не перечислился: адрес интерфейса появится в
-/// [`Stack::step`] вместе с каналом, и до этого ни один кадр не уйдёт.
 fn build_stack(link: Option<Link>, mac_bytes: [u8; 6]) -> Stack {
     let mac = Mac(mac_bytes);
     Stack {
@@ -244,14 +197,6 @@ fn build_stack(link: Option<Link>, mac_bytes: [u8; 6]) -> Stack {
 }
 
 /// Инициализировать сетевой subsystem (R13.1): выбрать канал и построить
-/// (пока ненастроенный) стек. Получение адреса происходит в [`poll`], когда
-/// заработает net-поток.
-///
-/// Порядок выбора: e1000, иначе USB RNDIS, иначе — если есть xHCI-контроллер —
-/// стек без канала: телефон может быть подключён уже после этой точки (поток
-/// `usb` перечисляет его позже), и `Stack::step` подхватит канал, как только он
-/// появится. `Err(NetError::NoDevice)` остаётся для машины без обоих драйверов;
-/// вызывающий логирует и продолжает загрузку (R17.3).
 pub fn init() -> Result<(), NetError> {
     let devices = crate::drivers::pci::enumerate();
     let attached = match crate::drivers::e1000::attach(&devices) {
@@ -276,10 +221,7 @@ pub fn init() -> Result<(), NetError> {
 }
 
 /// Поздняя попытка построить стек, если при загрузке канала не было вовсе.
-///
-/// Нужна драйверу, который появился после `net::init` (RNDIS на уже
 /// перечисленном xHCI): поток сети крутится всегда и обязан подхватить канал,
-/// а не остаться навсегда с пустым `NET`.
 fn ensure_stack() {
     if NET.lock().is_some() {
         return;
@@ -298,8 +240,6 @@ impl Stack {
     /// bounded locked-step насосами в `http_fetch`/`tls`.
     pub(crate) fn step(&mut self) {
         // 0. Канал мог появиться после init: RNDIS перечисляется потоком `usb`
-        //    уже после первого шага сети. До появления канала шаг не делает
-        //    ничего: DHCP без MAC и без передачи бессмыслен.
         if self.link.is_none() {
             let Some((kind, mac_bytes)) = link::attach() else {
                 return;
@@ -358,7 +298,6 @@ impl Stack {
         }
 
         // 3. DHCP: discovery, пока не настроено; renew после привязки.
-        //     (временно вынесено, чтобы занять остальной стек)
         {
             let mut client = core::mem::take(&mut self.dhcp);
             let lease = client.drive(self, now);
@@ -392,8 +331,6 @@ impl Stack {
             if let Some(deadline) = self.deadline_tick {
                 if scheduler::ticks() >= deadline {
                     // У телефона своя подсеть: QEMU-адреса здесь не пригодны ни
-                    // для ping, ни для HTTP. Обычно до fallback не доходит — DHCP
-                    // телефона отвечает за доли секунды.
                     let (fallback_ip, fallback_gw) = if self.link == Some(Link::UsbRndis) {
                         (RNDIS_FALLBACK_IP, RNDIS_FALLBACK_GW)
                     } else {
@@ -427,7 +364,6 @@ impl Stack {
             return;
         };
         // Принимаем: наш unicast, broadcast и IPv6 multicast (33:33:*).
-        // e1000 работает в promiscuous; всё остальное дропается здесь.
         let ipv6_mcast = dst.0[0] == 0x33 && dst.0[1] == 0x33;
         if dst != self.mac && dst != wire::Mac::BROADCAST && !ipv6_mcast {
             return;
@@ -438,7 +374,6 @@ impl Stack {
                     .input(self.mac, self.cidr.map(|c| c.addr), payload, now)
             }
             // ip::input диспетчеризует по нибблу версии (v4 и v6); NDP нужен
-            // настоящий MAC отправителя на Ethernet-уровне.
             wire::ETHERTYPE_IPV4 | wire::ETHERTYPE_IPV6 => ip::input(self, payload, _src, now),
             _ => {}
         }
@@ -511,7 +446,6 @@ pub fn poll() {
 }
 
 /// Точка входа сетевого потока ядра (R13.4). Бесконечный цикл: продвинуть
-/// стек, затем кооперативно поспать до следующего тика таймера.
 pub fn net_thread() {
     info!("net: poll thread started");
     let mut polls: u64 = 0;
@@ -519,7 +453,6 @@ pub fn net_thread() {
         poll();
         polls += 1;
         // Heartbeat: если эта строка перестала появляться при зависании системы,
-        // net-поток (или планировщик, кормящий его тиками) мёртв.
         if polls.is_multiple_of(crate::arch::x86_64::apic::TICK_HZ * 5) {}
         scheduler::sleep_ticks(1);
     }
@@ -533,7 +466,6 @@ pub fn tcp_connect(remote: IpEndpoint) -> Result<SocketHandle, NetError> {
 }
 
 /// Открыть исходящее TCP-соединение как [`tcp_connect`], с явно заданными
-/// размерами rx/tx-буферов (TLS нужны записи в multi-KiB; fetch'ам — большие окна).
 pub fn tcp_connect_buffered(
     remote: IpEndpoint,
     rx_bytes: usize,
@@ -557,15 +489,6 @@ pub fn tcp_connect_buffered(
 }
 
 /// Завершилось ли TCP-рукопожатие?
-///
-/// Здесь намеренно спрашивается «доходило ли соединение когда-либо до
-/// ESTABLISHED», а не «в ESTABLISHED ли оно сейчас». Peer, посылающий свои данные
-/// и FIN одним burst'ом (одноразовый сервер, отвечающий и закрывающийся — ровно
-/// то, что делают clipboard bridge и любой peer в стиле `curl` request/response),
-/// проводит сокет из SYN-SENT через ESTABLISHED в CLOSE-WAIT за один проход poll.
-/// Сравнение `state == Established` полностью упускало это окно: `connect(2)`
-/// затем выкручивал весь таймаут и падал с ETIMEDOUT, хотя peer уже ответил —
-/// данные в приёмном буфере выбрасывались вместе с сокетом.
 pub fn tcp_established(handle: SocketHandle) -> bool {
     let mut g = NET.lock();
     let Some(s) = g.as_mut() else { return false };
@@ -586,7 +509,6 @@ pub fn tcp_dead_before_established(handle: SocketHandle) -> bool {
 }
 
 /// Один раз опросить и поставить в очередь столько `data`, сколько влезает в
-/// окно peer. Возвращает число байт, принятых в передающий буфер.
 pub fn tcp_send_chunk(handle: SocketHandle, data: &[u8]) -> usize {
     let mut g = NET.lock();
     let Some(s) = g.as_mut() else { return 0 };
@@ -617,11 +539,6 @@ pub fn tcp_rx_at_eof(handle: SocketHandle) -> bool {
 }
 
 /// Половинное закрытие TX для `shutdown(SHUT_WR)` (nr 48): FIN заказывается и
-/// стек получает несколько poll'ов, чтобы его отправить, но СЛОТ ОСТАЁТСЯ —
-/// соединение продолжает принимать данные и живёт до `close`.
-///
-/// Отличие от [`tcp_close`] только в `remove`: там слот снимается сразу после
-/// close-рукопожатия, здесь сокет доигрывает FIN-WAIT сам.
 pub fn tcp_shutdown_wr(handle: SocketHandle) {
     let mut g = NET.lock();
     let Some(s) = g.as_mut() else { return };
@@ -634,15 +551,10 @@ pub fn tcp_shutdown_wr(handle: SocketHandle) {
 }
 
 /// Полузакрыть наш TX, дать close-рукопожатию несколько poll'ов и вернуть слот
-/// сокета.
 pub fn tcp_close(handle: SocketHandle) {
     let mut g = NET.lock();
     let Some(s) = g.as_mut() else { return };
     // У слушателя нет FIN-рукопожатия: `close()` лишь поднимает флаг, который
-    // обычный шаг сокета обрабатывает для соединённых состояний, а `reap_closed`
-    // снимает только `Closed`. Без этой ветки закрытый listener оставался в
-    // таблице навсегда, и порт было не занять повторно (`EADDRINUSE`) даже после
-    // успешного `close(2)`.
     let listening = s
         .tcp
         .get(handle)
@@ -662,12 +574,6 @@ pub fn tcp_close(handle: SocketHandle) {
 }
 
 /// Открыть слушающий TCP-сокет на `port` (`0` — эфемерный). Возвращает хэндл и
-/// фактически занятый порт.
-///
-/// `bind(2)` зовёт это, чтобы зарезервировать порт до `listen(2)`: таблица
-/// стека — единственное место, где порт можно атомарно проверить и занять.
-/// Порт, занятый любым живым сокетом (не только другим слушателем), — отказ
-/// `EADDRINUSE`, как в Linux.
 pub fn tcp_listen(port: u16) -> Result<(SocketHandle, u16), BindError> {
     let mut guard = NET.lock();
     let state = guard.as_mut().ok_or(BindError::NoDevice)?;
@@ -695,11 +601,6 @@ pub fn udp_open() -> Result<SocketHandle, NetError> {
 }
 
 /// Перепривязать существующий UDP-сокет на `port` (`0` или текущий порт — no-op).
-///
-/// UDP-сокет уже занимает эфемерный порт с момента `socket(2)`, поэтому
-/// `bind(2)` — это замена порта, а не первая привязка: под `NET` проверяем
-/// занятость, закрываем старый слот и открываем новый. Занятый порт — отказ
-/// `EADDRINUSE`; сеть без NIC — `NoDevice`.
 pub fn udp_bind(handle: SocketHandle, port: u16) -> Result<SocketHandle, BindError> {
     let mut guard = NET.lock();
     let state = guard.as_mut().ok_or(BindError::NoDevice)?;
@@ -771,7 +672,6 @@ pub fn udp_echo_enable(port: u16) {
 }
 
 /// Запустить TCP echo-листенер на `port` (R14.3). Каждое принятое соединение
-/// становится отдельным сокетом; листенер сразу принимает следующих клиентов.
 pub fn tcp_echo_listen(port: u16) {
     let mut guard = NET.lock();
     let Some(state) = guard.as_mut() else {
@@ -788,7 +688,6 @@ pub fn tcp_echo_listen(port: u16) {
 }
 
 /// Текущая IP-конфигурация для `ifconfig` или `None`, если NIC нет или адрес ещё
-/// не назначен.
 pub fn ip_config() -> Option<IpConfig> {
     let guard = NET.lock();
     let state = guard.as_ref()?;
@@ -801,33 +700,17 @@ pub fn ip_config() -> Option<IpConfig> {
 }
 
 /// Имя единственного сетевого интерфейса.
-///
-/// Имя стабильное и Linux-совместимое (`eth0`): у стека один канал, а какой
-/// драйвер его обслуживает — деталь реализации, которую userspace видит в
-/// `/proc/net/dev` и `SIOCGIF*`. Драйверное имя (`e1000`/`usb-rndis`) остаётся
-/// в `link::Link::name` для логов.
 pub const IFACE_NAME: &str = "eth0";
 
 /// MTU, который объявляет канал (`SIOCGIFMTU`, `/proc/net/dev`).
-///
-/// e1000 и RNDIS принимают кадры до 1500 байт полезной нагрузки; больше стек и
-/// не отправляет (`wire::Ipv4` не фрагментирует под меньший MTU).
 pub const IFACE_MTU: u32 = 1500;
 
 /// Есть ли канал: `Some("eth0")`, если драйвер уже выбран, иначе `None`.
-///
-/// «Канал выбран» — то же условие, что у [`link::active`]: стек может
-/// существовать без канала (xHCI есть, RNDIS ещё не перечислен), и тогда
-/// интерфейса для userspace нет.
 pub fn iface_name() -> Option<&'static str> {
     link::active().map(|_| IFACE_NAME)
 }
 
 /// Реальное состояние интерфейса для `/proc/net/dev` и `SIOCGIF*`.
-///
-/// Это снимок: каждый вызов заново берёт `NET` и атомарные счётчики, поэтому
-/// два чтения подряд отражают прогресс стека. `cidr`/`gateway` — `None` до
-/// DHCP/fallback; `running` — физический линк, а не «адрес назначен».
 #[derive(Clone, Copy, Debug)]
 pub struct IfaceStats {
     pub name: &'static str,
@@ -837,7 +720,6 @@ pub struct IfaceStats {
     pub running: bool,
     pub counters: netstats::LinkCounters,
     /// Ошибки/потери приёма, которые считает драйвер. У e1000 их нет (нули):
-    /// драйвер не ведёт статистику, и выдумывать числа нельзя.
     pub rx_errors: u64,
     pub rx_dropped: u64,
     pub tx_errors: u64,
@@ -846,10 +728,8 @@ pub struct IfaceStats {
 }
 
 /// Снимок [`IfaceStats`] или `None`, если канала нет.
-///
 /// Лок `NET` берётся здесь и отпускается до возврата; `link::running`/
 /// `link::counters` не берут `NET`, поэтому порядок локов остаётся прежним
-/// (`NET` → `ACTIVE` → драйвер), как на путях передачи.
 pub fn iface_stats() -> Option<IfaceStats> {
     let guard = NET.lock();
     let state = guard.as_ref()?;
@@ -908,8 +788,6 @@ pub fn dns_server() -> Option<Ipv4Addr> {
         return Some(*server);
     }
     // QEMU-резолвер существует только в user-mode networking. На USB-тетеринге
-    // без DHCP-lease честнее не иметь DNS, чем ходить на чужой адрес: HTTP по
-    // IP-литералу продолжает работать.
     match state.link {
         Some(Link::UsbRndis) => None,
         _ => Some(QEMU_DNS),
@@ -919,11 +797,7 @@ pub fn dns_server() -> Option<Ipv4Addr> {
 // ─── DNS resolve (A + AAAA; предпочтение семейства следует конфигурации) ───
 
 /// Разрешить `hostname` в [`IpAddr`] через DNS-запрос.
-///
-/// IPv4/IPv6-литералы возвращаются сразу. Иначе запросы шлются одиночными
-/// UDP-датаграммами на [`dns_server`]:53 через временные сокеты, ведомые bounded
 /// locked steps: AAAA первым, когда у интерфейса есть IPv6-адрес, затем A;
-/// другое семейство — fallback, когда у предпочтительного нет ответа.
 pub fn resolve(hostname: &str) -> Option<IpAddr> {
     // Сначала литералы (v4 dotted-quad или любая текстовая форма v6).
     if hostname.contains(':') {
@@ -936,10 +810,6 @@ pub fn resolve(hostname: &str) -> Option<IpAddr> {
     let server = dns_server()?;
 
     // IPv4 ПЕРВЫМ. QEMU user-mode networking (slirp) анонсирует RA и отвечает
-    // на AAAA-запросы, но НЕ маршрутизирует исходящий IPv6, так что AAAA-first
-    // отправлял apt/TLS в чёрную дыру (регрессия, привнесённая dual-stack).
-    // AAAA остаётся fallback, когда у имени нет A-записи, а явные IPv6-endpoint'ы
-    // подключаются нормально.
     let order: [(u16, bool); 2] = [(dns::QTYPE_A, false), (dns::QTYPE_AAAA, true)];
 
     for (qtype, _) in order {
@@ -953,8 +823,6 @@ pub fn resolve(hostname: &str) -> Option<IpAddr> {
 /// Один DNS-обмен `qtype` на временном сокете; возвращает первый подходящий адрес.
 fn dns_query_once(server: Ipv4Addr, hostname: &str, qtype: u16) -> Option<IpAddr> {
     // Случайный transaction id: id, выведенный из тика, предсказуем и
-    // сталкивается между подряд идущими lookup'ами, позволяя off-path ответу
-    // сойти за ответ.
     let id: u16 = random_u32() as u16;
     let mut query: Vec<u8> = Vec::new();
     if !dns::build_dns_query_typed(id, hostname, qtype, &mut query) {
@@ -982,8 +850,6 @@ fn dns_query_once(server: Ipv4Addr, hostname: &str, qtype: u16) -> Option<IpAddr
                 None => break,
             };
             // (Пере)посылать запрос каждые DNS_RESEND_TICKS, пока не придёт ответ
-            // или не истечёт дедлайн; одна потерянная датаграмма больше не сжигает
-            // весь бюджет на spin.
             if scheduler::ticks() >= next_send {
                 let port = state.udp.port_of(handle).unwrap_or(0);
                 if udp::send_from(state, port, &query, server_ep).is_ok() {
@@ -1022,8 +888,6 @@ fn dns_query_once(server: Ipv4Addr, hostname: &str, qtype: u16) -> Option<IpAddr
 }
 
 /// Провести короткий самодостаточный TCP-клиентский обмен для команды shell
-/// `nc` (R15.2, R15.3): connect, отправить после установки, собрать отражённые
-/// байты в bounded окне poll, close, teardown.
 pub fn nc_echo(remote: IpEndpoint, payload: &[u8]) -> NcResult {
     let handle = match tcp_connect(remote) {
         Ok(h) => h,
@@ -1052,11 +916,6 @@ pub fn nc_echo(remote: IpEndpoint, payload: &[u8]) -> NcResult {
                 }
                 Some(sock) => {
                     // `ever_established`, а не `state == Established`: peer, который
-                    // отвечает и закрывается одним burst'ом, проводит сокет через
-                    // ESTABLISHED в CLOSE-WAIT за один проход poll, и проверка на
-                    // равенство тогда не срабатывает никогда — payload не отправлен,
-                    // а `nc` сообщает о сбое серверу, который уже ответил. Та же
-                    // ловушка, что в `tcp_established`.
                     if sock.ever_established() {
                         established = true;
                     }
@@ -1125,7 +984,6 @@ pub fn nc_echo(remote: IpEndpoint, payload: &[u8]) -> NcResult {
 // ─── ICMP ping ───────────────────────────────────────────────────────────────
 
 /// Послать один ICMP echo-запрос на `addr` (v4 или v6) и ждать до ~1 с ответа.
-/// Возвращает измеренное round-trip время в тиках (мс при TICK_HZ).
 pub fn ping(addr: IpAddr) -> Option<u64> {
     const PING_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(1000);
 

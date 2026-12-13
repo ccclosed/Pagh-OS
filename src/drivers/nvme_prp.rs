@@ -1,30 +1,8 @@
 //! Чистое планирование передач для драйвера NVMe.
-//!
-//! Ничто здесь не трогает MMIO, PMM или аллокатор. Модуль включается дословно в
-//! `host-tests` (`#[path]`, см. `host-tests/src/properties/nvme_io.rs`), так что
-//! арифметика, которую исполняет ядро, фаззится и на хосте. Три части легко
-//! ошибить на единицу и потому изолированы здесь:
-//!
-//! * **Построение PRP** (NVMe Base Spec §3.3.3): PRP1 — первая data-страница (с
-//!   внутристраничным байтовым смещением в младших битах), PRP2 — *адрес второй
-//!   страницы* ровно для двух страниц и *адрес PRP-list-страницы* для трёх и более.
-//!   В list-случае запись 0 списка — **вторая** страница (PRP1 уже покрывает первую),
-//!   запись 1 — третья и т.д. Ошибка на единицу здесь заставляет контроллер читать
-//!   или писать несвязанную физическую память.
-//! * **Чанкинг команд**: отображение байтового диапазона буфера вызывающего в
-//!   LBA-выровненную Read/Write-команду, влезающую в один DMA-слот. Команда
-//!   покрывает целые логические блоки, так что байты до/после диапазона внутри
-//!   первого/последнего LBA надо добить (чтения) или сохранить (записи).
-//! * **Состояние ring'а**: SQ tail и polled CQ head/phase-tag. Phase tag
 //!   инвертируется ровно на wrap; устаревший слот никогда не должен быть
-//!   потреблён как свежее завершение.
-//!
 //! Вся адресная арифметика `core`-only и panic-free на враждебном вводе: функции
-//! возвращают `None`/`Err`, а не полагаются на предварительную валидацию
-//! вызывающим.
 
 /// The driver programs CC.MPS = 4 KiB and addresses every DMA buffer with 4 KiB
-/// pages, so PRP entries are 4 KiB pages.
 pub const PAGE_SIZE: usize = 4096;
 
 /// One PRP entry is a 64-bit physical address.
@@ -34,7 +12,6 @@ pub const PRP_ENTRY_BYTES: usize = 8;
 pub const PRP_LIST_ENTRIES: usize = PAGE_SIZE / PRP_ENTRY_BYTES;
 
 /// NLB is a 16-bit zero-based field: one command covers at most 2^16 logical
-/// blocks. `u32` is used internally for the count.
 pub const MAX_NLB: u32 = 0x1_0000;
 
 // ─── PRP construction ───────────────────────────────────────────────────────
@@ -66,22 +43,6 @@ pub struct PrpPlan {
 }
 
 /// Build the PRP1/PRP2 pair for a transfer inside one physically-contiguous
-/// scratch buffer and fill the PRP list when the transfer needs one.
-///
-/// `base_phys`/`pages` describe the whole scratch buffer; `offset` is the byte
-/// offset of the first transferred byte inside its first page and `len` the
-/// number of bytes. `list_phys` is the page-aligned PRP-list page and `list`
-/// its `u64` view.
-///
-/// Layout for `n` pages (n >= 3):
-/// ```text
-///   PRP1 = base + offset        (page 0, at `offset`)
-///   PRP2 = list_phys
-///   list[0] = base + 1 * PAGE_SIZE   (page 1)
-///   list[1] = base + 2 * PAGE_SIZE   (page 2)
-///   ...
-///   list[n-2] = base + (n-1) * PAGE_SIZE
-/// ```
 pub fn build_prp(
     base_phys: u64,
     pages: usize,
@@ -159,17 +120,7 @@ pub struct ChunkPlan {
 }
 
 /// Plan one Read/Write command for `remaining` bytes starting at `byte_off`.
-///
-/// The command always starts at an LBA boundary, so `within` bytes of the first
-/// LBA precede the caller's data and the command may cover up to `lba_size - 1`
-/// bytes past the caller's data. The command's device data starts at buffer
-/// offset 0 in the driver's slot (PRP1 offset 0); the caller's bytes sit at
-/// offset `within` **inside** that same buffer. `max_bytes` is the slot buffer
 /// size; it must be a positive multiple of `lba_size` (the driver allocates
-/// whole pages, and every NVMe LBA size is a power of two).
-///
-/// Returns `None` instead of producing a command that would not fit or would be
-/// unrepresentable in the 16-bit NLB field.
 pub fn plan_chunk(
     byte_off: u64,
     remaining: usize,
@@ -197,7 +148,6 @@ pub fn plan_chunk(
         return None;
     }
     // The command data starts at slot offset 0; `within` is where the caller's
-    // data lives inside it. `max_bytes - within` bytes are therefore available
     // to the caller, and the whole LBA-aligned command must fit the slot.
     let command_bytes = lbas_usize.checked_mul(lba_usize)?;
     if command_bytes > max_bytes || within.checked_add(data_len)? > max_bytes {
@@ -214,11 +164,6 @@ pub fn plan_chunk(
 // ─── Queue rings ────────────────────────────────────────────────────────────
 
 /// Largest power of two not exceeding both `desired` and `max_supported`.
-///
-/// CAP.MQES is zero-based, so the caller passes `MQES + 1`. NVMe does not
-/// require a power-of-two queue size, but rings that are a power of two keep
-/// the wrap arithmetic obvious; returning 0 lets the caller reject a controller
-/// too small for the requested depth instead of creating an invalid queue.
 pub fn queue_entries(desired: u32, max_supported: u32) -> u32 {
     let limit = desired.min(max_supported);
     if limit == 0 {
@@ -228,9 +173,7 @@ pub fn queue_entries(desired: u32, max_supported: u32) -> u32 {
 }
 
 /// Submission-queue tail: the next slot to write and the queue size.
-///
 /// The controller and the host must agree on the size: `IOSQ.CDW10.QSIZE` is
-/// zero-based, so a 64-entry ring is created with `63`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqRing {
     tail: u32,
@@ -257,11 +200,6 @@ impl SqRing {
 }
 
 /// Polled completion-queue head plus the expected phase tag.
-///
-/// The host zeroes the CQ memory, so every slot initially carries phase 0. The
-/// first controller pass writes phase 1 (`CqRing` starts at 1) and the tag
-/// inverts each time the head wraps. `ready` is the only test that may decide a
-/// slot holds a fresh completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CqRing {
     head: u32,
@@ -294,9 +232,7 @@ impl CqRing {
     }
 
     /// Consume the entry at the head and return its slot index.
-    ///
     /// The caller must have observed `ready(status)` for that slot first; this
-    /// only advances the ring and flips the phase on wrap.
     pub fn consume(&mut self) -> u32 {
         let slot = self.head;
         self.head += 1;

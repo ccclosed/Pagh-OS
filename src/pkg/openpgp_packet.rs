@@ -1,28 +1,7 @@
 //! Чистый слой OpenPGP *пакетов*: ASCII armor, framing пакетов, публичные ключи,
 //! подписи и clearsign-framing `Release.gpg`/`InRelease` (issue #32).
-//!
-//! Только `core` + `alloc`, без глобалов и железа — ядро компилирует этот исходник
-//! для bare-metal, а `host-tests` `#[path]`-включает его, так что свойства P51/P52
-//! идут по тем же байтам, которые будет разбирать ядро.
-//!
 //! Всё здесь **panic-free и bounded**: каждое чтение проверено на границы, каждая
-//! длина ограничена ([`MAX_ARMOR_BYTES`], [`MAX_PACKETS`], [`MAX_PACKET_BODY`],
-//! [`MAX_SIGNATURES`], [`MAX_KEY_BLOCK_BYTES`]), и некорректный ввод даёт
 //! [`PacketError`], а не панику. Это важно дважды: `panic = "abort"` убивает машину,
-//! а парсер ест байты, отданные зеркалом, которому мы ещё не доверяем.
-//!
-//! Интерпретируются только теги пакетов, нужные верификатору (6 public key, 14
-//! public subkey, 13 user ID, 2 signature); все прочие теги пропускаются по длине.
-//! Partial body lengths и indeterminate lengths **отвергаются**, а не собираются —
-//! реальные подписи Debian и наши закреплённые keyring-блоки используют только
-//! definite lengths, и отказ держит парсер без пути инкрементального буферизации,
-//! которому нужен собственный лимит памяти.
-//!
-//! Разбор намеренно терпим к *неподдерживаемым* алгоритмам (они записываются и
-//! отвергаются слоем политики), но строг к *framing*: усечённый пакет, v5/v6-ключ
-//! или signature-пакет с хвостовыми байтами — ошибка, никогда не молчаливый
-//! пропуск: и закреплённый keyring, и signature-blob зеркала — входы, смежные с
-//! атакующим.
 
 #![allow(dead_code)]
 
@@ -55,7 +34,6 @@ pub enum PacketError {
     /// An armor line exceeded [`MAX_ARMOR_LINE`].
     ArmorLineTooLong,
     /// Armor structure is broken (no blank line after the headers, no END line,
-    /// unexpected characters).
     ArmorMalformed,
     /// Base64 payload is not valid base64 (bad alphabet or padding).
     ArmorBase64,
@@ -80,10 +58,8 @@ pub enum PacketError {
     /// Public-key algorithm this verifier does not implement.
     UnsupportedAlgo(u8),
     /// Key material the parser cannot interpret (wrong MPI count, bad OID,
-    /// wrong point encoding, key material longer than the algorithm allows).
     MalformedKey,
     /// Signature packet structurally invalid (truncated subpacket, leftover
-    /// bytes, too many MPIs).
     MalformedSignature,
     /// More than [`MAX_SIGNATURES`] signature packets.
     TooManySignatures,
@@ -279,7 +255,6 @@ fn b64_value(b: u8) -> Option<u8> {
 }
 
 /// Strict base64 decode for armored payloads (`=` padding honoured, any other
-/// byte rejected).
 fn base64_decode(body: &[u8], out: &mut Vec<u8>) -> Result<(), PacketError> {
     let mut acc: u32 = 0;
     let mut n: u32 = 0;
@@ -329,9 +304,6 @@ pub struct Armored {
 }
 
 /// Decode one `-----BEGIN PGP SIGNATURE-----` armor block.
-///
-/// The CRC24 trailer is verified when present (GnuPG refuses a bad one, and a
-/// corrupted blob is indistinguishable from an edited one).
 pub fn dearmor(input: &[u8]) -> Result<Armored, PacketError> {
     if input.len() > MAX_ARMOR_BYTES {
         return Err(PacketError::TooLarge);
@@ -434,8 +406,6 @@ pub fn dearmor(input: &[u8]) -> Result<Armored, PacketError> {
 }
 
 /// Decode a signature blob that is *either* armored or already a binary packet
-/// stream. Debian serves `Release.gpg` armored; accepting the binary form costs
-/// nothing and keeps `gpg --output -` style inputs working.
 pub fn dearmor_or_binary(input: &[u8]) -> Result<Vec<u8>, PacketError> {
     let first = input.iter().find(|b| !b.is_ascii_whitespace());
     match first {
@@ -466,7 +436,6 @@ fn read_mpi<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Mpi<'a>, PacketError> 
     let bits = read_u16(buf, pos)?;
     let nbytes = (bits as usize + 7) / 8;
     // An 8192-bit MPI is the largest the algorithm tables allow; anything bigger
-    // is malformed for our purposes and refused before it can be sized.
     if nbytes > 1024 {
         return Err(PacketError::MalformedKey);
     }
@@ -504,7 +473,6 @@ pub const ALGO_ECDSA: u8 = 19;
 pub const ALGO_EDDSA: u8 = 22;
 
 /// Legacy GnuPG Ed25519 OID (`1.3.6.1.4.1.11591.15.1`). Both Debian release
-/// keys use this form, *not* the RFC 8410 one.
 pub const OID_ED25519_LEGACY: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01];
 /// RFC 8410 Ed25519 OID (`1.3.101.112`).
 pub const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
@@ -561,7 +529,6 @@ impl PublicKey<'_> {
     }
 
     /// Key size in bits as reported in diagnostics (RSA modulus bits, or the
-    /// curve size for the elliptic-curve algorithms).
     pub fn bits(&self) -> u16 {
         match self.material {
             KeyMaterial::Rsa { n, .. } => bit_len(n) as u16,
@@ -596,10 +563,6 @@ fn read_oid<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], PacketError>
 }
 
 /// Parse a v4 public-key (tag 6) or public-subkey (tag 14) packet body.
-///
-/// Unsupported algorithms are reported as [`PacketError::UnsupportedAlgo`] *with
-/// the key body still available to the caller's diagnostics*; the verifier turns
-/// that into a refusal only for keys it was asked to use.
 pub fn parse_public_key(body: &[u8]) -> Result<PublicKey<'_>, PacketError> {
     if body.len() > MAX_PACKET_BODY {
         return Err(PacketError::PacketTooLarge);
@@ -640,7 +603,6 @@ pub fn parse_public_key(body: &[u8]) -> Result<PublicKey<'_>, PacketError> {
                 return Err(PacketError::MalformedKey);
             }
             // The MPI carries the 0x40-prefixed point; `ed25519-dalek` wants the
-            // bare 32 octets.
             let raw = point.bytes;
             if raw.len() != 33 || raw[0] != 0x40 {
                 return Err(PacketError::MalformedKey);
@@ -669,7 +631,6 @@ pub fn parse_public_key(body: &[u8]) -> Result<PublicKey<'_>, PacketError> {
             };
             let raw = point.bytes;
             // Uncompressed points only; a compressed point would need a square
-            // root the verifier has no business computing.
             if raw.len() != want || raw[0] != 0x04 {
                 return Err(PacketError::MalformedKey);
             }
@@ -697,8 +658,6 @@ pub const SIG_GENERIC_CERT: u8 = 0x10;
 /// Positive User ID certification (0x13) — the level GnuPG writes for self-sigs.
 pub const SIG_POSITIVE_CERT: u8 = 0x13;
 /// Signature directly on a key (RFC 4880 §5.2.1) — hashed over the key packet
-/// body alone. This is the type GnuPG writes for "direct key" metadata, and it
-/// is distinct from the User ID certifications below.
 pub const SIG_DIRECT_KEY: u8 = 0x1F;
 /// Subkey binding signature.
 pub const SIG_SUBKEY_BINDING: u8 = 0x18;
@@ -805,8 +764,6 @@ fn parse_subpackets(area: &[u8], sig: &mut SignaturePacket<'_>) -> Result<(), Pa
                 }
             }
             // Every other subpacket stays unknown but is still hashed: the
-            // hashed area is hashed verbatim, so ignoring a subpacket's meaning
-            // never weakens the signature.
             _ => {}
         }
     }
@@ -849,7 +806,6 @@ pub fn parse_signature(body: &[u8]) -> Result<SignaturePacket<'_>, PacketError> 
     };
     parse_subpackets(hashed_area, &mut sig)?;
     // The unhashed area may legitimately repeat the issuer id; a value found in
-    // the hashed area wins (it is the authenticated one).
     let mut unhashed = SignaturePacket {
         body: &[],
         sig_type: 0,
@@ -870,7 +826,6 @@ pub fn parse_signature(body: &[u8]) -> Result<SignaturePacket<'_>, PacketError> 
     }
 
     // MPI count is algorithm-dependent; accept up to two and require the packet
-    // to be fully consumed.
     while pos < body.len() {
         if sig.mpis.len() >= 2 {
             return Err(PacketError::MalformedSignature);
@@ -904,7 +859,6 @@ pub struct KeyBlock<'a> {
     /// User ID packet bodies.
     pub uids: Vec<&'a [u8]>,
     /// Certification signatures (0x10–0x13); self-signatures and cross-signatures
-    /// by other keys both land here and are told apart by verifying them.
     pub certifications: Vec<SignaturePacket<'a>>,
     /// Subkeys with their bindings.
     pub subkeys: Vec<Subkey<'a>>,
@@ -913,13 +867,6 @@ pub struct KeyBlock<'a> {
 }
 
 /// Walk a pinned keyring block into its primary key, certifications, subkeys and
-/// revocations.
-///
-/// Tolerant by design: packets this verifier does not use (trust packets, other
-/// keys' cross-certifications, primary-key-binding signatures) are ignored, and
-/// an *unsupported algorithm* is left for the policy layer to judge. Structural
-/// damage — a truncated packet, a second primary key, a malformed signature —
-/// is an error: the block is a compile-time constant of the trust store, so
 /// anything unexpected in it is a generated-artifact bug and must fail closed.
 pub fn parse_key_block(block: &[u8]) -> Result<KeyBlock<'_>, PacketError> {
     if block.len() > MAX_KEY_BLOCK_BYTES {
@@ -955,8 +902,6 @@ pub fn parse_key_block(block: &[u8]) -> Result<KeyBlock<'_>, PacketError> {
                 let sig = parse_signature(pkt.body)?;
                 match sig.sig_type {
                     // User ID certifications (0x10–0x13) and signatures directly
-                    // on the key (0x1F): both can carry the primary key's flags
-                    // and expiry and are told apart when they are verified.
                     SIG_GENERIC_CERT..=SIG_POSITIVE_CERT | SIG_DIRECT_KEY => {
                         if subkeys.is_empty() {
                             certifications.push(sig);
@@ -1000,10 +945,6 @@ pub struct Clearsigned<'a> {
     /// Headers before the blank line (`Hash: SHA256`, `Comment:` …).
     pub headers: Vec<ArmorHeader>,
     /// The clear text exactly as it appears in the armor, **including** the line
-    /// ending that separates it from the signature block (so for Debian's
-    /// `InRelease` this is byte-identical to the standalone `Release` file, which
-    /// is what the apt trust chain parses). Armor line endings, dash escapes and
-    /// trailing whitespace are untouched.
     pub text: &'a [u8],
     /// The armored signature block that follows the clear text.
     pub signature: &'a [u8],
@@ -1011,15 +952,8 @@ pub struct Clearsigned<'a> {
 
 impl Clearsigned<'_> {
     /// The signed byte string: the clear text after dash-unescaping, with every
-    /// line's trailing whitespace removed, lines joined by CRLF and **no** line
-    /// ending before the signature block (RFC 4880 §7.1).
-    ///
-    /// This is exactly what GnuPG hashes — verified against live Debian
-    /// `InRelease` and against synthetic fixtures with trailing whitespace and a
-    /// dash-escaped line in P52.
     pub fn canonical_text(&self) -> Vec<u8> {
         // The line ending before the signature header is not part of the signed
-        // text (RFC 4880 §7.1); the armor always writes one.
         let text = if self.text.ends_with(b"\r\n") {
             &self.text[..self.text.len() - 2]
         } else if self.text.ends_with(b"\n") {
@@ -1052,7 +986,6 @@ impl Clearsigned<'_> {
 }
 
 /// Parse a clear-signed message: headers, clear text and the trailing armored
-/// signature block.
 pub fn parse_clearsigned(input: &[u8]) -> Result<Clearsigned<'_>, PacketError> {
     if input.len() > MAX_CLEARSIGN_BYTES {
         return Err(PacketError::TooLarge);
@@ -1136,8 +1069,6 @@ pub fn parse_clearsigned(input: &[u8]) -> Result<Clearsigned<'_>, PacketError> {
     };
 
     // The clear text keeps its framing exactly as armored (including the line
-    // ending before the signature header); `canonical_text` removes that ending
-    // when it computes what was signed.
     Ok(Clearsigned {
         headers,
         text: &input[body_start..text_end],

@@ -135,6 +135,8 @@ proptest! {
     /// unbounded growth, never a slot placed past the limit.
     #[test]
     fn bounded_alloc_is_all_or_nothing(min in 0usize..4096, limit in 1usize..2048) {
+        // Слоты 0..3 заняты при старте: свободный индекс есть только с 3.
+        const OCCUPIED: usize = 3;
         let mut table: FdSlots<u32> =
             FdSlots::from_slots(vec![Some(0u32), Some(1u32), Some(2u32)]);
         let before = table.len();
@@ -149,7 +151,9 @@ proptest! {
             }
             Err(TableFull) => {
                 prop_assert_eq!(table.len(), before);
-                prop_assert!(min >= limit);
+                // Отказ законен и при `min < limit`, если `limit` не выходит за
+                // занятый префикс: `min=0, limit=1` не имеет свободного слота.
+                prop_assert!(limit <= OCCUPIED || min >= limit);
             }
         }
     }

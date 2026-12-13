@@ -1,34 +1,11 @@
 //! Чистый разбор configuration descriptor USB: HID-интерфейсы и RNDIS-пара.
-//!
-//! Драйверу нужны ВСЕ HID-интерфейсы конфигурации, а не только первый: композитная
-//! клавиатура (например, R82HE) выставляет boot-клавиатуру на интерфейсе 0 и
-//! consumer/system-управление на следующих, и привязка только первого работает для
-//! печати, но в одном шаге от того, чтобы принять report-protocol vendor-коллекцию
-//! за boot-клавиатуру. Этот модуль обходит весь configuration descriptor и
-//! возвращает каждый HID-интерфейс с данными эндпоинтов, нужными слою xHCI;
-//! политика того, какие интерфейсы привязывать, живёт в `usb_hid_report`.
-//!
-//! Тот же обход находит пару интерфейсов RNDIS: communication-интерфейс с
-//! interrupt-IN статусом и CDC Data с bulk-IN/bulk-OUT. Устройство выбирает
-//! class/subclass/protocol по-разному (RNDIS, wireless controller, CDC ACM
-//! vendor), поэтому распознавание идёт по набору известных троек, а не по
-//! VID:PID.
-//!
-//! Только `alloc`, без зависимостей, поэтому host property-тесты включают точный
-//! исходник, который компилирует ядро (`host-tests/src/lib.rs`), и могут подавать
-//! испорченные/усечённые дескрипторы, которых не пришлёт реальное устройство.
 
 use alloc::vec::Vec;
 
 /// Один HID-интерфейс и его первый interrupt-IN эндпоинт.
-///
-/// Возвращается только настройка по умолчанию (`bAlternateSetting == 0`): драйвер
-/// никогда не выбирает альтернативную настройку, поэтому сбор эндпоинтов alt-1
-/// конфигурировал бы то, что устройство сейчас не выставляет.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidIface {
     /// `bConfigurationValue` из configuration descriptor (его принимает
-    /// SET_CONFIGURATION).
     pub config_value: u8,
     /// `bInterfaceNumber`.
     pub interface: u8,
@@ -39,7 +16,6 @@ pub struct HidIface {
     /// Адрес эндпоинта; установленный бит 7 означает IN.
     pub ep_addr: u8,
     /// `wMaxPacketSize` ровно как в endpoint descriptor (биты 11-12 high-speed
-    /// значения — множитель, а не размер в байтах).
     pub max_packet: u16,
     /// `bInterval` (интервал опроса; xHCI интерпретирует его по скорости).
     pub interval: u8,
@@ -51,12 +27,7 @@ const DESC_INTERFACE: u8 = 4;
 const DESC_ENDPOINT: u8 = 5;
 
 /// Обойти configuration descriptor и вернуть каждый HID-интерфейс (class 3) с
-/// interrupt-IN эндпоинтом.
-///
-/// Разбор намеренно тотальный: усечённый или лживый дескриптор не может вызвать
 /// panic или зациклиться (каждый шаг ограничен срезом), он лишь вернёт меньше
-/// интерфейсов. HID-интерфейс, чей эндпоинт не interrupt-IN, пропускается:
-/// interrupt-OUT-only интерфейс не может давать ввод.
 pub fn parse_hid_interfaces(conf: &[u8]) -> Vec<HidIface> {
     let mut out = Vec::new();
     let Some(&config_value) = conf.get(5) else {
@@ -64,11 +35,8 @@ pub fn parse_hid_interfaces(conf: &[u8]) -> Vec<HidIface> {
     };
     let mut i = 0usize;
     // (bInterfaceNumber, bInterfaceSubClass, bInterfaceProtocol) HID-интерфейса,
-    // которому принадлежит следующий endpoint descriptor, если это HID-интерфейс в
-    // настройке по умолчанию.
     let mut current: Option<(u8, u8, u8)> = None;
     // Используется только первый interrupt-IN эндпоинт интерфейса; второй относится к
-    // раскладке, которую драйвер не опрашивает.
     let mut have_ep = false;
     while i + 2 <= conf.len() {
         let len = conf[i] as usize;
@@ -108,7 +76,6 @@ pub fn parse_hid_interfaces(conf: &[u8]) -> Vec<HidIface> {
             }
         }
         // Неизвестные/HID class-дескрипторы пропускаются по своему bLength — так обход
-        // остаётся выровненным.
         i += len;
     }
     out
@@ -117,10 +84,6 @@ pub fn parse_hid_interfaces(conf: &[u8]) -> Vec<HidIface> {
 // ─── RNDIS: communication + CDC Data ────────────────────────────────────────
 
 /// Пара интерфейсов RNDIS и все эндпоинты, нужные драйверу.
-///
-/// `config_value` принимает SET_CONFIGURATION. `comm_interface` — интерфейс,
-/// которому адресуются class-запросы SEND/GET_ENCAPSULATED_COMMAND; он же несёт
-/// interrupt-IN уведомления. `data_interface` — CDC Data с bulk-парой.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RndisIface {
     /// `bConfigurationValue` конфигурации, в которой нашлась пара.
@@ -166,11 +129,6 @@ struct DataCandidate {
 }
 
 /// Распознать communication-интерфейс RNDIS по тройке class/subclass/protocol.
-///
-/// Известные варианты одной и той же структуры: RNDIS (EF/04/01), wireless
-/// controller (E0/01/03) и «ACM flavour» (02/02/FF), которым пользуются и
-/// телефоны, и QEMU. CDC ECM (02/06/..) сюда намеренно не входит: у него другая
-/// семантика управления, а драйвера для неё нет.
 fn is_rndis_comm(class: u8, subclass: u8, protocol: u8) -> bool {
     (class == 0xEF && subclass == 0x04 && protocol == 0x01)
         || (class == 0xE0 && subclass == 0x01 && protocol == 0x03)
@@ -190,16 +148,6 @@ fn is_interrupt_in(ep: EpInfo) -> bool {
 }
 
 /// Обойти configuration descriptor и вернуть первую полную пару RNDIS.
-///
-/// Разбор тотальный, как у [`parse_hid_interfaces`]: испорченный bLength не
-/// паникует и не зацикливает обход. Пара собирается только из настройки по
-/// умолчанию (alt 0) и только когда у communication-интерфейса есть interrupt-IN,
-/// а у data-интерфейса — обе bulk-стороны: половина пары бесполезна, и выдавать
-/// её за устройство было бы хуже, чем не найти ничего.
-///
-/// Data-интерфейс ищется сначала как соседний по номеру (`comm + 1`, обычная
-/// раскладка IAD), затем — как первый свободный. Это покрывает устройства,
-/// которые нумеруют интерфейсы не подряд, не привязывая к конкретному VID:PID.
 pub fn parse_rndis_interfaces(conf: &[u8]) -> Option<RndisIface> {
     if conf.len() < 9 || conf[0] < 9 || conf[1] != DESC_CONFIG {
         return None;
@@ -266,7 +214,6 @@ pub fn parse_rndis_interfaces(conf: &[u8]) -> Option<RndisIface> {
             } else if kind == 2 {
                 if let Some(d) = data.as_mut() {
                     // bmAttributes, биты 0-1: 2 — bulk. Проверка направления
-                    // разделяет пару, даже если устройство перепутало порядок.
                     let bulk = conf[i + 3] & 0x03 == 2;
                     if bulk && ep.addr & 0x80 != 0 && d.bulk_in.addr == 0 {
                         d.bulk_in = ep;
@@ -277,7 +224,6 @@ pub fn parse_rndis_interfaces(conf: &[u8]) -> Option<RndisIface> {
             }
         }
         // Неизвестные class-дескрипторы (CDC functional, IAD) пропускаются по
-        // bLength, поэтому обход остаётся выровненным.
         i += len;
     }
     if let Some(c) = comm.take() {
@@ -334,11 +280,6 @@ pub fn parse_rndis_interfaces(conf: &[u8]) -> Option<RndisIface> {
 // ─── Mass storage: Bulk-Only Transport (class 8/6/0x50) ─────────────────────
 
 /// Один интерфейс USB mass storage (BOT): обе bulk-точки и их максимальные
-/// пакеты.
-///
-/// Phase 1 обслуживает только LUN 0 и только первое полное устройство на
-/// интерфейсе. `interface` нужен для class-запросов `GET_MAX_LUN` и
-/// Bulk-Only Reset (`wIndex`); `config_value` — для SET_CONFIGURATION.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MscIface {
     /// `bConfigurationValue` конфигурации, в которой найден интерфейс.
@@ -356,14 +297,6 @@ pub struct MscIface {
 }
 
 /// Найти первый mass-storage интерфейс BOT (class 8, subclass 6, protocol
-/// 0x50) с обеими bulk-точками в настройке по умолчанию (alt 0).
-///
-/// Разбор тотальный: испорченный bLength не паникует и не зацикливает обход,
-/// а половина пары (только IN или только OUT) интерфейсом не считается —
-/// устройство без data-стадии в одну сторону не может быть диском.
-///
-/// Multi-LUN здесь не различается: интерфейс один, LUN выбирается CBW-полем,
-/// и Phase 1 его не читает (всегда 0).
 pub fn parse_msc_interfaces(conf: &[u8]) -> Option<MscIface> {
     if conf.len() < 9 || conf[0] < 9 || conf[1] != DESC_CONFIG {
         return None;
@@ -382,7 +315,6 @@ pub fn parse_msc_interfaces(conf: &[u8]) -> Option<MscIface> {
         let kind = conf[i + 1];
         if kind == DESC_INTERFACE && len >= 9 {
             // Закрыть предыдущий интерфейс: только полная пара становится
-            // результатом, и только если это был наш класс.
             if current && in_ep.is_some() && out_ep.is_some() {
                 let (in_addr, in_mps) = in_ep.unwrap();
                 let (out_addr, out_mps) = out_ep.unwrap();
@@ -460,7 +392,6 @@ mod msc_tests {
     }
 
     /// QEMU `usb-storage`: один интерфейс 08/06/50, bulk-IN 0x81 и bulk-OUT
-    /// 0x02, high-speed max packet 512, bConfigurationValue 1.
     fn qemu_msc_config() -> alloc::vec::Vec<u8> {
         let mut body = alloc::vec::Vec::new();
         body.extend(iface_desc(0, 0, 8, 6, 0x50));

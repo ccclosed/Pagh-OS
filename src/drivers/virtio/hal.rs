@@ -1,26 +1,4 @@
 // drivers/virtio/hal.rs — реализация `virtio_drivers::Hal` для pagh
-// 64-битное ядро ОС x86_64 на Rust (#![no_std])
-//
-// `PaghHal` мостит hardware-abstraction layer крейта `virtio-drivers` к менеджеру
-// физической памяти pagh (`pmm`) и менеджеру виртуальной памяти (`vmm`). Крейт
-// использует этот трейт для каждой DMA-аллокации, маппинга MMIO BAR и
-// share/unshare буфера во время работы virtqueue. `PhysAddr` в virtio-drivers
-// 0.11 — `usize`.
-//
-// Физическая непрерывность DMA (R4): вся физическая RAM identity-mapped в верхнюю
-// половину через HHDM, но куча ядра (`memory::heap`) мапит *один независимо
-// аллоцированный физический кадр на виртуальную страницу*. Буфер, отданный в
-// `share`, поэтому *виртуально* непрерывен, но может быть *физически*
-// фрагментирован при пересечении границы страницы. Вернуть `virt_to_phys` только
-// первого байта значило бы заставить устройство DMA'ить в чужие физические кадры
-// за первой страницей. Чтобы оставаться корректным, `share` проверяет, физически
-// непрерывны ли страницы буфера; если нет — аллоцирует физически непрерывный
-// bounce-буфер, копирует байты согласно `BufferDirection` и отдаёт устройству
-// физическую базу bounce (чей первый байт — первый байт буфера). `unshare`
-// переносит байты обратно в буфер ядра для направлений, куда пишет устройство, и
-// освобождает bounce-кадры. Физически непрерывные буферы (single-page / уже
-// непрерывный случай, включая области `dma_alloc`) идут неизменным прямым путём
-// без bounce-аллокации.
 use core::ptr::NonNull;
 
 use alloc::collections::BTreeMap;
@@ -34,7 +12,6 @@ use crate::sync::spinlock::Spinlock;
 const PAGE_SIZE: u64 = 4096;
 
 /// Учёт одного in-flight bounce-буфера, ключ в [`BOUNCE`] — device-visible
-/// физическая база, возвращённая из [`PaghHal::share`].
 struct BounceRecord {
     /// Kernel virtual base of the original (fragmented) buffer.
     orig_ptr: *mut u8,
@@ -52,20 +29,12 @@ struct BounceRecord {
 // shared the buffer. The single-owner share/unshare discipline guarantees the
 // record is produced and consumed by the paired `share`/`unshare` calls and is
 // never used to alias the buffer concurrently, so moving the record (and its
-// pointer) across the spinlock boundary is sound.
 unsafe impl Send for BounceRecord {}
 
 /// Registry of active bounce buffers, keyed by the bounce physical base. Only
-/// fragmented buffers are recorded here; the contiguous direct path inserts
-/// nothing, so the map stays bounded by the number of in-flight bounced
-/// buffers.
 static BOUNCE: Spinlock<BTreeMap<u64, BounceRecord>> = Spinlock::new(BTreeMap::new());
 
 /// The pagh implementation of `virtio_drivers::Hal`.
-///
-/// Zero-sized: all state lives in the global `pmm`/`vmm` and the [`BOUNCE`]
-/// registry. Usable as the `H` type parameter for `VirtIOBlk<PaghHal, _>` /
-/// `VirtIONet<PaghHal, _>`.
 pub struct PaghHal;
 
 /// Number of physical pages a `[vaddr, vaddr + len)` range spans.
@@ -80,8 +49,6 @@ fn pages_spanned(vaddr: u64, len: usize) -> usize {
 
 /// Whether the `len` bytes starting at `vaddr` are backed by physically
 /// contiguous frames: each spanned page's `virt_to_phys` must equal the first
-/// spanned page's physical base plus `page_index * PAGE_SIZE`. Sub-page and
-/// single-page buffers are always contiguous.
 fn is_phys_contiguous(vaddr: u64, len: usize) -> bool {
     let spanned = pages_spanned(vaddr, len);
     if spanned <= 1 {
@@ -105,17 +72,8 @@ fn is_phys_contiguous(vaddr: u64, len: usize) -> bool {
 // `dma_alloc` returns a page-aligned, zeroed, physically-contiguous region of
 // `pages * 4096` bytes whose virtual pointer is the unique HHDM mapping of the
 // returned physical address (so it aliases no other live allocation until
-// `dma_dealloc`); `mmio_phys_to_virt` returns the unique HHDM mapping of an
-// MMIO BAR; `share`/`unshare` give the device a physically-contiguous view of
-// the buffer (directly when already contiguous, otherwise via a bounce buffer)
-// and reconcile the bytes on share and unshare.
 unsafe impl Hal for PaghHal {
     /// Allocate `pages` physically-contiguous frames, zero them, and return the
-    /// physical base plus the HHDM virtual pointer (`vaddr == phys_to_virt(paddr)`).
-    ///
-    /// Allocation failure is boot-fatal (the device cannot operate without its
-    /// DMA region), so we `expect` rather than return a sentinel — consistent
-    /// with the kernel's existing boot-time fatal handling.
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         let paddr = pmm::alloc_frames_contiguous(pages)
             .expect("PaghHal::dma_alloc: out of contiguous DMA frames");
@@ -136,29 +94,14 @@ unsafe impl Hal for PaghHal {
     }
 
     /// Free a region previously returned by [`Self::dma_alloc`].
-    ///
     /// # Safety
     /// `paddr`/`pages` must be the values returned by a prior `dma_alloc` that
-    /// has not yet been freed.
     unsafe fn dma_dealloc(paddr: PhysAddr, _vaddr: NonNull<u8>, pages: usize) -> i32 {
         pmm::free_frames_contiguous(paddr as u64, pages);
         0
     }
 
     /// Translate an MMIO BAR physical address to a higher-half virtual pointer.
-    ///
-    /// MMIO BARs are reached through the HHDM window, but the HHDM only
-    /// *direct-maps* the RAM Limine reported (typically up to a few GiB). QEMU
-    /// places virtio devices' 64-bit memory BARs in the high PCI MMIO window
-    /// *above* the top of the HHDM, so those pages are not present in the page
-    /// tables even though their HHDM virtual address is well-defined. We
-    /// therefore call `vmm::map_mmio`, which page-maps the region at its HHDM
-    /// virtual address (`phys_to_virt(paddr)`) with `NO_CACHE | NO_EXECUTE` and
-    /// returns that base. For a BAR already inside the direct-mapped window this
-    /// simply re-establishes the same mapping; for a high BAR it creates the
-    /// missing entries. Mapping failure is boot-fatal (the device cannot operate
-    /// without its registers), consistent with the kernel's boot-time handling.
-    ///
     /// # Safety
     /// `paddr`/`size` must describe a valid MMIO region of the device.
     unsafe fn mmio_phys_to_virt(paddr: PhysAddr, size: usize) -> NonNull<u8> {
@@ -169,20 +112,8 @@ unsafe impl Hal for PaghHal {
     }
 
     /// Share a kernel buffer with the device and return a device-visible
-    /// physical base whose first byte corresponds to the buffer's first byte.
-    ///
-    /// If the buffer's spanned pages are physically contiguous (always true for
-    /// single-page / sub-page buffers and for `dma_alloc` regions) the device
-    /// can DMA directly, so we return `virt_to_phys` of the first byte. If the
-    /// buffer is physically fragmented (the normal kernel-heap case once it
-    /// crosses a page boundary), we allocate a physically-contiguous bounce
-    /// buffer of `ceil(len / 4096)` frames, copy the bytes into it for
-    /// device-readable directions, record it in [`BOUNCE`], and return the
-    /// bounce physical base instead.
-    ///
     /// # Safety
     /// `buffer` must be a valid pointer to a non-empty memory range not
-    /// accessed by any other thread for the duration of the call.
     unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> PhysAddr {
         let ptr = buffer.cast::<u8>().as_ptr();
         let vaddr = ptr as u64;
@@ -230,12 +161,6 @@ unsafe impl Hal for PaghHal {
     }
 
     /// Unshare a buffer previously shared with the device.
-    ///
-    /// For a buffer that took the direct (contiguous) path there is no registry
-    /// entry and nothing to do. For a bounced buffer we look up its record,
-    /// copy the bounce contents back into the kernel buffer for device-written
-    /// directions (`DeviceToDriver`/`Both`), and free the bounce frames.
-    ///
     /// # Safety
     /// `paddr` must be the value returned by the corresponding `share` call.
     unsafe fn unshare(paddr: PhysAddr, _buffer: NonNull<[u8]>, _direction: BufferDirection) {

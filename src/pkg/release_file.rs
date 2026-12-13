@@ -1,28 +1,5 @@
 //! Чистый парсер тела Debian `Release` / `InRelease` (issue #32).
-//!
-//! `Release` — RFC822-подобный: поля `Key: value`, затем одна или несколько
-//! digest-*секций* (`MD5Sum:`, `SHA1:`, `SHA256:`, `SHA512:`), чьи записи —
-//! continuation-строки вида
-//!
-//! ```text
-//!  <64 hex> <size> <pool-relative path>
-//! ```
-//!
-//! Цепочка доверия apt использует из него ровно одно: **SHA-256 и размер** варианта
-//! `Packages`, который собирается разбирать. Всё остальное (suite, codename, даты,
-//! `Acquire-By-Hash`) читается для policy-проверок в `pkg::apt` и диагностики.
-//!
 //! ## Почему важен заголовок секции
-//!
-//! Записи `MD5Sum` — 32 hex-символа, `SHA1` — 40: парсер, сканирующий весь файл на
-//! «hex + size + path», с удовольствием принял бы MD5-строку за дайджест
-//! `Packages.gz`. Поэтому парсер отслеживает текущую секцию и собирает записи только
-//! внутри `SHA256:`, которую покрывает подпись — намеренный fail-closed выбор:
-//! некорректная или неизвестная секция просто не даёт записи, и вызывающий
-//! отказывает.
-//!
-//! Всё здесь только `core` + `alloc`, так что ядро компилирует исходник для
-//! bare-metal, а `host-tests` `#[path]`-включает его (P54).
 
 #![allow(dead_code)]
 
@@ -30,11 +7,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// Maximum accepted `Release` body (the live `stable` `InRelease` is ~140 KiB;
-/// this leaves room for growth while keeping the parse bounded).
 pub const MAX_RELEASE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum digest entries kept from the `SHA256:` section (the live `stable`
-/// `Release` lists ~1400).
 pub const MAX_RELEASE_ENTRIES: usize = 4096;
 
 /// One `SHA256:` section entry.
@@ -49,10 +24,7 @@ pub struct ReleaseEntry {
 }
 
 /// A date-valued field (`Date:`, `Valid-Until:`).
-///
-/// The three cases are kept apart on purpose: an *absent* field imposes no
 /// policy, while a field that is present but unparsable must fail closed — the
-/// caller cannot tell "expired" from "garbage" otherwise.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DateField {
     /// The field is not present.
@@ -101,7 +73,6 @@ pub struct Release {
     /// `SHA256:` entries, in file order.
     pub sha256: Vec<ReleaseEntry>,
     /// True if the body exceeded [`MAX_RELEASE_BYTES`] and parsing stopped early
-    /// (the caller refuses: a partial digest list cannot be trusted).
     pub truncated: bool,
 }
 
@@ -112,8 +83,6 @@ impl Release {
     }
 
     /// True if `suite` matches either `Suite:` or `Codename:` (Debian's `stable`
-    /// alias and its codename are both legitimate names for the same suite).
-    /// An empty suite on either side is not a mismatch.
     pub fn matches_suite(&self, suite: &str) -> bool {
         if self.suite.is_empty() && self.codename.is_empty() {
             return true;
@@ -148,11 +117,6 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Parse a `Release` body (the clear text of `InRelease`, or the `Release` file
-/// as served).
-///
-/// Robust and total: unknown fields and unknown sections are ignored, CRLF is
-/// tolerated, and a malformed digest line is dropped (leaving *no* entry for that
-/// path, which the caller treats as a refusal rather than as "nothing to check").
 pub fn parse_release(text: &[u8]) -> Release {
     let mut out = Release::default();
     if text.len() > MAX_RELEASE_BYTES {
@@ -161,7 +125,6 @@ pub fn parse_release(text: &[u8]) -> Release {
     let limit = core::cmp::min(text.len(), MAX_RELEASE_BYTES);
 
     // Section state: `None` outside a digest section, `Some(true)` inside
-    // `SHA256:`, `Some(false)` inside any other digest section.
     let mut in_sha256: Option<bool> = None;
 
     for raw_line in text[..limit].split(|&b| b == b'\n') {
@@ -193,7 +156,6 @@ pub fn parse_release(text: &[u8]) -> Release {
         }
 
         // A non-continuation line ends any section and is either a section header
-        // or a field.
         in_sha256 = None;
         let Some(colon) = line.find(':') else {
             continue;
@@ -222,10 +184,6 @@ fn split_list(value: &str) -> Vec<String> {
 }
 
 /// Parse a `Release` timestamp such as `Sat, 12 Sep 2026 07:55:41 UTC`.
-///
-/// Only UTC (`UTC`/`GMT`) is accepted — a `Release` is served in UTC, and
-/// interpreting an unknown zone as local time would silently shift the
-/// `Valid-Until` decision.
 pub fn parse_date(value: &str) -> DateField {
     if value.trim().is_empty() {
         return DateField::Malformed;
@@ -288,7 +246,6 @@ pub fn parse_date(value: &str) -> DateField {
 }
 
 /// Days since 1970-01-01 for a proleptic-Gregorian date (Howard Hinnant's
-/// `days_from_civil`), valid for the `Release` date range.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;

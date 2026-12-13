@@ -1,18 +1,9 @@
 //! `LineEditor`: модель буфер + курсор с чистыми операциями
-//! вставки/удаления/перемещения.
-//!
-//! Курсор хранится в **символьных** единицах (не байтах), чтобы редактор
-//! оставался корректным вокруг многобайтового UTF-8 (R11.6). Каждая операция
 //! сохраняет два инварианта:
-//!   * `cursor <= buf.chars().count()`
-//!   * `buf.len() <= MAX_CMD_LEN` (длина в байтах ограничена, R11.1)
-//! и никогда не разрезает многобайтовый символ UTF-8 — любая индексация
-//! отображает символьный индекс в байтовый через `char_indices`.
 
 use alloc::string::String;
 
 /// Максимальная длина командной строки в байтах. Совпадает с константой
-/// shell в `shell/mod.rs`, чтобы редактор и старый цикл чтения сходились на капе.
 const MAX_CMD_LEN: usize = 256;
 
 /// Редактируемая строка текста с курсором между символами.
@@ -41,7 +32,6 @@ impl LineEditor {
     }
 
     /// Отобразить символьный индекс в соответствующий байтовый в `buf`.
-    /// `char_idx == число символов` отображается в `buf.len()` (на один за концом).
     fn byte_index(&self, char_idx: usize) -> usize {
         match self.buf.char_indices().nth(char_idx) {
             Some((byte_idx, _)) => byte_idx,
@@ -50,8 +40,6 @@ impl LineEditor {
     }
 
     /// Дописать столько `line`, сколько влезает в `MAX_CMD_LEN` байт в `buf`,
-    /// никогда не разрезая символ, и вернуть число добавленных символов.
-    /// Используется конструкторами/`set_line`, чтобы заданные строки уважали байтовый кап.
     fn push_bounded(buf: &mut String, line: &str) -> usize {
         let mut count = 0;
         for ch in line.chars() {
@@ -65,8 +53,6 @@ impl LineEditor {
     }
 
     /// Вставить `ch` в курсор, сдвинув суффикс вправо, и продвинуть курсор на
-    /// один (R1.3). Вставка отбрасывается, если она вывела бы буфер за
-    /// `MAX_CMD_LEN` байт (R11.1).
     pub fn insert(&mut self, ch: char) {
         if self.buf.len() + ch.len_utf8() > MAX_CMD_LEN {
             return;
@@ -77,7 +63,6 @@ impl LineEditor {
     }
 
     /// Backspace: удалить символ перед курсором и сдвинуться влево
-    /// (R1.4). Возвращает `true`, если буфер изменился.
     pub fn delete_back(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -89,7 +74,6 @@ impl LineEditor {
     }
 
     /// Delete: удалить символ в курсоре, оставив курсор на месте
-    /// (R1.5). Возвращает `true`, если буфер изменился.
     pub fn delete_fwd(&mut self) -> bool {
         if self.cursor >= self.char_count() {
             return false;
@@ -100,11 +84,6 @@ impl LineEditor {
     }
 
     /// Заменить диапазон символов `[from, to)` ничем, поставив курсор в `from`.
-    ///
-    /// Индексы в символьных единицах, как и везде в типе. Вне диапазона или
-    /// инвертированный диапазон клампится, а не отвергается, так что выделение,
-    /// выходящее за любой конец строки, всё равно удаляет существующую часть.
-    /// Возвращает, было ли что удалено.
     pub fn replace_range(&mut self, from: usize, to: usize) -> bool {
         let count = self.char_count();
         let from = from.min(count);
@@ -121,7 +100,6 @@ impl LineEditor {
     }
 
     /// Сдвинуть курсор на символ влево, клампя в начале (R1.1).
-    /// Возвращает `true`, если курсор сдвинулся.
     pub fn move_left(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -131,7 +109,6 @@ impl LineEditor {
     }
 
     /// Сдвинуть курсор на символ вправо, клампя в конце (R1.1).
-    /// Возвращает `true`, если курсор сдвинулся.
     pub fn move_right(&mut self) -> bool {
         if self.cursor >= self.char_count() {
             return false;
@@ -151,8 +128,6 @@ impl LineEditor {
     }
 
     /// Заменить буфер на `line` и поставить курсор в конец. Используется для
-    /// recall истории и дополнения. Новая строка ограничена `MAX_CMD_LEN` байт и
-    /// никогда не разрезает символ.
     pub fn set_line(&mut self, line: &str) {
         self.buf.clear();
         self.cursor = Self::push_bounded(&mut self.buf, line);

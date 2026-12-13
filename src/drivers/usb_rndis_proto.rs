@@ -1,22 +1,5 @@
 //! Чистый протокол RNDIS: сообщения управления и data-пакеты.
-//!
-//! RNDIS — это NDIS поверх USB: хост посылает сообщения в
-//! SEND_ENCAPSULATED_COMMAND, читает ответы GET_ENCAPSULATED_RESPONSE, а
-//! Ethernet-кадры ходят по bulk-паре в конвертах RNDIS. Все сообщения —
-//! little-endian структуры фиксированной раскладки; здесь живут их сборка и
-//! разбор, без USB-транспорта, чтобы host-тесты исполняли тот же исходник, что
-//! компилирует ядро, и могли подавать усечённые/лживые ответы.
-//!
 //! Инварианты разбора:
-//!   * ни одно поле длины из устройства не используется без проверки границ;
-//!   * ответ считается ответом только при совпадении типа завершения;
-//!     `RequestId` проверяет вызывающий, потому что повторы — его политика;
-//!   * data-конверт несёт 8-байтный префикс (тип и полная длина), а
-//!     `DataOffset` отсчитывается от его конца. Поэтому кадр начинается по
-//!     `8 + DataOffset`, а не по `DataOffset`: это раскладка RNDIS, и на ней
-//!     сходятся и телефон, и эмулятор.
-//!
-//! Модуль только `core` + `alloc` и самодостаточен.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -39,7 +22,6 @@ pub const CMPLT_RESET: u32 = 0x8000_0006;
 pub const CMPLT_KEEPALIVE: u32 = 0x8000_0008;
 
 /// Завершение RNDIS с ошибкой; отличать успех от отказа обязательно, иначе
-/// интерфейс поднимается с невалидным MAC и молча не получает DHCP.
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;
 
 // ─── OID ────────────────────────────────────────────────────────────────────
@@ -50,20 +32,15 @@ pub const OID_802_3_PERMANENT_ADDRESS: u32 = 0x0101_0101;
 pub const OID_802_3_CURRENT_ADDRESS: u32 = 0x0101_0102;
 
 /// Направленный unicast | multicast | broadcast | all-multicast. Ненулевой
-/// фильтр переводит устройство в состояние, в котором оно начинает гонять
-/// кадры; promiscuous не нужен стеку.
 pub const PACKET_FILTER_DEFAULT: u32 = 0x0000_000F;
 
 /// Максимальный размер одного RNDIS-конверта, который драйвер готов принять.
-/// Ethernet-кадр 1518 + 44-байтный заголовок; запас на выравнивание.
 pub const MAX_TRANSFER: usize = 2048;
 
 /// Размер заголовка data-конверта: 11 dword (тип, длина, смещение/длина данных,
-/// OOB/per-packet поля, VcHandle, резерв).
 pub const DATA_HEADER: usize = 44;
 
 /// `DataOffset` конверта, который строит драйвер: данные сразу за заголовком,
-/// то есть 44 - 8 (смещение считается от конца 8-байтного префикса).
 pub const DATA_OFFSET: u32 = (DATA_HEADER - 8) as u32;
 
 fn le32(buf: &[u8], at: usize) -> Option<u32> {
@@ -90,11 +67,6 @@ pub fn encode_initialize(xid: u32, max_transfer: u32) -> Vec<u8> {
 }
 
 /// QUERY_MSG: 28 байт заголовка + `info_len` байт информационного буфера.
-///
-/// Информационный буфер нулевой, но его длина не ноль: часть устройств (и
-/// эмулятор) отвергает запрос, у которого `InformationBufferOffset` указывает
-/// ровно на конец сообщения. `info_len` — требование вызывающего (4 для
-/// physical medium, 48 для MAC), а не догадка драйвера.
 pub fn encode_query(xid: u32, oid: u32, info_len: usize) -> Vec<u8> {
     let mut msg = vec![0u8; 28 + info_len];
     put32(&mut msg, 0, MSG_QUERY);
@@ -122,7 +94,6 @@ pub fn encode_set(xid: u32, oid: u32, value: u32) -> Vec<u8> {
 }
 
 /// KEEPALIVE_MSG: 12 байт; устройство обязано ответить, иначе связь считается
-/// потерянной.
 pub fn encode_keepalive(xid: u32) -> Vec<u8> {
     let mut msg = vec![0u8; 12];
     put32(&mut msg, 0, MSG_KEEPALIVE);
@@ -173,14 +144,12 @@ pub fn parse_initialize_complete(buf: &[u8]) -> Option<InitComplete> {
     Some(InitComplete {
         status: h.status,
         // Поля ответа после Status: 16 Major, 20 Minor, 24 DeviceFlags,
-        // 28 Medium, 32 MaxPacketsPerTransfer, 36 MaxTransferSize.
         medium: le32(buf, 28)?,
         max_transfer_size: le32(buf, 36)?,
     })
 }
 
 /// QUERY_CMPLT: заголовок 24 байта + информационный буфер по смещению от
-/// RequestId. Возвращает статус и точный срез данных.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryComplete<'a> {
     pub status: u32,
@@ -224,10 +193,7 @@ pub fn parse_simple_complete(buf: &[u8], expected: u32) -> Option<ResponseHeader
 // ─── Data-конверты ──────────────────────────────────────────────────────────
 
 /// Собрать data-конверт в `out` и вернуть его длину.
-///
 /// `out` обязан быть не меньше `DATA_HEADER + frame.len()`. Заголовок
-/// заполняется нулями целиком, включая OOB/per-packet поля: устройство не
-/// должно получить мусор из прошлой передачи.
 pub fn encode_data_into(frame: &[u8], out: &mut [u8]) -> Option<usize> {
     let total = DATA_HEADER.checked_add(frame.len())?;
     if out.len() < total {
@@ -243,13 +209,6 @@ pub fn encode_data_into(frame: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 
 /// Разобрать один конверт и вернуть срез Ethernet-кадра.
-///
-/// Поддерживаются обе формы, которые встречаются в поле:
-///   * стандартный заголовок с `DataOffset`: кадр по `8 + DataOffset`;
-///   * компактный конверт (только 8-байтный префикс и кадр следом), у которого
-///     поля смещения/длины нулевые.
-///
-/// Любое несоответствие длин — отказ на этот конверт, а не чтение за границей.
 pub fn parse_data_packet(buf: &[u8]) -> Option<(&[u8], usize)> {
     let msg_type = le32(buf, 0)?;
     let msg_len = le32(buf, 4)? as usize;
@@ -260,7 +219,6 @@ pub fn parse_data_packet(buf: &[u8]) -> Option<(&[u8], usize)> {
         let data_offset = le32(buf, 8)? as usize;
         let data_len = le32(buf, 12)? as usize;
         // Стандартная форма: DataOffset может быть 0..=36, а кадр обязан
-        // начинаться не раньше префикса и заканчиваться внутри конверта.
         if data_len > 0 {
             let start = 8usize.checked_add(data_offset)?;
             let end = start.checked_add(data_len)?;
@@ -278,11 +236,6 @@ pub fn parse_data_packet(buf: &[u8]) -> Option<(&[u8], usize)> {
 }
 
 /// Вызвать `f` для каждого кадра в батче bulk-IN.
-///
-/// Один URB может нести несколько конвертов; обход идёт по `MessageLength` и
-/// останавливается на первом некорректном, возвращая число доставленных
-/// кадров. `max_packets` ограничивает работу даже на лживом буфере, целиком
-/// состоящем из валидных восьмибайтных заголовков.
 pub fn for_each_data_packet(buf: &[u8], max_packets: usize, mut f: impl FnMut(&[u8])) -> usize {
     let mut at = 0usize;
     let mut count = 0usize;

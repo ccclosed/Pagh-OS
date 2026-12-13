@@ -1,25 +1,6 @@
 //! `/etc/shadow`: парольные хэши и их проверка (`$6$` SHA-512-crypt).
-//!
-//! Чистый `core`+`alloc`-модуль (host-свойство P60): разбор семипольного
-//! shadow-файла, `crypt(3)`-совместимый SHA-512 (`$6$<salt>$<hash>`) и проверка
-//! пароля. VFS здесь не читается — файл читает [`super::identity`], а этот файл
-//! исполняется и ядром, и host-тестами.
-//!
 //! ## Почему настоящий `$6$`, а не собственный формат
-//!
 //! `/etc/shadow` — внешний контракт: его читают и пишут привычные утилиты, а
-//! хэш, придуманный только для pagh, сделал бы файл несовместимым без выгоды.
-//! SHA-512-crypt из `crypt(3)` (Drepper) — то, что производит `passwd`/
-//! `openssl passwd -6`; реализация здесь своя (никакого GPL-кода) и проверена
-//! против независимых векторов `openssl passwd -6` в host-свойстве P60.
-//!
-//! ## Что намеренно не моделируется
-//!
-//! `login.defs`, сроки действия пароля, `gshadow` и `crypt`-методы кроме `$6$`
-//! (`$1$`/`$5$`/`$y$` не принимаются — `verify_password` на них отвечает
-//! «не совпало», а не паникует). Поля shadow после хэша (`lastchg`, `min`,
-//! `max`, `warn`, `inactive`, `expire`, `flag`) сохраняются как есть при смене
-//! пароля, но не интерпретируются.
 #![allow(dead_code)]
 
 use alloc::string::String;
@@ -27,12 +8,9 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha512};
 
 /// Максимальная длина salt'а в `$6$`: `crypt(3)` читает не больше 16 символов,
-/// остальное — уже часть хэша.
 pub const SALT_MAX: usize = 16;
 
 /// Верхняя граница принимаемого пароля. Ограничение осознанное: `passwd`
-/// пришёл из командной строки ядра с ограниченной длиной, а хэширование
-/// длинного пароля не должно давать работу, пропорциональную вводу злоумышленника.
 pub const PASSWORD_MAX: usize = 256;
 
 /// Алфавит crypt(3) для `$6$` (порядок важен: это не стандартный base64).
@@ -42,9 +20,6 @@ const B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq
 const SHA512_ROUNDS: usize = 5000;
 
 /// Одна запись `/etc/shadow`: `name:hash:lastchg:min:max:warn:inactive:expire:flag`.
-///
-/// Держится только `name` и хэш: остальные поля сохраняются при записи
-/// ([`set_password`]), но не разбираются.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowEntry {
     pub name: String,
@@ -52,10 +27,7 @@ pub struct ShadowEntry {
 }
 
 /// Разобрать `/etc/shadow`.
-///
-/// Комментарии (`#`) и пустые строки пропускаются; строка без `:` или с пустым
 /// именем — тоже (boot не должен падать из-за кривой строки). Дубликаты имён не
-/// разрешаются: как `getspnam(3)`, берётся первое совпадение.
 pub fn parse_shadow(text: &str) -> Vec<ShadowEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -94,23 +66,13 @@ pub fn hash_for<'a>(entries: &'a [ShadowEntry], name: &str) -> Option<&'a str> {
 }
 
 /// Закрыт ли пароль без возможности входа.
-///
 /// Linux-контракт: пустое поле, `!`, `!!`, `*` и любой из них в начале строки —
-/// «вход запрещён» (так выглядят системные учётки и учётка до первого
-/// `passwd`). Проверка стоит **до** разбора `$6$`, чтобы `!$6$...` тоже был
-/// закрыт.
 pub fn is_locked(hash: &str) -> bool {
     let hash = hash.trim();
     hash.is_empty() || hash.starts_with('!') || hash.starts_with('*')
 }
 
 /// Совпадает ли `password` с сохранённым хэшем `stored`.
-///
-/// * закрытый (`[`is_locked`]`) или неподдерживаемый метод — `false`;
-/// * `$6$<salt>$<hash>` — пересчитать SHA-512-crypt с тем же salt'ом и сравнить
-///   за постоянное время (побайтовый XOR без early-return);
-/// * всё остальное (в том числе `$1$`, `$5$`, `$y$`) — `false`: fail-closed, а
-///   не «пропустить, раз не поняли».
 pub fn verify_password(stored: &str, password: &str) -> bool {
     let stored = stored.trim();
     if is_locked(stored) || password.len() > PASSWORD_MAX {
@@ -140,8 +102,6 @@ pub fn hash_password(password: &str, salt: &str) -> String {
 }
 
 /// Salt из случайных байт: каждый байт → символ алфавита `crypt(3)`.
-///
-/// 16 байт дают 16 символов — максимальную длину `$6$`-salt'а.
 pub fn salt_from_bytes(bytes: &[u8]) -> String {
     let mut out = String::new();
     for byte in bytes.iter().take(SALT_MAX) {
@@ -151,12 +111,6 @@ pub fn salt_from_bytes(bytes: &[u8]) -> String {
 }
 
 /// Записать `hash` в поле пароля пользователя `name`, сохранив остальной файл.
-///
-/// Все прочие строки (включая комментарии и записи других пользователей)
-/// копируются побайтово; у записи `name` заменяется только второе поле, поэтому
-/// `lastchg`/`max`/`flag` не теряются. Если записи нет — она добавляется в конец
-/// в Linux-форме `name:hash:0:0:99999:7:::`, чтобы `shadow` и `passwd` не
-/// разъезжались (без записи `passwd` вход невозможен вообще).
 pub fn set_password(text: &str, name: &str, hash: &str) -> String {
     let mut out = String::new();
     let mut replaced = false;
@@ -191,9 +145,6 @@ pub fn set_password(text: &str, name: &str, hash: &str) -> String {
 }
 
 /// `$6$`-хэш без префикса: 86 символов crypt-base64 от 64 байт SHA-512.
-///
-/// Реализация по спецификации Drepper (`sha512-crypt.c`), включая
-/// length-dependent битовый цикл и порядок перестановки при кодировании.
 pub fn sha512_crypt(password: &[u8], salt: &[u8]) -> String {
     let salt = &salt[..salt.len().min(SALT_MAX)];
     let key = password;
@@ -292,7 +243,6 @@ fn sha512(parts: &[&[u8]]) -> [u8; 64] {
 }
 
 /// Сравнение без early-return: длина уже проверена вызывающим, но XOR-аккумулятор
-/// не даёт времени ответа зависеть от позиции первого несовпадения.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -305,12 +255,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Порядок перестановки байт дайджеста в crypt-base64 (Drepper).
-///
-/// Здесь только 21 полная группа по 4 символа; хвостовые 2 символа — особый
-/// случай: `crypt(3)` кодирует ими **один** байт `digest[63]` с ведущими нулями
-/// (`b64_from_24bit(0, 0, alt[63], 2)`), а не тройку индексов. Если записать
-/// хвост как `(0, 0, 63)`, `digest[0]` попадёт в старшие биты и 86-й символ
-/// разойдётся с openssl — именно так ловится ошибка в host-свойстве P60.
 const PERM: [(usize, usize, usize, usize); 21] = [
     (0, 21, 42, 4),
     (22, 43, 1, 4),

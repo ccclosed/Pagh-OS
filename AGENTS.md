@@ -38,8 +38,8 @@ CI: локальный зелёный необходим, но недостат�
 ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку.
 
 Ядру нужен запиненный nightly (`rust-toolchain.toml`) с `rust-src` (build-std) и
-`rust-lld`; линковка идёт через `linker.ld` в `pagh.elf`. На Windows используйте
-`run.cmd build|run`; на Linux — `./build.sh` / `./run.sh`. `OVMF.fd` и `disk.img` локальны и
+`rust-lld`; линковка идёт через `linker.ld` в `pagh.elf`. Кроссплатформенно:
+`python tools/build.py build|run`; на Linux ещё `./build.sh` / `./run.sh`. `OVMF.fd` и `disk.img` локальны и
 git-ignored — никогда их не коммитьте. Загрузчик Limine версионно-агностичен: любое дерево
 `limine*/` git-ignored; `tools/limine.py` находит его (или автоматически скачивает
 последний бинарный релиз в `limine/`) — не хардкодьте версии Limine в скриптах.
@@ -56,7 +56,6 @@ git-ignored — никогда их не коммитьте. Загрузчик 
 ```text
 kernel-build      -> tools/build.py          # builder: cargo + linker; `stage` writes the ESP
 kernel-run        -> run.sh                  # Linux/QEMU launcher (build.sh = toolchain guard)
-kernel-run-legacy -> run.cmd                 # Windows-only legacy launcher (run.cmd build|run)
 kernel-e2e        -> tools/e2e.py            # in-guest E2E driver (Linux/CI, no pwsh)
 kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (need pwsh), same scenarios
 ```
@@ -283,9 +282,10 @@ critical/high verified security finding или регрессией, блоки�
 - **PATCH** — фиксы, диагностика, доки, тулинг, обновления vendored-зависимостей без
   изменения поведения. Docs-only коммиты (этот файл, README'шки) версию не бампают.
 
-**Текущие версии и недавняя история.** **`dev` currently reads 2.24.0**; **`main` reads 2.24.0** — это stable-релиз
-`v2.24.0` (2026-11-20) той же линии: `dev` слит в `main` через `--no-ff` (PR #146), поэтому обе
-ветки читают 2.24.0, а `dev` копит следующий релиз на этой версии, пока bump не сделан в PR,
+**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — MINOR-bump первого коммита
+серии гибридного IPC (этап S1: только `#[repr(C)]`-ABI и host-свойство, без сисколлов);
+**`main` reads 2.24.0** — это stable-релиз `v2.24.0` (2026-11-20). `dev` был слит в `main`
+через `--no-ff` (PR #146) на 2.24.0, после чего копил следующий релиз, пока bump не сделан в PR,
 который его выпускает. `main` до этого читал 2.22.9 — hotfix раунда 4: read-only out-указатель
 сисколла больше не вешает CPU, FPU/SSE изолированы между
 процессами, установщик не разворачивает чужие pre-existing symlink'и, `SFMASK` как в
@@ -335,8 +335,86 @@ stage 1 — `/dev/vtfb1` + `/dev/vtinput1` (offscreen-экран и ввод с�
 `docs/terminal-session.md`), привязка окна к ней по умолчанию — открытый PR #147; USB mass
 storage S1 (BOT/SCSI, `usbN`/`usbNpM`, `/dev/uevent` v2, `mount(2)`/`umount2(2)`, hot-unplug)
 влит в `dev` (PR #170), UX-спека остаётся веткой, автоматического e2e и host-свойств у S1 нет.
-Проверка состояния (2026-12-01, локальный `dev`): `python3 tools/host_tests.py` —
-904 passed / 0 failed, нумерованные свойства `p01`–`p68`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S1** (`feat/hybrid-ipc-s1`): новый `core`-only модуль
+`src/ipc/` (`mod.rs`, `abi.rs`, `README.md`) без `unsafe` и без подключения к диспетчеру
+сисколлов. `#[repr(C)]` `CallerCtx`/`Sqe`/`Cqe`/`MapReq`/`DmaReq`/`IrqReq`, константы
+опкодов/флагов, приватный диапазон `SYS_*` с `0x5000` и чистая валидация: неизвестный
+опкод/флаг — `EINVAL`, а `tag`/`caller` в `decode_sqe` обнуляются (их назначает ядро через
+`bind_caller`). Host-свойство P69 (`host-tests/src/properties/p69.rs`) покрывает round trip,
+размеры/выравнивание, отказ на неизвестном и отсутствие паник на произвольных байтах.
+
+**`dev` 2.25.0 — гибридный IPC, этап S2** (`feat/hybrid-ipc-s2`): восемь номеров
+`SYS_SCHEME_CREATE`…`SYS_IRQ_ACK` (`0x5000`–`0x5007`) подключены к
+`arch/x86_64/linux/abi.rs` (константы `nr::`, `SUPPORTED_SYSCALLS` и независимый
+`EXPECTED`-литерал) и к `dispatch_supported`: каждая ветка пока возвращает `-ENOSYS`,
+поэтому запрос доходит до безопасной заглушки, а не до чужого обработчика; `wd_sys_name`
+называет их `ipc_*`. Для пиннинга чужого адресного пространства добавлен
+`memory::vmm::page_flags_in(pml4, virt)` — обход переданного PML4 (не активного CR3) с
+эффективными флагами листа, huge pages 2 МиБ/1 ГиБ и `None` на непокрытом или
+повреждённом пути; `page_flags` теперь делегирует ему. Чистая половина обхода вынесена
+в `core`-only `memory/pte_walk.rs`, host-свойство P70
+(`host-tests/src/properties/p70.rs`) фиксирует уровень листа, границы страницы и
+`AND`-семантику флагов. Проверка состояния ветки: `python3 tools/host_tests.py` —
+926 passed / 0 failed, нумерованные свойства `p01`–`p70`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S3** (`feat/hybrid-ipc-s3`): `CompatState`
+публикует физический PML4 процесса в поле `pml4` (0 = не опубликовано), а
+`compat::compat_pml4(pid)` — единственный способ найти адресное пространство
+клиента по pid: `Tcb.cr3` живёт только в ready/stopped/pending-reap задачах и
+пересобирается из RSP ядра на каждом тике. Слот заполняют ровно четыре перехода:
+`run_linux_binary` (свежий PML4), `fork_current_compat` (свежий PML4 ребёнка),
+`clone_current_compat` (общий PML4 потока, сверенный с активным CR3) и
+`exec_linux_image` (PML4 нового образа). Публикуется только ненулевой
+выровненный неядерный адрес; невыровненный или ядерный PML4 `compat_pml4`
+отвергает, чтобы `capture_user` не пошёл по физическому нулю, а fork не оставил
+ребёнку чужое пространство. Чистая политика — `core`-only `src/task/space.rs`,
+host-свойство P71 (`host-tests/src/properties/p71.rs`); in-QEMU рутина
+`ipc: CompatState publishes the client PML4 (S3)`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S4** (`feat/hybrid-ipc-s4`): `ipc::capture::capture_user`
+захватывает диапазон клиента для сервера. По pid находится PML4 (`compat_pml4`), отсутствующие
+ленивые страницы `brk`/анонимных `mmap` подпираются временным переключением CR3 на PML4 клиента,
+права листа проверяет чистая политика `ipc::pin`, RAM-кадры пиннятся `memory::pin`
+(`memory/pin_table.rs`): `pmm::free_frame` откладывает возврат кадра в битмап до последнего
+`unpin_frame`, поэтому `munmap`/exit клиента во время вызова не освобождают память под сервером.
+Страницы временно мапятся в окно сервера (`CompatState.ipc_window`, `IPC_WINDOW_BASE..IPC_WINDOW_END`,
+аллокатор `ipc/window.rs`) с маркером `vmm::IPC_BIT`; невыровненные голова/хвост идут через
+bounce-страницу и копируются обратно для записи. `CapturedRange::release` снимает отображения,
+отпускает пинны и возвращает VA. `IPC_BIT` не наследуется fork/exec-клонированием, а снос
+адресного пространства сервера отпускает пинн, но не освобождает кадр клиента сам. Host-свойства
+P72–P74 (`host-tests/src/properties/p72.rs`–`p74.rs`); in-QEMU рутина
+`ipc: capture_user pins, maps and releases a client range (S4)`. Проверка ветки:
+`python3 tools/host_tests.py` — 940 passed / 0 failed.
+
+**`dev` 2.25.0 — гибридный IPC, этап S5a** (`feat/hybrid-ipc-s5`): объект `Scheme`
+(`src/ipc/scheme.rs`) с очередями SQE/CQE и kernel-assigned tag, реестр
+`SchemeId → Weak<Scheme>` (схему держит capability-fd, а не глобальная таблица),
+`OpenObject::Scheme` в `FdTable` и реальный `SYS_SCHEME_CREATE(flags, out_scheme_id)`:
+создаёт схему текущего процесса, кладёт fd и пишет id в пользовательский `out`
+(0 — не писать), отвергая ненулевые флаги и невалидный указатель с откатом fd.
+`SYS_CALL`, каналы и ожидание CQE остаются на S5b. In-QEMU рутина
+`ipc: scheme registry and SYS_SCHEME_CREATE (S5a)`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S5b** (`feat/hybrid-ipc-s5b`): `SYS_CALL` стал
+реальным. `scheme::submit` назначает tag/`caller` и ставит SQE в очередь; `flags == 0`
+забирает SQE серверу, `recv` захватывает payload и CQE-слот клиента в адресное
+пространство сервера и переписывает `args[1]` на серверный указатель;
+`CALL_FLAG_RESPOND` пишет CQE в слот клиента и освобождает оба захвата. `READ` даёт
+серверу запись с копией обратно при release, `WRITE` — чтение; пустая очередь `EAGAIN`,
+неизвестный tag `EINVAL`. In-QEMU рутина
+`ipc: SQE/CQE round trip through a scheme (S5b)`.
+
+**`dev` 2.25.0 — гибридный IPC, этап S5c** (`feat/hybrid-ipc-s5c`): клиентская половина
+`SYS_CALL`: `CALL_FLAG_SUBMIT` принимает SQE пользователя и блокируется в
+`submit_and_wait` до ответа сервера (сон по тикам, без удержания локов). CQE-слот
+захватывается сервером в `recv`, поэтому маппинг живёт в его адресном пространстве.
+In-QEMU рутина `ipc: client SYS_CALL waits for the server response (S5c)` гоняет
+клиента и поток-сервер в разных адресных пространствах.
+
+Историческая проверка `dev` (2026-11-21, `origin/dev` = `7e8c4e07`): 850 passed / 0 failed,
+нумерованные свойства `p01`–`p67`.
+
 Предыдущая версия `dev`:
 
 **`dev` до 2.24.0** (2.23.0) — USB-тетеринг телефона: нативный RNDIS поверх xHCI.
@@ -425,7 +503,7 @@ user-out вне `with_current_compat` — `rt_sigprocmask`/`sigaltstack` с read
 `docs/**` — тоже. Удалён task/round/field/photo-нарратив, audit-ID сведены к
 `SECURITY.md`, длинные эссе сжаты; `R…`/`P…`/`§`/`REQ`/тест-ссылки, код,
 идентификаторы, строки, пути и `SAFETY`-маркеры сохранены. Добавлен
-`COMMENT_STYLE.md`. Функциональных изменений нет: host-tests 556/0 (на момент 2.22.8),
+`docs/COMMENT_STYLE.md`. Функциональных изменений нет: host-tests 556/0 (на момент 2.22.8),
 USB e2e, selftest и CI зелёные.
 
 Сжатая история предыдущих релизов (подробности — `CHANGELOG.md`): 2.22.6 — четыре high
