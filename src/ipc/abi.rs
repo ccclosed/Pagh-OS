@@ -58,6 +58,12 @@ pub const CALL_FLAG_SUBMIT: u64 = 1 << 1;
 /// Маска определённых битов `SYS_CALL.flags`.
 pub const CALL_FLAGS_KNOWN: u64 = CALL_FLAG_RESPOND | CALL_FLAG_SUBMIT;
 
+/// `SYS_SCHEME_CREATE.flags`: привязать имя схемы в namespace
+/// (`args[2]`/`args[3]` — указатель и длина имени).
+pub const SCHEME_CREATE_BIND: u64 = 1 << 0;
+/// Маска определённых битов `SYS_SCHEME_CREATE.flags`.
+pub const SCHEME_CREATE_FLAGS_KNOWN: u64 = SCHEME_CREATE_BIND;
+
 /// `MapReq.prot`: страница читаема.
 pub const PROT_READ: u32 = 1 << 0;
 /// `MapReq.prot`: страница записываема.

@@ -178,6 +178,9 @@ fn fd_target(fd: u32, object: &OpenObject) -> String {
         OpenObject::Eventfd { .. } => String::from("anon_inode:[eventfd]"),
         OpenObject::Epoll { .. } => String::from("anon_inode:[eventpoll]"),
         OpenObject::Scheme(s) => alloc::format!("anon_inode:[pagh-scheme:{}]", s.id()),
+        OpenObject::SchemeLocal { scheme, number } => {
+            alloc::format!("pagh-scheme:[{}]:{}", scheme.id(), number)
+        }
     }
 }
 
