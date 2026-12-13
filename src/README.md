@@ -175,7 +175,7 @@ Sinks: serial всегда, framebuffer условно. Гейты fb-зерка
 
 ## Зависимости крейта (кратко)
 
-`limine 0.6`, `spin 0.9`, `x86_64 0.15` (запатчен: `[patch.crates-io]` → `third_party/x86_64`),
+`limine 0.6`, `spin 0.9`, `x86_64 0.15`,
 `lazy_static (spin_no_std)`, `bitflags`, `uart_16550`, `volatile`,
 `good_memory_allocator 0.1` (заменил `linked_list_allocator` — тот деградировал до ~O(n²)
 под churn парсера apt-индекса), `virtio-drivers 0.11`, `miniz_oxide =0.8.9`, `ruzstd =0.8.3`,

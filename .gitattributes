@@ -5,13 +5,7 @@
 # copy breaks the shebang ("env: 'bash\r': No such file or directory").
 *.sh text eol=lf
 
-# Vendored crate sources must stay byte-identical to what
-# vendor/*/.cargo-checksum.json recorded (LF). `* text=auto` + core.autocrlf=true
-# checks them out as CRLF on Windows and cargo then fails with
-# "the listed checksum of vendor/... has changed". Disable all conversion.
-vendor/** -text
-
 # Терминальные фикстуры — сырые байтовые потоки вывода (ESC-последовательности,
 # CRLF от консоли/PTY). Нормализация EOL изменила бы смысл фикстуры, поэтому
-# байты хранятся как есть (как vendor/**).
+# байты хранятся как есть.
 rust-apps/pagh-terminal/tests/fixtures/** -text
