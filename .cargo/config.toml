@@ -11,6 +11,11 @@ rustflags = [
     # of this operator!"), so pin the pure scalar "serial" backend — same
     # field arithmetic, no SIMD.
     "--cfg", "curve25519_dalek_backend=\"serial\"",
+    # polyval picks its PCLMUL backend on x86_64 unless this cfg is set; the
+    # target disables SSE, so LLVM cannot legalize the intrinsic.
+    "--cfg", "polyval_force_soft",
+    # Same class of failure for the AES-NI backend of `aes`.
+    "--cfg", "aes_force_soft",
 ]
 
 [unstable]
@@ -18,8 +23,3 @@ build-std = ["core", "compiler_builtins", "alloc"]
 build-std-features = ["compiler-builtins-mem"]
 json-target-spec = true
 
-[source.crates-io]
-replace-with = "vendored-sources"
-
-[source.vendored-sources]
-directory = "vendor"
