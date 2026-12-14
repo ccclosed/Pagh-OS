@@ -266,7 +266,7 @@ impl Vt {
     fn erase_disp(&mut self, m: u32) {
         let (s, e) = match m {
             0 => (self.cy * self.cols + self.cx, self.rows * self.cols),
-            1 => (0, self.cy * self.cols + self.cx + 1),
+            1 => (0, self.cy * self.cols + (self.cx + 1).min(self.cols)),
             _ => (0, self.rows * self.cols),
         };
         for i in s..e.min(self.cells.len()) {
@@ -279,7 +279,7 @@ impl Vt {
     fn erase_line(&mut self, m: u32) {
         let (s, e) = match m {
             0 => (self.cx, self.cols),
-            1 => (0, self.cx + 1),
+            1 => (0, (self.cx + 1).min(self.cols)),
             _ => (0, self.cols),
         };
         for col in s..e {
@@ -337,29 +337,33 @@ impl Vt {
         self.cx += width;
     }
 
+    /// Remove orphaned halves after a bulk edit. Skip intact pairs together.
+    fn normalize_row(&mut self, row: usize) {
+        use crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT;
+
+        let blank = self.blank();
+        let start = self.idx(0, row);
+        let cells = &mut self.cells[start..start + self.cols];
+        let mut col = 0;
+        while col < cells.len() {
+            if cells[col].width == 2
+                && cells
+                    .get(col + 1)
+                    .is_some_and(|next| next.flags & CELL_FLAG_WIDE_CONT != 0)
+            {
+                col += 2;
+                continue;
+            }
+            if cells[col].width == 2 || cells[col].flags & CELL_FLAG_WIDE_CONT != 0 {
+                cells[col] = blank;
+            }
+            col += 1;
+        }
+    }
+
     fn normalize_all_rows(&mut self) {
         for row in 0..self.rows {
-            let mut col = 0;
-            while col < self.cols {
-                let cell = self.get(col, row);
-                if cell.width == 2 {
-                    let has_continuation = col + 1 < self.cols
-                        && self.get(col + 1, row).flags
-                            & crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT
-                            != 0;
-                    if has_continuation {
-                        col += 2;
-                    } else {
-                        self.cells[self.idx(col, row)] = self.blank();
-                        col += 1;
-                    }
-                } else if cell.flags & crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT != 0 {
-                    self.cells[self.idx(col, row)] = self.blank();
-                    col += 1;
-                } else {
-                    col += 1;
-                }
-            }
+            self.normalize_row(row);
         }
     }
     fn sgr(&mut self) {
@@ -474,6 +478,11 @@ impl Vt {
             b'P' => {
                 let n = (self.p(0, 1) as usize).min(self.cols - self.cx);
                 let blank = self.blank();
+                // A deletion starting on a continuation must also repaint its lead.
+                // Otherwise a shifted continuation could attach to the wrong glyph.
+                if n != 0 && self.cx > 0 && self.get(self.cx - 1, self.cy).width == 2 {
+                    self.put_raw(self.cx - 1, self.cy, blank);
+                }
                 for col in self.cx..self.cols {
                     let c = if col + n < self.cols {
                         self.get(col + n, self.cy)

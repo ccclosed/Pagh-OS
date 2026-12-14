@@ -8360,18 +8360,8 @@ mod desktop_b_tests {
 
             // ── 4b. Регистровые команды в respawn'нутой сессии ─────────────
             // их вывод должен появиться в сетке ИМЕННО этой сессии.
-            let session_text = |needle: &str| -> bool {
-                crate::drivers::framebuffer::writer_for(1)
-                    .with(|w| w.text_snapshot())
-                    .map(|snap| {
-                        let mut text = alloc::string::String::new();
-                        for (ch, _, _) in snap.cells.iter() {
-                            text.push(*ch as char);
-                        }
-                        text.contains(needle)
-                    })
-                    .unwrap_or(false)
-            };
+            let session_text =
+                |needle: &str| super::terminal_session_tests::grid_text_for(1).contains(needle);
             for (line, needle) in [(&b"df\n"[..], "Filesystem"), (&b"ps\n"[..], "STAT COMMAND")] {
                 put(CMD, line);
                 assert_eq_kernel!(
@@ -10806,7 +10796,7 @@ mod terminal_session_tests {
     use crate::vfs::VfsNode as _;
 
     /// Снять текстовую сетку конкретного писателя (не текущей задачи).
-    fn snapshot(writer: &framebuffer::FbWriter) -> Option<alloc::vec::Vec<(u8, u32, u32)>> {
+    fn snapshot(writer: &framebuffer::FbWriter) -> Option<alloc::vec::Vec<framebuffer::TextCell>> {
         writer.with(|w| w.text_snapshot()).map(|s| s.cells)
     }
 
@@ -10832,13 +10822,15 @@ mod terminal_session_tests {
     }
 
     /// То же для произвольной сессии (изоляция: у каждой свой экран).
-    fn grid_text_for(session: usize) -> alloc::string::String {
+    pub(super) fn grid_text_for(session: usize) -> alloc::string::String {
         let mut out = alloc::string::String::new();
         if let Some(snap) = framebuffer::writer_for(session).with(|w| w.text_snapshot()) {
             for row in 0..snap.rows {
                 for col in 0..snap.cols {
-                    let (ch, _, _) = snap.cells[row * snap.cols + col];
-                    out.push(ch as char);
+                    let (ch, _, _, _, flags) = snap.cells[row * snap.cols + col];
+                    if flags & crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT == 0 {
+                        out.push(char::from_u32(ch).unwrap_or('\u{FFFD}'));
+                    }
                 }
                 out.push('\n');
             }
@@ -10935,13 +10927,47 @@ mod terminal_session_tests {
             "surface holds XRGB red=0x12 green=0x34 blue=0x56"
         );
 
-        // Текст через `fb_print!` маршрутизируется в сессию: её сетка получает
-        crate::fb_print!("S");
-        let session_cells = snapshot(framebuffer::writer_for(1)).expect("session snapshot");
+        // Вторая клетка широкого глифа не должна превращаться в пробел при копировании.
+        crate::fb_print!("SЯ界Z");
+        let writer = framebuffer::writer_for(S);
         assert_eq_kernel!(
-            session_cells.first().map(|c| c.0),
-            Some(b'S'),
-            "fb_print! wrote into the session console"
+            writer.read_row(0, 0, 5),
+            "SЯ界Z",
+            "fb_print! preserves Unicode in session clipboard text"
+        );
+        assert_kernel!(
+            grid_text().starts_with("SЯ界Z"),
+            "session snapshot preserves Unicode without continuation padding"
+        );
+        assert_eq_kernel!(
+            writer
+                .cell_model(2, 0)
+                .map(|(ch, _, _, w, flags)| (ch, w, flags)),
+            Some(('界' as u32, 2, 0)),
+            "the CJK glyph occupies two columns"
+        );
+        assert_eq_kernel!(
+            writer.cell_model(3, 0).map(|cell| cell.4),
+            Some(crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT),
+            "the second column is a continuation"
+        );
+        let right_half = || super::selection_wash_tests::cell_pixels(2, 0, 1);
+        let original = right_half();
+        writer.paint_caret(3, 0, true, 0xFF_0000, framebuffer::CHAR_HEIGHT);
+        writer.paint_caret(3, 0, false, 0, 0);
+        assert_eq_kernel!(
+            right_half(),
+            original,
+            "hiding the caret restores the wide glyph"
+        );
+        let (_, rows) = writer.text_grid();
+        writer.set_cursor_cell(0, rows.saturating_sub(1));
+        crate::fb_print!("\n");
+        assert_kernel!(writer.scroll_view(1), "the Unicode row entered history");
+        assert_eq_kernel!(
+            right_half(),
+            original,
+            "scrollback uses both halves of the stored glyph"
         );
         assert_eq_kernel!(
             snapshot(framebuffer::writer_for(0)),
@@ -14915,7 +14941,7 @@ mod selection_wash_tests {
         framebuffer::flush();
     }
 
-    fn cell_pixels(first_col: usize, row: usize, cell: usize) -> alloc::vec::Vec<u32> {
+    pub(super) fn cell_pixels(first_col: usize, row: usize, cell: usize) -> alloc::vec::Vec<u32> {
         let mut pixels = alloc::vec::Vec::with_capacity(CHAR_WIDTH * CHAR_HEIGHT);
         framebuffer::with(|fb| {
             let x = (first_col + cell) * CHAR_WIDTH;
@@ -14972,7 +14998,7 @@ mod selection_wash_tests {
         for (cell, &(ch, fg, bg)) in CONTENT.iter().enumerate() {
             assert_eq_kernel!(
                 painted_model[cell],
-                (ch, fg, bg),
+                (u32::from(ch), fg, bg, 1, 0),
                 "selection wash: test cell did not record its own colours"
             );
         }
@@ -14999,10 +15025,14 @@ mod selection_wash_tests {
         //    Поэтому доказательство wash — пиксельное, а модель проверяется на
         //    неизменность (иначе `clear` вернул бы уже подсвеченный фон).
         for (cell, &(ch, fg, bg)) in CONTENT.iter().enumerate() {
-            let (m_ch, m_fg, m_bg) = console
+            let (m_ch, m_fg, m_bg, _, _) = console
                 .cell_model(first_col + cell, row)
                 .expect("selected cell in grid");
-            assert_eq_kernel!(m_ch, ch, "selection wash: glyph character changed");
+            assert_eq_kernel!(
+                m_ch,
+                u32::from(ch),
+                "selection wash: glyph character changed"
+            );
             assert_eq_kernel!(
                 m_fg,
                 fg,
@@ -15062,7 +15092,7 @@ mod selection_wash_tests {
         for (cell, &(ch, fg, bg)) in CONTENT.iter().enumerate() {
             assert_eq_kernel!(
                 console.cell_model(first_col + cell, row),
-                Some((ch, fg, bg)),
+                Some((u32::from(ch), fg, bg, 1, 0)),
                 "selection clear: cell did not return to its own colours"
             );
             assert_eq_kernel!(
@@ -15126,8 +15156,8 @@ mod selection_wash_tests {
 
         // 5) Вернуть экран и модель в состояние до рутины, пиксель-в-пиксель.
         framebuffer::with(|fb| {
-            for (cell, &(ch, fg, bg)) in original_model.iter().enumerate() {
-                fb.set_cell_colored(first_col + cell, row, ch, fg, bg);
+            for (cell, &(ch, fg, bg, width, flags)) in original_model.iter().enumerate() {
+                fb.draw_codepoint_cell(first_col + cell, row, ch, fg, bg, width, flags);
             }
         });
         restore_pixels(first_col, row, &original_pixels);

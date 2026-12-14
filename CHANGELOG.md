@@ -11,14 +11,16 @@
   user bytes are not treated as physical scan codes. Each session has a bounded
   1024-event queue and drops new events after it fills.
 
-* **Unicode kernel-VT output, phase 1.** Linux stdout/stderr bytes are decoded
-  incrementally as bounded UTF-8; valid Unicode scalar values are published
-  through the existing PGVT v1 `codepoint: u32` cell fields. Invalid or
-  unfinished sequences produce U+FFFD, without consuming a following ASCII or
-  VT control byte. The framebuffer and selection grid remain ASCII and render
-  unsupported characters as `?`. Every scalar occupies one cell: CJK/emoji
-  width, combining marks, grapheme clusters, and UTF-8 terminal input are not
-  implemented by this phase.
+* **Вывод Unicode в VT.** Декодер UTF-8 сохраняет незавершённый символ между
+  вызовами `write`. При ошибке он выводит U+FFFD и обрабатывает следующий
+  ASCII-байт или управляющую последовательность. Для вывода ядро использует
+  таблицы ширины Unicode 16 и глифы 8×18 и 16×18 из `pagh-terminal`. Сетка,
+  история и PGVT сохраняют исходный символ и его ширину даже при замене
+  отсутствующего глифа на `?`. Составные графемы пока не поддерживаются.
+* **`ppkg` и прерывания.** Разрешение зависимостей работает со снимком индекса.
+  Сериализация транзакций ext2 и доступа к журналу больше не маскирует
+  прерывания на всё время дисковых операций. В `lx_selftest` добавлена
+  диагностика состояния IF и тиков таймера при обновлении и установке.
 * **Shell cleanup.** Полностью удалено встроенное framebuffer-приложение Paint и его
   команда. Удалены остатки mini-Rust и встроенная команда `rustc`: установленный
   компилятор запускается обычным поиском по PATH. `rust` сохранён как алиас `lxrun`,

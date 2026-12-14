@@ -25,7 +25,8 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 | `usb_rndis_proto.rs` | Чистый протокол RNDIS: INIT/QUERY/SET/KEEPALIVE, разбор ответов по `RequestId`/статусу, data-конверты с 8-байтным префиксом и батчами; host-tests |
 | `usb_rndis.rs` | RNDIS-канал: управляющая последовательность, MAC, packet filter, keepalive, ограниченные RX/TX-очереди и 64-битные счётчики |
 | `xhci_hub.rs` | Чистая (`core` только) политика корневого порта xHCI по `hub.c`/`xhci-hub.c`: neutral-запись PORTSC (PED/PR/WPR/change bits не пишутся обратно), `hub_port_debounce` (25 мс шаг, 100 мс стабильного CCS, 2 с бюджет), `hub_port_wait_reset` (10/200 мс, 800 мс на запись, 5 попыток), 100 мс power settle, стабильность PED+U0 200 мс, backoff ≥1 с, без PP power-cycle; включается в host-tests как есть |
-| `framebuffer.rs` | Limine framebuffer текстовая консоль + 2D-графика (несколько **экземпляров**: `[0]` — scanout, `i>=1` — offscreen-сессии окон, выбор по текущей задаче через `drivers::session`; `FbTarget::{Mmio, Offscreen}`): шрифт Fira Code 8×18 (`assets/font8x18.bin` — 8-битное **покрытие** на пиксель, генерируется `tools/gen_font.py`), `FbWriter`, скролл + скроллбек (см. `scrollback.rs`), status bar, макросы `fb_print!`; клеточная модель `grid`/`grid_fg`/**`grid_bg`** — единственный источник «что на экране», куда пишут и консоль shell'а (`write_char`), и VT (`draw_cell`); выделение мышью — `paint_cell_selected(col,row,accent)` (фон-только wash, `fg` из модели); `FbInfo`/`fb_info()` — геометрия для `/dev/fb0`, `takeover_{acquire,active,release}()` — handover экрана userspace-композитору (flush консоли останавливается, serial-логи идут) |
+| `framebuffer.rs` | Текстовая консоль Limine и 2D-графика. `drivers::session` выбирает писатель `FbWriter` для текущей задачи (`[0]` — физический экран, `i>=1` — поверхность окна). Shell и VT сохраняют в сетке код символа, цвета, ширину и флаги. Каретка и выделение восстанавливают глиф из этой сетки. Здесь же прокрутка, строка состояния, `fb_print!`, геометрия `/dev/fb0` и передача экрана композитору. |
+| `unicode.rs` | Поиск глифов и ширины символов по общим с `pagh-terminal` таблицам Unicode 16 и растровым шрифтам. |
 | `fb_abi.rs` | Чистый (`core`) ABI fbdev: `struct fb_var_screeninfo` (160 байт) и `fb_fix_screeninfo` (80 байт), `FBIOGET_VSCREENINFO` 0x4600 / `FBIOGET_FSCREENINFO` 0x4602; host-тесты сверяют размеры/смещения с Linux UAPI |
 | `evdev.rs` | evdev-подобная очередь `/dev/input/event0`: кольцо 256 событий, `feed_scancode` из PS/2 IRQ1 и USB HID, `feed_mouse` (BTN_*/REL_X/REL_Y/REL_WHEEL) из PS/2 IRQ12 и USB HID, `read_event`/`has_events`; вызовы идут из `inputd` (единственный диспетчер), композитор читает независимо, shell-stdin не затрагивается (пока клавиатурой владеет VT-клиент, прямой путь IRQ1/USB в shell-кольцо подавлен — см. `vtinput.rs`) |
 | `inputd.rs` | Kernel-поток `inputd`: производители (IRQ1/IRQ12, USB-HID) кладут `Raw` в кольцо 256, поток дренирует его в `evdev` и shell-кольцо, а также в сборщик `ps2_mouse`. Дренаж сериализован спинлоком (маскирует `IF`), поэтому элемент доставляется ровно один раз и в порядке поступления; переполнение отвергает новый элемент (`dropped`). Boot-меню зовёт `drain()` синхронно (прерывания/потоки ещё не работают). SMP не заявляется |
@@ -44,7 +45,7 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 | `offscreen.rs` | Пиксельная поверхность терминальной сессии (слот 1..`MAX_SESSIONS-1`): кадры PMM с pin-ссылкой, `write_rect` раскладывает прямоугольник по страницам (`fb_surface::chunk_at`), `read_at`/`page` для `read`/`mmap`, `generation` на каждый flush — контракт `/dev/vtfb{N}` |
 | `fb_surface.rs` | Чистая (`core`) арифметика поверхности: геометрия (шаг/размер/страницы) и кусок «внутри одной страницы»; host-свойство P66 |
 | `vtfb_abi.rs` | Чистый (`core`) ABI `/dev/vtfb1`: 24-байтный `VTFBIOGET_INFO` (0x4700, LE), размер `read`-файла и план «заголовок + пиксели»; host-свойство P66 |
-| `vt.rs` | ANSI/VT-100 эмулятор поверх framebuffer (`Vt`: CSI/OSC/DCS, 256 цветов, scroll regions, ответы на запросы) — stdout compat-программ. Каждую клетку рисует через `framebuffer::draw_cell`, то есть заносит её в модель консоли (символ/`fg`/`bg`): без этого выделение мышью перерисовывало ANSI-вывод из модели, где стоял пробел |
+| `vt.rs` | Эмулятор ANSI/VT-100 для вывода Linux-программ. Декодирует UTF-8 между записями, обрабатывает CSI/OSC/DCS, 256 цветов, области прокрутки и запросы терминала. `draw_codepoint_cell` переносит код символа, цвета и геометрию клетки в модель консоли. |
 | `cell_wash.rs` | Чистое (`core`) смешивание акцента выделения с фоном клетки: каждый канал результата лежит между исходным фоном и акцентом, доля 60% (как `SELECTION_BG_MIX` клиента); host-свойство P75. Выделение меняет только фон, поэтому цветной глиф и ANSI-заливки переживают протяжку |
 | `cursor.rs` | Программный курсор мыши 12×19 (save/restore фона); `text_begin`/`text_end` для курсор-безопасного текста |
 | `serial.rs` | COM1 UART консоль (`init`, `write_bytes`, `console()`, макросы `kprint!`/`kprintln!`) |
@@ -416,11 +417,12 @@ arithmetic. Парсер разделов использует этот путь
   фрагментирован — `share` проверяет континуальность постранично через `virt_to_phys`.
 - Секторный кэш когерентен только потому, что весь disk I/O идёт через `read_block`/`write_block`.
 - Замыкание `framebuffer::with` НЕ должно логировать (ре-лок той же консоли → дедлок).
-- Шрифт покрывает только ASCII 0x20–0x7E; VT отображает неподдерживаемые
-  codepoint'ы как `?`, сохраняя исходный scalar в PGVT v1. Ширина всех
-  Unicode scalar в kernel VT пока равна одной клетке; combining/grapheme
-  обработка остаётся отдельной работой. UTF-8 input передаёт scalar в shell и
-  cooked stdin через ограниченную очередь `vt_text`, отдельно от PS/2-кодов.
+- Шрифт ранней загрузки покрывает ASCII 0x20–0x7E. Основная консоль дополнительно
+  использует глифы 8×18 и 16×18 из `pagh-terminal`. Если глифа нет, она рисует
+  `?` в каждой занятой клетке, сохраняя код символа и ширину в модели и PGVT.
+  Символы нулевой ширины пропускаются. Составные графемы пока не поддерживаются.
+  При вставке UTF-8 в shell или в обычном режиме stdin очередь `vt_text` каждой
+  сессии передаёт текст как `char` отдельно от кодов клавиш.
 - Текстовая сетка консоли выводится из реального разрешения framebuffer'а
   (`console_layout::console_grid`): число колонок — `width/CHAR_WIDTH`, строк —
   `(height-STATUS_BAR_HEIGHT)/CHAR_HEIGHT`. Фиксированные 100×37 (до qbug2) оставляли

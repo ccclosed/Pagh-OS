@@ -140,10 +140,13 @@ mod tests {
 
     #[test]
     fn invalid_sequences_replace_without_swallowing_ascii() {
-        assert_eq!(decode(&[0xE2, b'(', b'X']), alloc::vec![0xFFFD, b'(', b'X']);
+        assert_eq!(
+            decode(&[0xE2, b'(', b'X']),
+            ['\u{FFFD}', '(', 'X'].map(u32::from)
+        );
         assert_eq!(
             decode(&[0xC0, b'X', 0x80]),
-            alloc::vec![0xFFFD, b'X', 0xFFFD]
+            ['\u{FFFD}', 'X', '\u{FFFD}'].map(u32::from)
         );
         assert_eq!(decode(&[0xED, 0xA0, 0x80]), alloc::vec![0xFFFD]);
     }

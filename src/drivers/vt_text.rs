@@ -175,8 +175,11 @@ mod tests {
         input.feed(&[0x98, 0x80, 0xE2, b'X']);
         assert_eq!(input.pop(), Some(Event::Text('😀')));
         assert_eq!(input.pop(), Some(Event::Text('\u{fffd}')));
-        assert_eq!(input.pop(), Some(Event::Scancode(0x2D)));
-        assert_eq!(input.pop(), Some(Event::Scancode(0xAD)));
+        // The byte after the broken prefix is uppercase X, including both Shift events.
+        for code in [0x2A, 0x2D, 0xAD, 0xAA] {
+            assert_eq!(input.pop(), Some(Event::Scancode(code)));
+        }
+        assert_eq!(input.pop(), None);
     }
 
     #[test]

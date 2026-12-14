@@ -17,6 +17,8 @@
   `/dev/fb0`, `/dev/input/event0`, `memfd` + `SCM_RIGHTS`) — см. [`docs/desktop-b.md`](docs/desktop-b.md).
 - **Хранилище:** ext2-совместимая read/write ФС с журналом WAL на virtio-blk/NVMe/RAM-диске;
   FAT32/vfat, ISO9660 и exFAT подключаются как read-only ФС первого этапа.
+- **Терминал** принимает UTF-8 при вставке в shell и выводит текст в VT. Широкие символы
+  занимают две клетки. Составные графемы пока не поддерживаются.
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS

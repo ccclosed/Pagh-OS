@@ -1712,7 +1712,7 @@ fn install_timed(
     let cfg = config_snapshot();
 
     // Snapshot the session installed-set for the resolver.
-    let (installed_base, mut already) = {
+    let (installed_base, already) = {
         let _if_stage = IfStage::begin("install", "installed_snapshot");
         installed_snapshot()
     };
@@ -1723,7 +1723,7 @@ fn install_timed(
     let targets: Vec<Target> = {
         let index = index_snapshot().ok_or(AptOpError::NoIndex)?;
         let _if_stage = IfStage::begin("install", "resolve_install_copy");
-        let plan = resolve_install(index, name, &already).map_err(|e| match e {
+        let plan = resolve_install(&index, name, &already).map_err(|e| match e {
             AptError::NotFound(n) => AptOpError::NotFound(n),
         })?;
         let mut t = Vec::with_capacity(plan.len());
