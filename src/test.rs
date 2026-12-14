@@ -2162,8 +2162,8 @@ mod procfs_tests {
                     "procfs: /proc/mounts lists the ext2 mount"
                 );
                 assert_kernel!(
-                    text.contains("/proc /proc proc rw 0 0"),
-                    "procfs: /proc/mounts lists procfs"
+                    text.contains("/proc /proc proc ro 0 0"),
+                    "procfs: /proc/mounts lists procfs as read-only"
                 );
                 assert_kernel!(
                     text.contains("/ / rootfs rw 0 0"),
@@ -11039,10 +11039,14 @@ mod terminal_session_tests {
             wait_until(2000, || !session::live(S)),
             "last close reaps the session"
         );
+        assert_kernel!(
+            !framebuffer::writer_for(S).is_ready(),
+            "the old writer is gone before the session slot becomes reusable"
+        );
 
         // Повторный open поднимает сессию заново (контракт vtfb1).
         assert_kernel!(
-            session::note_open(S) != session::SessionOpen::Busy,
+            session::note_open(S) == session::SessionOpen::Started,
             "a repeated open respawns the session"
         );
         assert_kernel!(session::live(S), "session is live again after reopen");

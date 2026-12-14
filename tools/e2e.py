@@ -5557,13 +5557,25 @@ def _usb_storage_prepare_system_disk(h: "Harness", image: pathlib.Path,
         raise HarnessError("usb-storage: private system ext2 did not mount; serial tail:\n"
                            + tail(h.guest.serial()))
     h.verify_boot()
-    time.sleep(1.0)
+    # The shell can appear while the log writer is still committing its first
+    # batch. A WAL replay on the next boot could overwrite the inode that
+    # debugfs is about to allocate in the same inode-table block.
+    if wait_for(h.guest, [r"\d+ line\(s\) written to"], h.a.boot_timeout,
+                label="first boot log flush") is None:
+        raise HarnessError("usb-storage: first boot log flush did not finish")
+    time.sleep(h.a.settle)
     h.guest.stop()
     h.guest = None
     h.kb.close()
     h.kb = None
     _debugfs_inject_exec(image, probe, "usb_probe")
-    log(f"usb-storage: injected private probe as /usb_probe into {image}")
+    # An executable mode alone does not prove that the ELF was copied intact.
+    actual = subprocess.run(["debugfs", "-R", "cat /usb_probe", str(image)],
+                            capture_output=True, timeout=30)
+    if actual.returncode or actual.stdout != probe.read_bytes():
+        raise SetupError(f"usb-storage: /usb_probe readback failed "
+                         f"({len(actual.stdout)} of {probe.stat().st_size} bytes)")
+    log(f"usb-storage: verified /usb_probe ({len(actual.stdout)} bytes) on {image}")
 
 
 def mode_usb_storage(h: "Harness") -> tuple[str, int]:
@@ -5607,20 +5619,20 @@ def mode_usb_storage(h: "Harness") -> tuple[str, int]:
                                    f"serial tail:\n{tail(guest.serial())}")
 
             command = ("lxrun /mnt/usb_probe ro-fat usb0p1 /usb0p1 "
-                       "/usb0p1/E2E.TXT PAGH_USB_STORAGE_READ_ONLY_E2E")
+                       f"/usb0p1/{image_info['filename']} {image_info['payload']}")
             log(f"usb-storage: typing real probe: {command}")
             kb.text(command)
             kb.key("ret")
-            pass_marker = r"UPROBE ro-fat result=pass\r?$"
-            fail_marker = r"UPROBE ro-fat result=fail\r?$"
-            result = wait_for(guest, ["(?m)" + fail_marker, "(?m)" + pass_marker],
+            pass_marker = r"(?m)UPROBE ro-fat result=pass\r?$"
+            fail_marker = r"(?m)UPROBE (?:ro-fat result=fail|usage|unknown mode)\r?$"
+            launch_error = r"lxrun: /mnt/usb_probe: [^\r\n]+"
+            result = wait_for(guest, [launch_error, fail_marker, pass_marker],
                               h.timeout, label="USB FAT32 read-only probe")
-            if result is None:
-                raise HarnessError("usb-storage: probe did not pass; serial tail:\n"
-                                   + tail(guest.serial()))
-            if result == "(?m)" + fail_marker:
-                raise HarnessError("usb-storage: probe reported result=fail; serial tail:\n"
-                                   + tail(guest.serial()))
+            if result != pass_marker:
+                reason = ("could not launch probe" if result == launch_error else
+                          "probe failed" if result == fail_marker else "probe timed out")
+                raise HarnessError(f"usb-storage: {reason}; serial tail:\n"
+                                   + tail(guest.serial())[-1800:])
             time.sleep(a.settle)
             text = guest.serial()
             ok = h.check(
