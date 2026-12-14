@@ -16,7 +16,7 @@ boot через Limine. Корень крейта — `lib.rs`, вся init-по
 | `net/` | Собственный TCP/IP-стек, DNS, HTTP/HTTPS(TLS) | [net/README.md](net/README.md) |
 | `pkg/` | apt-style пакетный менеджер (.deb, индексы, tar) | [pkg/README.md](pkg/README.md) |
 | `security/` | Аппаратная энтропия (fail-closed) | [security/README.md](security/README.md) |
-| `shell/` | Интерактивный shell, `paint`, `nano+`, `settings` (мини-Rust интерпретатор удалён — `.rs`/`.pbc` не исполняются) | [shell/README.md](shell/README.md) |
+| `shell/` | Интерактивный shell, `nano+`, `settings`, запуск установленных Linux-программ по PATH | [shell/README.md](shell/README.md) |
 | `sync/` | Спинлок с маскированием IF | [sync/README.md](sync/README.md) |
 | `task/` | Планировщик RR, процессы, fd-таблица, Linux compat-состояние | [task/README.md](task/README.md) |
 | `vfs/` | VFS-трейт, ramfs, синтетический `/proc`, ELF-загрузчик | [vfs/README.md](vfs/README.md) |

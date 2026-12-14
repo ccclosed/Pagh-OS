@@ -14,9 +14,31 @@ pub const SEEK_END: u32 = 2;
 /// тестируемая единица: `resolve_path` НЕ должен переписывать `/proc/...` в
 pub const ROOT_KEEPING_COMPONENTS: [&str; 5] = ["mnt", "dev", "proc", "sys", "tmp"];
 
-/// USB-тома монтируются в корень (`/usb0p1`), а не под `/mnt`: `mount(2)`
+/// USB-тома монтируются в корень (`/usb0p1`), а не под `/mnt`: `mount(2)`.
+/// Сохраняем ту же грамматику, что и политика `mount(2)`: `usbN` или `usbNpM`,
+/// без ведущих нулей; номер раздела начинается с единицы.
 fn is_usb_root(component: &str) -> bool {
-    component.starts_with("usb")
+    let Some(rest) = component.strip_prefix("usb") else {
+        return false;
+    };
+    let (device, partition) = match rest.split_once('p') {
+        Some((device, partition)) => (device, Some(partition)),
+        None => (rest, None),
+    };
+    valid_decimal(device, true) && partition.map_or(true, |part| valid_decimal(part, false))
+}
+
+fn valid_decimal(value: &str, allow_zero: bool) -> bool {
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return false;
+    }
+    match value.parse::<u32>() {
+        Ok(number) => number <= 999_999 && (allow_zero || number != 0),
+        Err(_) => false,
+    }
 }
 
 /// Разрешается ли `abs` (абсолютный нормализованный гостевой путь) от корня

@@ -12,10 +12,13 @@
 - **Загрузка:** Limine/UEFI → framebuffer-консоль 1280×800, цвета, статус-строка.
 - **Shell:** редактирование, история, completion, прокрутка, `ls`/`tree`/`chmod`/`df`/
   `free`/`ps`/`ifconfig`, файловые операции ext2, `selftest`.
-- **GUI:** мышью управляемые `paint`, `nano+`, `settings` (темы, обои) в ядре; вариант B
+- **GUI:** мышью управляемые `nano+`, `settings` (темы, обои) в ядре; вариант B
   отдаёт экран userspace-композитору (`pagh-desktop`/`pagh-files`/`pagh-terminal` по
   `/dev/fb0`, `/dev/input/event0`, `memfd` + `SCM_RIGHTS`) — см. [`docs/desktop-b.md`](docs/desktop-b.md).
-- **Хранилище:** ext2-совместимая read/write ФС с журналом WAL на virtio-blk/NVMe/RAM-диске.
+- **Хранилище:** ext2-совместимая read/write ФС с журналом WAL на virtio-blk/NVMe/RAM-диске;
+  FAT32/vfat, ISO9660 и exFAT подключаются как read-only ФС первого этапа.
+- **Терминал** принимает UTF-8 при вставке в shell и выводит текст в VT. Широкие символы
+  занимают две клетки. Составные графемы пока не поддерживаются.
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
@@ -23,6 +26,18 @@
 - **Гибридный IPC:** схемы как capability (`NAME:NUMBER` через namespace), SQE/CQE,
   zero-copy `capture_user` страниц клиента в сервера, пиннинг с отложенным освобождением,
   fmap с разделением кадров.
+
+### Read-only USB storage (Phase 1)
+
+Ядро принимает USB mass-storage source в виде `usbN` или `usbNpM` и монтирует его в
+`/<source>` (например, `usb0p1` → `/usb0p1`). Для ext2 `mount(2)` получает `flags=0`;
+для `vfat`/FAT32, `iso9660` и `exfat` обязательно передаётся ровно
+`flags=1` (`MS_RDONLY`). Shell-команда `mount` пока остаётся заглушкой; низкоуровневую
+проверку USB-устройства выполняет `tools/usb_probe.c`.
+
+Новые драйверы дают чтение через VFS, сообщают read-only состояние узла и magic ФС,
+а операции изменения возвращают `VfsError::ReadOnly`. Для этого этапа не заявляются
+запись в эти ФС, ext4, аппаратный CD-ROM или ранняя автоматическая загрузка с USB.
 
 Демо-образ: [2.24.0-demo](https://github.com/ccclosed/Pagh-OS/releases/tag/2.24.0-demo)
 (Pre-release; `tar xzf pagh-demo-x86_64.tar.gz && cd pagh-demo-x86_64 && ./run.sh`,
@@ -53,7 +68,8 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 ## Архитектура
 
 - `src/` — ядро (`pagh`, `staticlib`, target `x86_64-unknown-none`): `arch`
-  (CPU + Linux-compat), `drivers`, `fs` (ext2 + WAL), `memory` (PMM/VMM/heap),
+  (CPU + Linux-compat), `drivers`, `fs` (ext2 + WAL и read-only FAT32/ISO9660/exFAT),
+  `memory` (PMM/VMM/heap),
   `net`, `pkg` (apt), `shell`, `task`, `vfs`, `ipc`, `sync`, `security`, `debug`.
 - `host-tests/` — proptest-набор на хосте для чистой логики, общей с ядром через `#[path]`.
 - `tools/` — сборщик, in-guest E2E-харнесс (`e2e.py`), генераторы и проверки.

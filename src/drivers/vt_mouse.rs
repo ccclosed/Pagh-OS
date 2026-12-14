@@ -49,7 +49,7 @@ fn slot(session: usize) -> Option<&'static Spinlock<MouseInner>> {
     Some(&MOUSE[session])
 }
 
-/// Снимок указателя сессии для shell/`nano`/`paint`.
+/// Снимок указателя сессии для shell/`nano`.
 pub fn poll(session: usize) -> MouseState {
     let Some(lock) = slot(session) else {
         return MouseState::default();

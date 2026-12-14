@@ -8,7 +8,8 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 
 | Файл | Роль |
 |---|---|
-| `mod.rs` | Device manager: трейты `Console`/`CharacterDevice`/`BlockDevice`, реестр `DeviceManager` (`register_char/register_block/get_char/get_block`), boot-`init()` (kbd → framebuffer → mouse) |
+| `mod.rs` | Device manager: трейты `Console`/`CharacterDevice`, реэкспорт `BlockDevice` и реестр `DeviceManager` (`register_char/register_block/get_char/get_block`), boot-`init()` (kbd → framebuffer → mouse) |
+| `block.rs` | Совместимый объектно-безопасный контракт `BlockDevice`: старые секторные методы остаются, а `BlockGeometry`, `BlockError`, `read_exact`/`write_exact`, проверка ёмкости/dead/read-only и checked flush дают точную типизированную границу; базовые discard/write-zeroes сообщают `Unsupported` |
 | `pci/mod.rs` | Legacy PCI config-space через порты 0xCF8/0xCFC; `enumerate()` по всем 256 шинам; `enable_bus_master`; узнаёт virtio (0x1AF4) и Intel (0x8086) |
 | `e1000.rs` | Intel 8254x NIC — поллинг, без IRQ; MMIO-регистры, EEPROM MAC, легаси 64-слотовые TX/RX-кольца |
 | `virtio/mod.rs` | Корень virtio-обвязки (`blk`, `hal`) |
@@ -24,16 +25,19 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 | `usb_rndis_proto.rs` | Чистый протокол RNDIS: INIT/QUERY/SET/KEEPALIVE, разбор ответов по `RequestId`/статусу, data-конверты с 8-байтным префиксом и батчами; host-tests |
 | `usb_rndis.rs` | RNDIS-канал: управляющая последовательность, MAC, packet filter, keepalive, ограниченные RX/TX-очереди и 64-битные счётчики |
 | `xhci_hub.rs` | Чистая (`core` только) политика корневого порта xHCI по `hub.c`/`xhci-hub.c`: neutral-запись PORTSC (PED/PR/WPR/change bits не пишутся обратно), `hub_port_debounce` (25 мс шаг, 100 мс стабильного CCS, 2 с бюджет), `hub_port_wait_reset` (10/200 мс, 800 мс на запись, 5 попыток), 100 мс power settle, стабильность PED+U0 200 мс, backoff ≥1 с, без PP power-cycle; включается в host-tests как есть |
-| `framebuffer.rs` | Limine framebuffer текстовая консоль + 2D-графика (несколько **экземпляров**: `[0]` — scanout, `i>=1` — offscreen-сессии окон, выбор по текущей задаче через `drivers::session`; `FbTarget::{Mmio, Offscreen}`): шрифт Fira Code 8×18 (`assets/font8x18.bin` — 8-битное **покрытие** на пиксель, генерируется `tools/gen_font.py`), `FbWriter`, скролл + скроллбек (см. `scrollback.rs`), status bar, макросы `fb_print!`; клеточная модель `grid`/`grid_fg`/**`grid_bg`** — единственный источник «что на экране», куда пишут и консоль shell'а (`write_char`), и VT (`draw_cell`); выделение мышью — `paint_cell_selected(col,row,accent)` (фон-только wash, `fg` из модели); `FbInfo`/`fb_info()` — геометрия для `/dev/fb0`, `takeover_{acquire,active,release}()` — handover экрана userspace-композитору (flush консоли останавливается, serial-логи идут) |
+| `framebuffer.rs` | Текстовая консоль Limine и 2D-графика. `drivers::session` выбирает писатель `FbWriter` для текущей задачи (`[0]` — физический экран, `i>=1` — поверхность окна). Shell и VT сохраняют в сетке код символа, цвета, ширину и флаги. Каретка и выделение восстанавливают глиф из этой сетки. Здесь же прокрутка, строка состояния, `fb_print!`, геометрия `/dev/fb0` и передача экрана композитору. |
+| `unicode.rs` | Поиск глифов и ширины символов по общим с `pagh-terminal` таблицам Unicode 16 и растровым шрифтам. |
 | `fb_abi.rs` | Чистый (`core`) ABI fbdev: `struct fb_var_screeninfo` (160 байт) и `fb_fix_screeninfo` (80 байт), `FBIOGET_VSCREENINFO` 0x4600 / `FBIOGET_FSCREENINFO` 0x4602; host-тесты сверяют размеры/смещения с Linux UAPI |
 | `evdev.rs` | evdev-подобная очередь `/dev/input/event0`: кольцо 256 событий, `feed_scancode` из PS/2 IRQ1 и USB HID, `feed_mouse` (BTN_*/REL_X/REL_Y/REL_WHEEL) из PS/2 IRQ12 и USB HID, `read_event`/`has_events`; вызовы идут из `inputd` (единственный диспетчер), композитор читает независимо, shell-stdin не затрагивается (пока клавиатурой владеет VT-клиент, прямой путь IRQ1/USB в shell-кольцо подавлен — см. `vtinput.rs`) |
 | `inputd.rs` | Kernel-поток `inputd`: производители (IRQ1/IRQ12, USB-HID) кладут `Raw` в кольцо 256, поток дренирует его в `evdev` и shell-кольцо, а также в сборщик `ps2_mouse`. Дренаж сериализован спинлоком (маскирует `IF`), поэтому элемент доставляется ровно один раз и в порядке поступления; переполнение отвергает новый элемент (`dropped`). Boot-меню зовёт `drain()` синхронно (прерывания/потоки ещё не работают). SMP не заявляется |
 | `input_ring.rs` | Чистое (`core`) кольцо фиксированной ёмкости для очереди `inputd`: FIFO, при переполнении отвергается НОВЫЙ элемент (принятый префикс цел), `clear`; включается в host-tests (свойство P66) |
 | `input_event.rs` | Чистый (`core`) кодек `struct input_event` (24 байта), set-1 → Linux keycodes (extended-таблица, fake shift/ACK/Pause отбрасываются); включается в host-tests |
-| `vt_abi.rs` | Чистый (`core`) ABI `/dev/vtconsole0`: 128-байтный заголовок (magic/version/seqlock/курсор/margins/offsets), 16-байтные клетки, `PGVT_IOC_INFO`; host-тесты сверяют смещения/валидацию/seqlock с `TERMINAL.md` |
+| `vt_abi.rs` | Чистый (`core`) ABI `/dev/vtconsole0`: 128-байтный заголовок (magic/version/seqlock/курсор/margins/offsets), 16-байтные клетки с Unicode scalar `codepoint`, `PGVT_IOC_INFO`; host-тесты сверяют смещения/валидацию/seqlock с `TERMINAL.md` |
+| `vt_utf8.rs` | Ограниченный потоковый UTF-8 decoder kernel-VT: scalar values, malformed/truncated → U+FFFD, повторная обработка байта после невалидного префикса; host unit-тесты |
 | `vtsurface.rs` | Разделяемая VT-поверхность: кадры PMM + seqlock, публикация клеток/курсора из shell (`framebuffer`) и kernel-VT (`vt.rs`), `read_at` fallback, `page()` для read-only `mmap`; публикация включается первым open `vtconsole0` |
-| `vt_keys.rs` | Чистый (`core`) перевод VT-байтов в PS/2 set-1: printable/Shift/Ctrl, стрелки/CSI split, lone Esc; host-тесты |
-| `vtinput.rs` | `/dev/vtinput`: VT-байты → scancode-кольцо shell (без эха в evdev); запись из userspace защёлкивает **владельца клавиатуры** (`client_active`/`reap_dead_client`), и физические скан-коды перестают дублироваться в shell-кольцо. `write_session(session, …)` — путь `/dev/vtinput{N}`: свой `KeyParser` на сессию, кольцо **сессии** и **та же** защёлка (иначе `Ctrl+C`/`Ctrl+Z` окна дублируются в boot-сессию из IRQ-трекинга, #172), но она **согласована с фокусом композитора**: `ioctl(0x4710 /* VTINPUT_SET_FOCUS */)` снимает её при уходе фокуса на рабочий стол (клавиатура возвращается boot-shell'у) и ставит снова при возврате; `deliver_physical` дополнительно не кладёт байт в boot-кольцо, пока живо сфокусированное окно (`session_focused()`) |
+| `vt_keys.rs` | Чистый (`core`) перевод ASCII/VT-клавиш в PS/2 set-1: printable/Shift/Ctrl, стрелки/CSI split, lone Esc; host-тесты |
+| `vtinput.rs` | `/dev/vtinput` и `/dev/vtinput{N}` передают управляющие байты через прежний per-session `ISIG` путь, raw foreground stdin получает байты напрямую, а cooked/shell ввод поступает в `vt_text::Input` без интерпретации пользовательских байтов как физических scan codes; запись из userspace защёлкивает **владельца клавиатуры** (`client_active`/`reap_dead_client`), и физический ввод не дублируется. `VTINPUT_SET_FOCUS` остаётся согласован с фокусом композитора. |
+| `vt_text.rs` | Фиксированная per-session очередь из 1024 typed events (`Text(char)` или ASCII/special-key scancode), потоковый UTF-8 decoder и замена некорректных последовательностей на U+FFFD; переполнение отбрасывает новые события, scan-code chord вставляется целиком. |
 | `vt_mouse.rs` | Указатель терминальных сессий: `/dev/vtmouse{N}` (16-байтные записи x/y/кнопки/колесо, поток склеивается через `vt_mouse_abi::EventStream`) → состояние слота; `ps2_mouse::poll()` маршрутизируется по задаче (boot — физическая PS/2, окно — свой слот), поэтому колесо/выделение/копирование работают в окне без правок `selection.rs` |
 | `vt_mouse_abi.rs` | Чистый (`core`) ABI `/dev/vtmouse{N}`: 16-байтная запись, маска кнопок, кламп координат, сборщик потока через разрыв `write(2)`; host-свойство P68 |
 | `session.rs` | Реестр консольных сессий: владелец-задача на сессию, привязки compat-детей (`bind`), спавн по первому `open` устройств слота и запрос выхода по последнему `close`, счётчики открытых fd **на слот** (закрытие второго окна не гасит первое), `EBUSY` для чужого окна на занятом слоте, `current()`/`current_try()` — lock-free маршрут текущей задачи |
@@ -41,7 +45,7 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
 | `offscreen.rs` | Пиксельная поверхность терминальной сессии (слот 1..`MAX_SESSIONS-1`): кадры PMM с pin-ссылкой, `write_rect` раскладывает прямоугольник по страницам (`fb_surface::chunk_at`), `read_at`/`page` для `read`/`mmap`, `generation` на каждый flush — контракт `/dev/vtfb{N}` |
 | `fb_surface.rs` | Чистая (`core`) арифметика поверхности: геометрия (шаг/размер/страницы) и кусок «внутри одной страницы»; host-свойство P66 |
 | `vtfb_abi.rs` | Чистый (`core`) ABI `/dev/vtfb1`: 24-байтный `VTFBIOGET_INFO` (0x4700, LE), размер `read`-файла и план «заголовок + пиксели»; host-свойство P66 |
-| `vt.rs` | ANSI/VT-100 эмулятор поверх framebuffer (`Vt`: CSI/OSC/DCS, 256 цветов, scroll regions, ответы на запросы) — stdout compat-программ. Каждую клетку рисует через `framebuffer::draw_cell`, то есть заносит её в модель консоли (символ/`fg`/`bg`): без этого выделение мышью перерисовывало ANSI-вывод из модели, где стоял пробел |
+| `vt.rs` | Эмулятор ANSI/VT-100 для вывода Linux-программ. Декодирует UTF-8 между записями, обрабатывает CSI/OSC/DCS, 256 цветов, области прокрутки и запросы терминала. `draw_codepoint_cell` переносит код символа, цвета и геометрию клетки в модель консоли. |
 | `cell_wash.rs` | Чистое (`core`) смешивание акцента выделения с фоном клетки: каждый канал результата лежит между исходным фоном и акцентом, доля 60% (как `SELECTION_BG_MIX` клиента); host-свойство P75. Выделение меняет только фон, поэтому цветной глиф и ANSI-заливки переживают протяжку |
 | `cursor.rs` | Программный курсор мыши 12×19 (save/restore фона); `text_begin`/`text_end` для курсор-безопасного текста |
 | `serial.rs` | COM1 UART консоль (`init`, `write_bytes`, `console()`, макросы `kprint!`/`kprintln!`) |
@@ -74,7 +78,7 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
   константы `CHAR_WIDTH=8`, `CHAR_HEIGHT=18`, `STATUS_BAR_HEIGHT=18` (реэкспорт из
   `console_layout`); размер текстовой сетки — не константа, а `console_layout::console_grid(width,
   height)` от реального разрешения экрана. Размер глифа экспортируется **намеренно**: VT,
-  маппинг мыши в клетку и тулбар `paint` берут его отсюда, а не заводят свою копию (вторая
+  маппинг мыши в клетку берут его отсюда, а не заводят свою копию (вторая
   копия — молчаливый баг раскладки при смене шрифта).
 - `console_layout`: `console_grid(width, height) -> (cols, rows)` — сколько клеток 8×18
   помещается на экране (строки — за вычетом `STATUS_BAR_HEIGHT`), и `cell_at(x, y, cols,
@@ -109,7 +113,7 @@ Ctrl+Z (`CTRL_Z`) обрабатывает foreground-wait shell'а: остан�
 
 ### Мышь
 Байт с 0x60 → очередь `inputd` → сборка 3 байтов → 9-битные знаковые дельты, Y инвертирован,
-кламп в экран, инкремент `seq`. Рендерингом не занимается — потребляют `cursor` и `paint`,
+кламп в экран, инкремент `seq`. Рендерингом не занимается — потребляют `cursor`, shell и `nano`,
 а `/dev/input/event0` получает `BTN_*`/`REL_*` для userspace-композитора.
 
 ### Диспетчер ввода `inputd`
@@ -190,12 +194,19 @@ PRP-list страница. `rw_common` режет запрос на LBA-выро
 `usb_uevent_abi.rs`/`usb_uevent.rs`/`usb_storage.rs`; auto-mount — policy
 userspace-композитора, не ядра.
 
+Phase 2 добавляет FAT32/exFAT/ISO9660 только для чтения: USB `mount(2)` требует
+`MS_RDONLY`, файлы читаются, мутации возвращают `EROFS`. Автоматический
+`tools/e2e.py usb-storage` использует generated FAT32-образ и ring-3 пробу
+mount/read/statfs/EROFS/umount. Ограничения транспорта сохраняются: BOT,
+512-байтовые логические блоки, LBA32, только LUN 0; 4K/LBA64/LUN>0, UAS и
+хабы остаются вне этапа. Запись новых ФС и проверка реальных устройств отложены.
+
 ### Консоль / VT / курсор
 
 ![Консоль pagh: шрифт Fira Code, каретка, статус-бар и программный курсор](../../docs/shell.png)
 
 - Текстовая сетка 8×18 (Fira Code; ширина и высота клетки — `CHAR_WIDTH`/`CHAR_HEIGHT`,
-  их же используют VT, маппинг мыши в клетку и тулбар `paint`), скролл — `copy` текстовой
+  их же используют VT и маппинг мыши в клетку), скролл — `copy` текстовой
   области на строку вверх (status bar не трогается);
   контрольные символы: `\n`, `\r`, `0x08`, печатные 32..=126.
 - Шрифт — **данные, а не код**: `tools/gen_font.py` растеризует TTF в
@@ -348,6 +359,22 @@ userspace-композитора, не ядра.
   любые байты, батчи, усечение) и `tools/e2e.py rndis` — без e1000, на
   `usb-net`: MAC, DHCP `10.0.2.15`, ping `10.0.2.2`, HTTP GET.
 
+### Блочный I/O contract
+
+`BlockDevice` остаётся объектно-безопасным и обратно совместимым: драйверы
+сохраняют прежние `read_block`/`write_block` и `Result<usize, ()>`, а ёмкость
+остаётся в адресуемых 512-байтных секторах (`sector_count() == 0` значит
+неизвестна). Типизированные `read_exact`/`write_exact` проверяют геометрию,
+переполнение, ёмкость, `is_dead()` и `is_read_only()`, затем отвергают короткую
+или чрезмерную передачу. Новые реализации с read-only режимом переопределяют
+`is_read_only()`; старые методы не требуют массового переписывания. `flush_checked`
+даёт типизированный отказ, а раздел проксирует flush родителю. Discard и
+write-zeroes по умолчанию возвращают `Unsupported`.
+
+`fs::device::read_bytes` читает произвольный байтовый диапазон, включая
+неполные сектора, через фиксированный 512-байтный scratch-буфер и checked
+arithmetic. Парсер разделов использует этот путь для чтения таблицы.
+
 - **Разделы.** `partition.rs` разбирает GPT (заголовок LBA 1, массив записей) и,
   как запасной вариант, MBR, и публикует каждый раздел отдельным блочным
   устройством (`nvme0p1`, `virtio-blk0p1`, …). Раньше драйверы забирали диск
@@ -390,7 +417,12 @@ userspace-композитора, не ядра.
   фрагментирован — `share` проверяет континуальность постранично через `virt_to_phys`.
 - Секторный кэш когерентен только потому, что весь disk I/O идёт через `read_block`/`write_block`.
 - Замыкание `framebuffer::with` НЕ должно логировать (ре-лок той же консоли → дедлок).
-- Шрифт покрывает только ASCII 0x20–0x7E; остальное — fallback-бокс.
+- Шрифт ранней загрузки покрывает ASCII 0x20–0x7E. Основная консоль дополнительно
+  использует глифы 8×18 и 16×18 из `pagh-terminal`. Если глифа нет, она рисует
+  `?` в каждой занятой клетке, сохраняя код символа и ширину в модели и PGVT.
+  Символы нулевой ширины пропускаются. Составные графемы пока не поддерживаются.
+  При вставке UTF-8 в shell или в обычном режиме stdin очередь `vt_text` каждой
+  сессии передаёт текст как `char` отдельно от кодов клавиш.
 - Текстовая сетка консоли выводится из реального разрешения framebuffer'а
   (`console_layout::console_grid`): число колонок — `width/CHAR_WIDTH`, строк —
   `(height-STATUS_BAR_HEIGHT)/CHAR_HEIGHT`. Фиксированные 100×37 (до qbug2) оставляли

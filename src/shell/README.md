@@ -1,7 +1,7 @@
-# `src/shell/` — интерактивный shell, paint, nano
+# `src/shell/` — интерактивный shell, nano
 
 Framebuffer-shell с редактированием строки, историей, таб-комплишном, цветным выводом;
-оконная рисовалка `paint`; полноэкранный редактор `nano+`. Вход — `shell::shell_main()`, вызывается из `boot.rs` после поднятия ФС/сети.
+полноэкранный редактор `nano+`. Вход — `shell::shell_main()`, вызывается из `boot.rs` после поднятия ФС/сети.
 
 ## Файлы
 
@@ -29,7 +29,6 @@ Framebuffer-shell с редактированием строки, историе
 | `lxpath.rs` | Чистый (core+alloc) поиск программы по PATH для `lxrun <program>` и shell-fallback: `DEFAULT_PATH` (`/mnt/usr/bin:/usr/bin:/bin`), `is_bare_name` (execvp-правило `/`), `search_dirs` (env-компоненты первыми, затем default; пустые пропускаются, дубли схлопываются), `candidates`, `display_dirs`; host-свойство `lxpath_paths` |
 | `getopt.rs` | Чистый (core+alloc) POSIX/GNU getopt: таблица `OptSpec` (`short`/`long`/`short_value`/…), группировка `-la`, `--`, `--name=value`, приклеенный/отдельный аргумент, `Item::{Opt, Operand}`, честная `Error` на неизвестную опцию; host-свойство `getopt_args` |
 | `suggest.rs` | Bounded Levenshtein `edit_distance`, `nearest_command` для «did you mean» |
-| `paint.rs` | Оконная рисовалка (~1470 строк): title bar, toolbar, taskbar, canvas `Vec<u32>` |
 | `nano.rs` | `nano+` полноэкранный редактор: `Editor`, undo/redo, поиск/замена/goto, clipboard, мигающая каретка, сайдбар с деревом файлов (`^B`) |
 | `tree.rs` | Дерево файлов для сайдбара редактора: плоский список видимых строк с отступами, раскрытие/сворачивание каталогов, навигация с клавиатуры; обход VFS с ограничением глубины и числа записей |
 | `nano_config.rs` | Персист `NanoConfig` в `/mnt/.nanorc`; темы Dark/Light/Blue; CLI `nano --settings` |
@@ -50,7 +49,8 @@ Framebuffer-shell с редактированием строки, историе
   `commands::{find_path_program, run_lxrun}`
 - `getopt::{parse, OptSpec, Item, Error, short, long, short_value}`
 - `suggest::{edit_distance, nearest_command}`
-- `paint::run()`, `nano::run(path)`; `rust` = алиас `lxrun`, `cargo`/`rustc` = установленные бинарники через Linux-слой
+- `nano::run(path)`; `rust` = совместимый алиас `lxrun`, `cargo` = оболочка установленного `/mnt/usr/bin/cargo`.
+  Установленный `rustc` запускается обычным поиском по PATH: shell передаёт неизвестную встроенным командам программу общему ELF-загрузчику.
 
 ## Как работает REPL
 
@@ -108,9 +108,10 @@ built its range from grid row 0`).
 CapsLock — уже поверх результата (`caps` инвертирует регистр буквы, поэтому
 caps+shift = строчная). Старая формула `caps != shift` учитывала Shift дважды и делала
 Shift+букву строчной при выключенном CapsLock. Пока клавиатурой владеет VT-клиент
-(`/dev/vtinput`), физические скан-коды в это кольцо не кладутся — shell получает их
-один раз через vtinput (`drivers::vtinput::client_active`); когда клиент завершился,
-цикл shell снимает защёлку (`reap_dead_client`) и прямой путь возвращается.
+(`/dev/vtinput`), физические скан-коды в это кольцо не кладутся — shell получает
+ввод один раз через per-session VT input queue; ASCII/special keys декодируются
+как клавиши, UTF-8 идёт как `char`. Когда клиент завершился, цикл shell снимает
+защёлку (`reap_dead_client`) и прямой физический путь возвращается.
 
 ### Tab-комплишн
 Без whitespace → `complete_command`; иначе `readdir()` родителя токена через VFS →
@@ -165,7 +166,7 @@ x86_64 (`elf_classify::looks_like_linux_elf`); полный вердикт вс�
 тестовый ring-3 процесс), `ifconfig`, `ping`, `nc`, `selftest` (`test::run_all()`),
 `cd`, `pwd`, `cp` (cap 16 MiB), `mv` (только файлы), `stat`, `chmod` (октальный режим),
 `chown` (числовой `uid[:gid]`), `sleep`, `nano`, `lua`,
-`python`/`python3`, `pythonc`, `cargo`, `rustc`, `rust`, `paint`,
+`python`/`python3`, `pythonc`, `cargo`, `rust`,
 `pkg <host> <path> [port]` (HTTP GET .deb → ar → decompress → tar → install в /mnt),
 `ppkg <update|install|show|list|setmirror>` (`install` принимает `--quiet` и
 `--progress=ansi|cr|plain`, рисуя DNF-style прогресс), `lxrun [path|program] [args]`
@@ -215,10 +216,8 @@ scanout) и терминальное окно desktop'а (сессия 1, offscr
   трогают boot-shell; окно не печатает баннер в serial и не исполняет
   `autorun`; вывод команд окна в serial тоже подавлен (`serial::_kprint`),
   потому что serial — общий лог ядра;
-* `nano`/`paint` работают без изменений логики: они рисуют через общий
-  framebuffer-API, а `nano` уже читал клавишу общим helper'ом; единственная
-  механическая правка — та же строка чтения клавиши в `paint.rs`, переведённая
-  на `super::try_read_scancode` (маршрутизация I/O, не поведение редактора);
+* `nano` работает без изменений логики: рисует через общий framebuffer-API,
+  читает клавиши через `super::try_read_scancode`, маршрутизирующий ввод сессии;
 * `exit` завершает задачу сессии; последний `close` устройств окна ставит
   запрос выхода, и задача выходит сама на границе цикла.
 
@@ -263,26 +262,6 @@ JOB-статус (`CompatState::tty_job`) наследуется `fork`/`clone`,
 терминалом не останавливаются: иначе фоновый запуск при живом shell'е подвесил бы
 boot/E2E, который их ждёт.
 
-## paint — архитектура
-
-![paint: холст, палитра, toolbar и taskbar](../../docs/paint.png)
-
-- Одиночное модальное приложение, общего window manager нет: `PaintApp` держит свой chrome —
-  `WinMode::{Windowed, Maximized}`, кнопки Minimize/Maximize/Close, драг титлбара (кламп
-  в десктоп), фон десктопа, taskbar с кнопкой «Paint».
-- Общие layout-хелперы `tool_buttons()`/`brush_ui()` — рендер и hit-test физически не могут разойтись.
-- Canvas: `Vec<u32>` (1 пиксель = u32, белый) + one-level undo (второй undo = redo).
-  Windowed-режим = 5/6 экрана по центру; maximize/restore сохраняет перекрывающиеся пиксели.
-- Инструменты (клавиши p/e/l/r/f/c/d/b/i): Pencil, Eraser, Line, Rect, FilledRect, Circle,
-  Disc, Fill (scanline flood fill), Picker. Brush 1..=64. ЛКМ = рисовать, ПКМ = белый (только Pencil/Eraser).
-- Shape-preview: rubber-band прямо в framebuffer, откат через `blit_canvas_rect`.
-- Геометрия: Bresenham, brush-thick midpoint circle, локальный `isqrt` (Ньютон).
-- Сохранение: магия `PAGHIMG1` + LE u32 размеры + LE u32/пиксель в `/mnt/paint.img`.
-- Цикл: halt на idle; Esc — выход; события мыши по изменению `MouseState.seq`;
-  taskbar репейнтится не чаще раза в 6 тиков. Кадр заканчивается одним
-  `framebuffer::flush()` (тень консоли — см. `drivers/README.md`), поэтому canvas,
-  toolbar и taskbar действительно доходят до устройства; `flush` без изменений — no-op.
-
 ## nano
 
 ![nano+: сайдбар с деревом файлов, редактируемый файл и подсказки клавиш](../../docs/nano.png)
@@ -316,8 +295,9 @@ boot/E2E, который их ждёт.
 Любая стрелка/Home/End снимает выделение — иначе следующая же Delete стёрла бы
 невидимый диапазон. Перерисовка **инкрементальная**: строка под курсором, футер и
 каретка; полный кадр — только при скролле, смене файла, промпте и т.п. (полный кадр
-на каждую клавишу давал лаги и полунарисованные кадры). Не-ASCII → `?` (дисплей
-лосси, ввод ASCII); каретка — такая же голубая черта, как в shell.
+на каждую клавишу давал лаги и полунарисованные кадры). Редактор сохраняет UTF-8
+при вводе и редактировании, но в области документа `clipped_ascii` пока показывает
+`?` вместо символов за пределами ASCII. Каретка такая же, как в shell.
 
 ## Зависимости
 

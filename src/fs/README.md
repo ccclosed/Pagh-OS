@@ -1,4 +1,4 @@
-# `src/fs/` — ext2 + WAL-журнал
+# `src/fs/` — ext2 + WAL-журнал и USB read-only ФС
 
 Совместимая с ext2 (Linux-маунтабельная) файловая система на реальном диске с собственным
 write-ahead-log журналом для crash-consistency. Чистая логика над трейтом `BlockDevice`
@@ -8,7 +8,12 @@ write-ahead-log журналом для crash-consistency. Чистая логи
 
 | Файл | Роль |
 |---|---|
-| `mod.rs` | Корень; enum `FsError` |
+| `mod.rs` | Корень; enum `FsError`, подключения FAT32/ISO9660/exFAT |
+| `mount.rs` | Чистая USB mount policy: проверка `/usbN`/`/usbNpM`, типов и `MS_RDONLY` |
+| `identify.rs` | USB-only распознавание read-only ФС; не участвует в boot `/mnt` и format policy |
+| `fat32/mod.rs` | FAT32 read-only VFS: проверенная геометрия BPB, каталоги, LFN и цепочки кластеров |
+| `iso9660/mod.rs` | ISO9660/Joliet read-only VFS с ограниченным Rock Ridge/SUSP |
+| `exfat/mod.rs` | exFAT read-only VFS с проверкой allocation bitmap и upcase table |
 | `format_policy.rs` | Политика «можно ли форматировать это устройство»: чистый `core`-модуль **без I/O** — `Probe` (инкрементальный классификатор boot-области: ext2-magic / MBR+GPT / blank / foreign) и `format_allowed(layout, has_valid_superblock, allow_destructive)`; host-тесты гоняют его напрямую (P50). Магия ext-семейства лежит по `SUPERBLOCK_OFFSET + SB_MAGIC_OFFSET` (1024 + 0x38), а не по 1024 |
 | `journal.rs` | WAL-журнал: `Journal`, `Txn`, `JournalArea` — кольцевой лог, атомарные мультиблочные транзакции, CRC-коммиты, crash-consistent `recover()` |
 | `device.rs` | I/O-половина решения «можно ли форматировать»: `probe_boot_area(dev)` читает первые 1 MiB чанками по 4 KiB с ранним выходом и кормит `format_policy::Probe`; общий код boot-пути и shell-меню `disk` |
@@ -68,6 +73,13 @@ write-ahead-log журналом для crash-consistency. Чистая логи
 - **Ordered-mode journaling**: file data пишется на финальные места ДО метадата-транзакции
   (коммиченные метаданные никогда не указывают на несуществующие данные); по WAL едут
   только метаданные (битмапы, inode, indirect, sb, GD).
+- Мутирующие операции сериализованы `spin::Mutex` `tx_lock` от снимка `sb`/`gds` до
+  публикации результата; `journal` удерживается отдельно на WAL-запись и flush. Оба
+  захватываются только из process context, не маскируют IF и сохраняют порядок
+  `tx_lock → journal → inner` (снимок `inner` отпускается до WAL, `journal` — до публикации).
+  `inner` остаётся коротким spinlock для чтения/публикации метаданных. При `lx_selftest`
+  `EXT2_IF_CHECK` снимает фактические IF/ticks, пока длинный lock ещё удерживается; потеря
+  IF выводит `LXSELFTEST apt_e2e FAIL`, который валит local-mirror `ppkg update/install` E2E.
 - **Truncate**: рост — zero-fill через write-путь чанками 64 KiB; усадка — одна journal-транзакция.
 - **Create/unlink**: `create` — inode + dir-блок с `.`/`..` для каталогов; `unlink` требует
   пустой каталог. Сканы lookup'ов read-only — `map_or_alloc` на дырах не зовётся
@@ -164,6 +176,22 @@ SATA/USB), либо live-системе — initramfs (tar → ramfs), а не �
 (`FILETYPE`; read-only `SPARSE_SUPER`|`LARGE_FILE`; всё остальное — extents, 64BIT,
 FLEX_BG, `HAS_JOURNAL` — `FsError::Unsupported`) → `Journal::open` + `recover()` →
 `reconcile_free_counts` → `Arc<Ext2Fs>`.
+
+### USB read-only mount path
+
+USB discovery дополнительно распознаёт FAT32, ISO9660 и exFAT и публикует для них
+append-only `fs_class` в `/dev/uevent` v2 с флагом `READ_ONLY`. Этот путь не расширяет
+boot-классификатор разделов: `/mnt`, boot marker, WAL, форматирование и `provision::seed`
+остаются на прежней политике Pagh ext2. `mount(2)` допускает только зарегистрированные
+имена `usbN`/`usbNpM` и их точную точку `/usbN`/`/usbNpM`; `ext2` требует `flags == 0` и
+проверку WAL-маркера до mount, а `vfat`/`fat32`, `iso9660` и `exfat` требуют ровно
+`MS_RDONLY`. Остальные типы и сочетания флагов отклоняются. Read-only-узел передаёт свой
+режим VFS mount table; `umount2` не вызывает `flush` для таких томов. Для hot-unplug mount
+reservation занимает имя до завершения I/O, не удерживая spinlock на время чтения.
+
+На текущем этапе нет записи и форматирования этих трёх ФС, а mount основан только на
+явном выборе типа и совпадающем probe. Ограничения парсинга и поддерживаемые варианты
+форматов перечислены в документации соответствующих модулей.
 
 **Форматирование раздела возможно только из boot-меню**: `F`, затем имя устройства
 набирается целиком. `format_policy` больше не даёт автоматическому пути форматировать

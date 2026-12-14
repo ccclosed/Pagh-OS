@@ -373,7 +373,8 @@ fn chroot_predicate_is_component_exact() {
         "/sys",
         "/usb0p1",
         "/usb0p1/e2e.txt",
-        "/usbfoo",
+        "/usb0",
+        "/usb999999p999999",
         "/mnt/usb0p1",
     ] {
         assert!(guest_path_keeps_root(keep), "{keep} must keep the root");
@@ -383,6 +384,9 @@ fn chroot_predicate_is_component_exact() {
         "/usr/bin/x",
         "/process",
         "/procfoo",
+        "/usbfoo",
+        "/usb0p0",
+        "/usb1000000",
         "/media/usb0p1",
         "/devices",
         "/etc/resolv.conf",
@@ -430,21 +434,26 @@ fn pid_components_and_inodes_are_well_formed() {
 #[test]
 fn mounts_format_is_linux_shaped() {
     let lines = crate::procfs_format::format_mounts(&[
-        ("/", "rootfs"),
-        ("/dev", "devtmpfs"),
-        ("/mnt", "ext2"),
-        ("/proc", "proc"),
+        ("/", "rootfs", false),
+        ("/dev", "devtmpfs", false),
+        ("/mnt", "ext2", true),
+        ("/proc", "proc", true),
     ]);
     let text = core::str::from_utf8(&lines).unwrap();
     assert_eq!(text.lines().count(), 4);
-    let expected = [("/", "rootfs"), ("/dev", "devtmpfs"), ("/mnt", "ext2"), ("/proc", "proc")];
-    for (line, (point, fs)) in text.lines().zip(expected) {
+    let expected = [
+        ("/", "rootfs", "rw"),
+        ("/dev", "devtmpfs", "rw"),
+        ("/mnt", "ext2", "ro"),
+        ("/proc", "proc", "ro"),
+    ];
+    for (line, (point, fs, mode)) in text.lines().zip(expected) {
         let fields: Vec<&str> = line.split(' ').collect();
         assert_eq!(fields.len(), 6, "field count: {line}");
         assert_eq!(fields[0], point);
         assert_eq!(fields[1], point);
         assert_eq!(fields[2], fs);
-        assert_eq!(fields[3], "rw");
+        assert_eq!(fields[3], mode);
         assert_eq!(fields[4], "0");
         assert_eq!(fields[5], "0");
     }

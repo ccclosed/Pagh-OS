@@ -95,8 +95,10 @@ pub struct Editor {
     path: String,
     lines: Vec<String>,
     row: usize,
+    /// UTF-8 byte offset, always at a scalar boundary.
     col: usize,
     top: usize,
+    /// Horizontal scroll in Unicode scalars (one scalar per display cell).
     left: usize,
     dirty: bool,
     status: String,
@@ -197,6 +199,7 @@ impl Editor {
         }
     }
     fn checkpoint(&mut self) {
+        self.search_hit = None;
         if self.undo.len() == UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -208,7 +211,9 @@ impl Editor {
     fn restore(&mut self, s: Snapshot) {
         self.lines = s.lines;
         self.row = s.row.min(self.lines.len().saturating_sub(1));
-        self.col = s.col.min(self.lines[self.row].len());
+        self.col = char_boundary(&self.lines[self.row], s.col);
+        self.sel.clear();
+        self.search_hit = None;
         self.ensure_visible();
     }
     fn undo(&mut self) {
@@ -234,14 +239,16 @@ impl Editor {
         }
     }
     fn insert(&mut self, ch: char) {
-        if self.lines[self.row].len() >= MAX_LINE {
+        if self.lines[self.row].len() + ch.len_utf8() > MAX_LINE {
             self.status = "Line length limit reached".into();
             return;
         }
         self.checkpoint();
         self.lines[self.row].insert(self.col, ch);
         self.col += ch.len_utf8();
-        if self.config.wrap_column > 0 && self.col >= self.config.wrap_column {
+        if self.config.wrap_column > 0
+            && char_column(&self.lines[self.row], self.col) >= self.config.wrap_column
+        {
             self.newline_without_checkpoint();
         }
         self.ensure_visible();
@@ -275,7 +282,7 @@ impl Editor {
     fn backspace(&mut self) {
         if self.col > 0 {
             self.checkpoint();
-            self.col -= 1;
+            self.col = previous_char(&self.lines[self.row], self.col);
             self.lines[self.row].remove(self.col);
         } else if self.row > 0 {
             self.checkpoint();
@@ -308,7 +315,7 @@ impl Editor {
     }
     fn left(&mut self) {
         if self.col > 0 {
-            self.col -= 1
+            self.col = previous_char(&self.lines[self.row], self.col)
         } else if self.row > 0 {
             self.row -= 1;
             self.col = self.lines[self.row].len()
@@ -317,7 +324,7 @@ impl Editor {
     }
     fn right(&mut self) {
         if self.col < self.lines[self.row].len() {
-            self.col += 1
+            self.col = next_char(&self.lines[self.row], self.col)
         } else if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = 0
@@ -326,15 +333,17 @@ impl Editor {
     }
     fn up(&mut self) {
         if self.row > 0 {
+            let column = char_column(&self.lines[self.row], self.col);
             self.row -= 1;
-            self.col = self.col.min(self.lines[self.row].len())
+            self.col = byte_column(&self.lines[self.row], column)
         }
         self.ensure_visible();
     }
     fn down(&mut self) {
         if self.row + 1 < self.lines.len() {
+            let column = char_column(&self.lines[self.row], self.col);
             self.row += 1;
-            self.col = self.col.min(self.lines[self.row].len())
+            self.col = byte_column(&self.lines[self.row], column)
         }
         self.ensure_visible();
     }
@@ -349,7 +358,7 @@ impl Editor {
             self.lines.push(String::new())
         }
         self.row = self.row.min(self.lines.len() - 1);
-        self.col = self.col.min(self.lines[self.row].len());
+        self.col = char_boundary(&self.lines[self.row], self.col);
         self.status = "Line cut".into();
         self.ensure_visible();
         self.refresh_dirty();
@@ -380,10 +389,11 @@ impl Editor {
         } else if rows > 0 && self.row >= self.top + rows {
             self.top = self.row + 1 - rows
         }
-        if self.col < self.left {
-            self.left = self.col
-        } else if cols > gutter && self.col >= self.left + cols - gutter {
-            self.left = self.col + 1 - (cols - gutter)
+        let column = char_column(&self.lines[self.row], self.col);
+        if column < self.left {
+            self.left = column
+        } else if cols > gutter && column >= self.left + cols - gutter {
+            self.left = column + 1 - (cols - gutter)
         }
     }
     fn begin_prompt(&mut self, mode: PromptMode) {
@@ -404,8 +414,9 @@ impl Editor {
             PromptMode::Search => self.find_next(&value),
             PromptMode::Goto => match value.parse::<usize>() {
                 Ok(n) if n > 0 => {
+                    let column = char_column(&self.lines[self.row], self.col);
                     self.row = (n - 1).min(self.lines.len() - 1);
-                    self.col = self.col.min(self.lines[self.row].len());
+                    self.col = byte_column(&self.lines[self.row], column);
                     self.status = format!("Line {}", self.row + 1);
                     self.ensure_visible();
                 }
@@ -429,6 +440,10 @@ impl Editor {
                     for line in &mut self.lines {
                         *line = line.replace(&needle, &value)
                     }
+                    self.col = char_boundary(&self.lines[self.row], self.col);
+                    self.sel.clear();
+                    self.search_hit = None;
+                    self.ensure_visible();
                     self.refresh_dirty();
                 }
                 self.status = format!("Replaced {} occurrence(s)", count);
@@ -441,7 +456,7 @@ impl Editor {
             return;
         }
         let start_row = self.row;
-        let start_col = (self.col + 1).min(self.lines[self.row].len());
+        let start_col = next_char(&self.lines[self.row], self.col);
         for pass in 0..2 {
             let from = if pass == 0 { start_row } else { 0 };
             let to = if pass == 0 {
@@ -472,7 +487,7 @@ impl Editor {
         match event {
             KeyEvent::Char(c) => {
                 if let Some((_, s)) = &mut self.prompt {
-                    if s.len() < 64 {
+                    if s.len() + c.len_utf8() <= 64 {
                         s.push(c)
                     }
                 }
@@ -525,7 +540,7 @@ impl Editor {
     fn set_cursor(&mut self, p: SelPoint) -> bool {
         let (top, left) = (self.top, self.left);
         self.row = p.row.min(self.lines.len().saturating_sub(1));
-        self.col = p.col.min(self.lines[self.row].len());
+        self.col = char_boundary(&self.lines[self.row], p.col);
         self.ensure_visible();
         self.top != top || self.left != left
     }
@@ -534,7 +549,7 @@ impl Editor {
     fn select_all(&mut self) {
         let last = self.lines.len() - 1;
         let end = self.lines[last].len();
-        let col = end.saturating_sub(1);
+        let col = previous_char(&self.lines[last], end);
         self.sel.anchor = Some(SelPoint { row: 0, col: 0 });
         self.sel.head = Some(SelPoint { row: last, col });
         self.row = last;
@@ -549,19 +564,19 @@ impl Editor {
         let mut out = String::new();
         if a.row == b.row {
             let line = &self.lines[a.row];
-            let ac = a.col.min(line.len());
-            let bc = (b.col + 1).min(line.len());
+            let ac = char_boundary(line, a.col);
+            let bc = next_char(line, b.col);
             out.push_str(&line[ac..bc]);
         } else {
             let first = &self.lines[a.row];
-            out.push_str(&first[a.col.min(first.len())..]);
+            out.push_str(&first[char_boundary(first, a.col)..]);
             for r in (a.row + 1)..b.row {
                 out.push('\n');
                 out.push_str(&self.lines[r]);
             }
             out.push('\n');
             let last = &self.lines[b.row];
-            let bc = (b.col + 1).min(last.len());
+            let bc = next_char(last, b.col);
             out.push_str(&last[..bc]);
         }
         Some(out)
@@ -577,14 +592,14 @@ impl Editor {
         // Оба конца — включительные символьные позиции: в одной строке удаляется
         if a.row == b.row {
             let line = &mut self.lines[a.row];
-            let ac = a.col.min(line.len());
-            let bc = (b.col + 1).min(line.len());
+            let ac = char_boundary(line, a.col);
+            let bc = next_char(line, b.col);
             line.replace_range(ac..bc, "");
             self.row = a.row;
             self.col = ac;
         } else {
-            let ac = a.col.min(self.lines[a.row].len());
-            let bc = (b.col + 1).min(self.lines[b.row].len());
+            let ac = char_boundary(&self.lines[a.row], a.col);
+            let bc = next_char(&self.lines[b.row], b.col);
             let tail: String = self.lines[b.row][bc..].into();
             self.lines[a.row].truncate(ac);
             self.lines[a.row].push_str(&tail);
@@ -612,18 +627,52 @@ impl Editor {
 }
 
 fn sanitize_line(s: &str) -> String {
-    s.chars()
-        .take(MAX_LINE)
-        .map(|c| {
-            if c == '\t' {
-                ' '
-            } else if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect()
+    let mut line = String::new();
+    for ch in s.chars() {
+        let ch = match ch {
+            '\t' => ' ',
+            c if c.is_ascii_control() => '?',
+            c => c,
+        };
+        if line.len() + ch.len_utf8() > MAX_LINE {
+            break;
+        }
+        line.push(ch);
+    }
+    line
+}
+
+/// Clamp arbitrary byte offsets before slicing, including stale cursor positions.
+fn char_boundary(s: &str, offset: usize) -> usize {
+    let mut offset = offset.min(s.len());
+    while !s.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn previous_char(s: &str, offset: usize) -> usize {
+    s[..char_boundary(s, offset)]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char(s: &str, offset: usize) -> usize {
+    let offset = char_boundary(s, offset);
+    offset + s[offset..].chars().next().map(char::len_utf8).unwrap_or(0)
+}
+
+fn char_column(s: &str, offset: usize) -> usize {
+    s[..char_boundary(s, offset)].chars().count()
+}
+
+fn byte_column(s: &str, column: usize) -> usize {
+    s.char_indices()
+        .nth(column)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
 }
 
 fn open_or_create(path: &str) -> Result<(Arc<dyn VfsNode>, String), VfsError> {
@@ -704,14 +753,16 @@ fn save(editor: &mut Editor, node: &Arc<dyn VfsNode>) -> Result<(), VfsError> {
 }
 
 fn clipped_ascii(s: &str, start: usize, width: usize, spaces: bool) -> String {
-    s.bytes()
+    // The pixel API accepts ASCII. Unsupported glyphs occupy one fallback cell,
+    // while the document keeps the original scalar and its UTF-8 encoding.
+    s.chars()
         .skip(start)
         .take(width)
-        .map(|b| {
-            if b == b' ' && spaces {
+        .map(|ch| {
+            if ch == ' ' && spaces {
                 '.'
-            } else if (32..=126).contains(&b) {
-                b as char
+            } else if ch.is_ascii_graphic() || ch == ' ' {
+                ch
             } else {
                 '?'
             }
@@ -867,21 +918,28 @@ fn paint_editor_row(
         editor.config.show_whitespace,
     );
     let tx = x0 + l.gutter * CHAR_W;
-    match editor.search_hit {
-        Some((hr, hc, hlen))
-            if hr == r && hc >= editor.left && hc < editor.left + visible.len() =>
-        {
-            let before = clipped_ascii(
-                &editor.lines[r],
-                editor.left,
-                hc - editor.left,
-                editor.config.show_whitespace,
-            );
-            let hit = clipped_ascii(&editor.lines[r], hc, hlen, editor.config.show_whitespace);
-            fb.draw_text_px(tx, y, &visible, text, bg);
-            fb.draw_text_px(tx + before.len() * CHAR_W, y, &hit, 0xFFFFFF, select);
+    fb.draw_text_px(tx, y, &visible, text, bg);
+    if let Some((hr, hc, hlen)) = editor.search_hit {
+        if hr == r {
+            let start = char_column(&editor.lines[r], hc).max(editor.left);
+            let end = char_column(&editor.lines[r], hc.saturating_add(hlen))
+                .min(editor.left + visible.len());
+            if start < end {
+                let hit = clipped_ascii(
+                    &editor.lines[r],
+                    start,
+                    end - start,
+                    editor.config.show_whitespace,
+                );
+                fb.draw_text_px(
+                    tx + (start - editor.left) * CHAR_W,
+                    y,
+                    &hit,
+                    0xFFFFFF,
+                    select,
+                );
+            }
         }
-        _ => fb.draw_text_px(tx, y, &visible, text, bg),
     }
     // Подсветка выделения идёт последней, поверх текста и поверх попадания
     if let Some((c0, c1)) = selected_cols(editor, r) {
@@ -914,12 +972,21 @@ fn selected_cols(editor: &Editor, r: usize) -> Option<(usize, usize)> {
     if r < a.row || r > b.row {
         return None;
     }
-    let line_len = editor.lines.get(r).map(|l| l.len()).unwrap_or(0);
+    let line = editor.lines.get(r)?;
+    let line_len = line.chars().count();
     if line_len == 0 {
         return None;
     }
-    let from = if r == a.row { a.col } else { 0 };
-    let to = if r == b.row { b.col } else { line_len - 1 };
+    let from = if r == a.row {
+        char_column(line, a.col)
+    } else {
+        0
+    };
+    let to = if r == b.row {
+        char_column(line, b.col)
+    } else {
+        line_len - 1
+    };
     let to = to.min(line_len - 1);
     if from > to {
         return None;
@@ -949,7 +1016,7 @@ fn mouse_text_point(
     let cell = (mx - x0) / CHAR_W;
     let col_in_text = cell.saturating_sub(l.gutter);
     let row = (editor.top + vr).min(editor.lines.len().saturating_sub(1));
-    let col = (editor.left + col_in_text).min(editor.lines[row].len());
+    let col = byte_column(&editor.lines[row], editor.left + col_in_text);
     Some(SelPoint { row, col })
 }
 
@@ -1002,7 +1069,7 @@ fn paint_footer(fb: &mut framebuffer::FramebufferWriter, editor: &Editor, l: &La
             "{}   Ln {}, Col {}",
             editor.status,
             editor.row + 1,
-            editor.col + 1
+            char_column(&editor.lines[editor.row], editor.col) + 1
         )
     };
     fb.draw_text_px(
@@ -1036,14 +1103,15 @@ fn paint_footer(fb: &mut framebuffer::FramebufferWriter, editor: &Editor, l: &La
 /// Пиксельная позиция каретки или `None`, когда она за экраном или подвалом
 /// владеет prompt.
 fn caret_position(editor: &Editor, l: &Layout) -> Option<(usize, usize)> {
-    if editor.prompt.is_some() || editor.row < editor.top || editor.col < editor.left {
+    let column = char_column(&editor.lines[editor.row], editor.col);
+    if editor.prompt.is_some() || editor.row < editor.top || column < editor.left {
         return None;
     }
     let vr = editor.row - editor.top;
     if vr >= l.rows {
         return None;
     }
-    let cx = (l.tree_cols + l.gutter + editor.col - editor.left) * CHAR_W;
+    let cx = (l.tree_cols + l.gutter + column - editor.left) * CHAR_W;
     if cx + 1 >= l.w {
         return None;
     }
@@ -1233,10 +1301,7 @@ fn event_loop(
     render_full(&editor, last_phase, tree.as_ref());
     'app: loop {
         crate::arch::cpu::halt();
-        while let Some(sc) = super::try_read_scancode() {
-            let Some(event) = decoder.feed(sc) else {
-                continue;
-            };
+        while let Some(event) = super::try_read_key_event(&mut decoder) {
             if editor.prompt.is_some() {
                 editor.handle_prompt(event);
                 // Завершённый/отменённый prompt двигает курсор и может подсветить

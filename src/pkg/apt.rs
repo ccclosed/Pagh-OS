@@ -1,7 +1,7 @@
 //! Эффектный фронтенд пакетного менеджера `apt` (конвейер установки по имени).
-//! Сетевой I/O выполняется **без удержания лока apt**: каждый глобал лочится лишь
-//! настолько, чтобы прочитать/склонировать нужное (лок индекса никогда не держится
-//! (issue #32, `docs/OPENPGP-VERIFY-CONTRACT.md`):
+//! Спинлоки маскируют IF: под ними только снимок Arc или замена указателя.
+//! Обходы, копирование, I/O и уничтожение старых снимков выполняются вне локов.
+//! Цепочка доверия: issue #32, `docs/OPENPGP-VERIFY-CONTRACT.md`.
 
 #![allow(dead_code)]
 
@@ -82,43 +82,160 @@ impl AptConfig {
 }
 
 /// Active mirror/suite configuration. `None` until first read, then lazily
-static CONFIG: Spinlock<Option<AptConfig>> = Spinlock::new(None);
+static CONFIG: Spinlock<Option<Arc<AptConfig>>> = Spinlock::new(None);
 
 /// The parsed repository index, populated by [`update`]. RAM-only (see module
-static INDEX: Spinlock<Option<PackageIndex>> = Spinlock::new(None);
+static INDEX: Spinlock<Option<Arc<PackageIndex>>> = Spinlock::new(None);
 
-/// Names installed this session, used as `already_installed` for the resolver.
-static INSTALLED: Spinlock<BTreeSet<String>> = Spinlock::new(BTreeSet::new());
+/// Names installed this session, published as immutable snapshots. A transaction
+/// clones the current set outside the lock and publishes one merged snapshot, so
+/// a package loop never performs a deep clone while interrupts are masked.
+static INSTALLED: Spinlock<Option<Arc<BTreeSet<String>>>> = Spinlock::new(None);
+
+fn installed_head() -> Arc<BTreeSet<String>> {
+    let current = { INSTALLED.lock().clone() };
+    if let Some(current) = current {
+        return current;
+    }
+
+    let empty = Arc::new(BTreeSet::new());
+    let mut guard = INSTALLED.lock();
+    let head = match guard.as_ref() {
+        Some(head) => Arc::clone(head),
+        None => {
+            *guard = Some(Arc::clone(&empty));
+            Arc::clone(&empty)
+        }
+    };
+    drop(guard);
+    // If another caller initialized the head first, drop the unused allocation
+    // after releasing the IF-masking lock.
+    drop(empty);
+    head
+}
+
+fn installed_snapshot() -> (Arc<BTreeSet<String>>, BTreeSet<String>) {
+    let head = installed_head();
+    // The potentially large clone deliberately happens after the short lock.
+    let already = (*head).clone();
+    (head, already)
+}
+
+/// Publish all successful members of one transaction atomically. `updated` is
+/// the resolver snapshot it already built, so the uncontended commit needs no
+/// additional deep clone. If another transaction won the swap, merge against
+/// its newer immutable snapshot and retry.
+fn publish_installed(
+    mut base: Arc<BTreeSet<String>>,
+    mut updated: BTreeSet<String>,
+    additions: &[String],
+) {
+    if additions.is_empty() {
+        return;
+    }
+    updated.extend(additions.iter().cloned());
+    loop {
+        let next = Arc::new(updated);
+
+        let mut guard = INSTALLED.lock();
+        let current = guard.as_ref().expect("installed set initialized");
+        if Arc::ptr_eq(current, &base) {
+            let old = guard.replace(next);
+            drop(guard);
+            // Destroy a large old set only after releasing the IF-masking lock.
+            drop(old);
+            return;
+        }
+        let newer = current.clone();
+        drop(guard);
+        let mut merged = (*newer).clone();
+        merged.extend(additions.iter().cloned());
+        drop(next);
+        base = newer;
+        updated = merged;
+    }
+}
+
+fn index_snapshot() -> Option<Arc<PackageIndex>> {
+    INDEX.lock().clone()
+}
+
+fn replace_index(index: Option<Arc<PackageIndex>>) {
+    let old = {
+        let mut guard = INDEX.lock();
+        core::mem::replace(&mut *guard, index)
+    };
+    // The old index is dropped only after the short swap lock is gone.
+    let _if_stage = IfStage::begin("update", "index_swap_drop");
+    drop(old);
+}
+
+fn invalidate_index() {
+    let _if_stage = IfStage::begin("update", "index_invalidate_drop");
+    let old = {
+        let mut guard = INDEX.lock();
+        guard.take()
+    };
+    // Failed update must invalidate the cache, but its large allocation must not
+    // be destroyed while interrupts are masked by the spinlock.
+    drop(old);
+}
+
+fn config_snapshot() -> Arc<AptConfig> {
+    let current = CONFIG.lock().clone();
+    if let Some(cfg) = current {
+        return cfg;
+    }
+    let defaults = Arc::new(AptConfig::defaults());
+    let mut guard = CONFIG.lock();
+    let cfg = guard.get_or_insert_with(|| Arc::clone(&defaults)).clone();
+    drop(guard);
+    cfg
+}
 
 /// Return a clone of the active configuration, initializing the defaults on
 pub fn config() -> AptConfig {
-    let mut guard = CONFIG.lock();
-    if guard.is_none() {
-        *guard = Some(AptConfig::defaults());
+    let cfg = config_snapshot();
+    (*cfg).clone()
+}
+
+/// Retry against the newest configuration instead of losing another setter's
+/// fields. Both construction and destruction of configurations happen unlocked.
+fn modify_config(change: impl Fn(&mut AptConfig)) {
+    loop {
+        let current = config_snapshot();
+        let mut next = (*current).clone();
+        change(&mut next);
+        let next = Arc::new(next);
+        let mut guard = CONFIG.lock();
+        if guard.as_ref().is_some_and(|cfg| Arc::ptr_eq(cfg, &current)) {
+            let old = guard.replace(next);
+            drop(guard);
+            drop(old);
+            return;
+        }
+        drop(guard);
     }
-    // unwrap: just ensured Some above.
-    guard.as_ref().unwrap().clone()
 }
 
 /// Point `apt` at a different mirror. `host` may carry an `http://` / `https://`
 pub fn set_mirror(host: &str, base: Option<&str>) {
     let spec = super::mirror::parse_mirror_arg(host);
 
-    let mut guard = CONFIG.lock();
-    let mut cfg = guard.take().unwrap_or_else(AptConfig::defaults);
-    cfg.host = spec.host.to_string();
-    if let Some(tls) = spec.tls {
-        cfg.tls = tls;
-        cfg.port = if tls { 443 } else { 80 };
-    }
-    // An explicit `:port` in the host argument overrides the scheme default port
-    if let Some(port) = spec.port {
-        cfg.port = port;
-    }
-    if let Some(b) = base {
-        cfg.base = normalize_base(b);
-    }
-    *guard = Some(cfg);
+    modify_config(|cfg| {
+        cfg.host = spec.host.to_string();
+        if let Some(tls) = spec.tls {
+            cfg.tls = tls;
+            cfg.port = if tls { 443 } else { 80 };
+        }
+        // An explicit `:port` in the host argument overrides the scheme default port
+        if let Some(port) = spec.port {
+            cfg.port = port;
+        }
+        if let Some(b) = base {
+            cfg.base = normalize_base(b);
+        }
+    });
 }
 
 /// Select the release/suite `apt` fetches from the mirror (e.g. `stable`,
@@ -127,10 +244,7 @@ pub fn set_suite(suite: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let mut guard = CONFIG.lock();
-    let mut cfg = guard.take().unwrap_or_else(AptConfig::defaults);
-    cfg.suite = trimmed.to_string();
-    *guard = Some(cfg);
+    modify_config(|cfg| cfg.suite = trimmed.to_string());
 }
 
 /// Normalize a base path: trim surrounding whitespace and trailing slashes, and
@@ -167,6 +281,74 @@ pub fn human_bytes(n: u64) -> String {
 /// The scheduler's millisecond counter (`TICK_HZ` = 1000, so one tick is ~1 ms of
 fn now_ms() -> u64 {
     crate::task::scheduler::ticks()
+}
+
+/// `lx_selftest` diagnostics for the boundaries of operations that must be
+/// allowed to make progress. This observes the real RFLAGS.IF and tick counter;
+/// it never enables interrupts itself.
+#[cfg(feature = "lx_selftest")]
+struct IfStage {
+    cmd: &'static str,
+    name: &'static str,
+    entry_if: bool,
+    entry_ticks: u64,
+}
+
+#[cfg(feature = "lx_selftest")]
+impl IfStage {
+    fn begin(cmd: &'static str, name: &'static str) -> Self {
+        let entry_if = crate::arch::cpu::interrupts_enabled();
+        let entry_ticks = now_ms();
+        crate::info!(
+            "PPKG_IF_CHECK cmd={} stage={} boundary=begin if={} ticks={}",
+            cmd,
+            name,
+            entry_if,
+            entry_ticks
+        );
+        IfStage {
+            cmd,
+            name,
+            entry_if,
+            entry_ticks,
+        }
+    }
+}
+
+#[cfg(feature = "lx_selftest")]
+impl Drop for IfStage {
+    fn drop(&mut self) {
+        let exit_if = crate::arch::cpu::interrupts_enabled();
+        let exit_ticks = now_ms();
+        let ticks_advanced = exit_ticks > self.entry_ticks;
+        let status = if self.entry_if && exit_if {
+            "PASS"
+        } else if !self.entry_if && !exit_if {
+            "IF_OFF"
+        } else {
+            "IF_CHANGED"
+        };
+        crate::info!(
+            "PPKG_IF_CHECK cmd={} stage={} boundary=end if={} ticks={} ticks_advanced={} status={}",
+            self.cmd,
+            self.name,
+            exit_if,
+            exit_ticks,
+            ticks_advanced,
+            status
+        );
+    }
+}
+
+#[cfg(not(feature = "lx_selftest"))]
+struct IfStage;
+
+#[cfg(not(feature = "lx_selftest"))]
+impl IfStage {
+    #[inline]
+    fn begin(_cmd: &'static str, _name: &'static str) -> Self {
+        IfStage
+    }
 }
 
 /// Kernel-heap bytes currently accounted as used, sampled at phase boundaries.
@@ -886,6 +1068,7 @@ fn store_index_cache(
     release_digest: &[u8; 32],
     index: &PackageIndex,
 ) -> Result<usize, ()> {
+    let _if_stage = IfStage::begin("update", "cache_store");
     let payload = index.to_compact_bytes();
     if payload.len() > MAX_INDEX_CACHE_BYTES {
         crate::warn!(
@@ -1031,7 +1214,7 @@ fn load_index_cache(cfg: &AptConfig, release_digest: &[u8; 32]) -> Option<(Packa
 pub fn update() -> Result<usize, AptOpError> {
     let result = update_verified();
     if result.is_err() {
-        *INDEX.lock() = None;
+        invalidate_index();
     }
     result
 }
@@ -1042,7 +1225,10 @@ fn update_verified() -> Result<usize, AptOpError> {
 
     // W0: phase timers around the whole update. The result is unchanged; the
     let mut t = Timings::begin("update");
-    let result = update_timed(&mut t);
+    let result = {
+        let _if_stage = IfStage::begin("update", "update_total");
+        update_timed(&mut t)
+    };
     if let Ok(count) = result {
         t.count("pkgs", count as u64);
     }
@@ -1052,24 +1238,34 @@ fn update_verified() -> Result<usize, AptOpError> {
 
 /// The body of [`update_verified`], taking the phase timer so every early return
 fn update_timed(t: &mut Timings) -> Result<usize, AptOpError> {
-    let cfg = config();
+    let cfg = config_snapshot();
     let now = crate::arch::x86_64::linux::rtc::now_unix() as i64;
 
     // 1+2. Signed metadata, verified, parsed and policy-checked.
-    let signed = fetch_signed_release(&cfg, now, t)?;
+    let signed = {
+        let _if_stage = IfStage::begin("update", "release_fetch_verify");
+        fetch_signed_release(&cfg, now, t)?
+    };
     let release = release_file::parse_release(&signed.text);
-    check_release_policy(&cfg, &release, now)?;
+    {
+        let _if_stage = IfStage::begin("update", "release_policy");
+        check_release_policy(&cfg, &release, now)?;
+    }
     t.phase("release_policy_ms");
 
     // W3: if the signed Release is byte-identical to the one the cache was built
     let release_digest = openpgp_crypto::sha256(&signed.text);
     let cache_enabled = index_cache_enabled();
     if cache_enabled {
-        if let Some((index, bytes)) = load_index_cache(&cfg, &release_digest) {
+        let cached = {
+            let _if_stage = IfStage::begin("update", "cache_load");
+            load_index_cache(&cfg, &release_digest)
+        };
+        if let Some((index, bytes)) = cached {
             t.phase("cache_load_ms");
             t.count("cache_bytes", bytes as u64);
             let count = index.len();
-            *INDEX.lock() = Some(index);
+            replace_index(Some(Arc::new(index)));
             crate::info!("ppkg: index ready - {} packages (cache)", count);
             return Ok(count);
         }
@@ -1108,6 +1304,7 @@ fn update_timed(t: &mut Timings) -> Result<usize, AptOpError> {
         let Some(entry) = release.sha256_for(path) else {
             continue;
         };
+        let _if_stage = IfStage::begin("update", "index_fetch_parse");
         listed += 1;
         crate::info!(
             "ppkg: Get {}://{}{} [{}/{}/{}]",
@@ -1148,7 +1345,7 @@ fn update_timed(t: &mut Timings) -> Result<usize, AptOpError> {
                 }
                 t.phase("cache_store_ms");
                 let count = index.len();
-                *INDEX.lock() = Some(index);
+                replace_index(Some(Arc::new(index)));
                 crate::info!("ppkg: index ready - {} packages", count);
                 return Ok(count);
             }
@@ -1187,6 +1384,7 @@ const PROGRESS_PKGS: usize = 5000;
 
 /// Decompress a fetched `Packages` body of compression `comp` **incrementally**
 fn stream_parse_index(bytes: &[u8], comp: Compression) -> Result<PackageIndex, AptOpError> {
+    let _if_stage = IfStage::begin("update", "index_decompress_build_sort");
     // Explicit start marker -- the full Debian index decompresses
     crate::info!("ppkg: parsing index (takes a few minutes for the full Debian index; progress every 4 MiB)...");
     let mut parser = StanzaParser::new();
@@ -1264,6 +1462,7 @@ fn scan_deb_metadata(
     pkg: &str,
     observer: &mut dyn InstallObserver,
 ) -> Result<Vec<tar::TarMeta>, AptOpError> {
+    let _if_stage = IfStage::begin("install", "deb_scan");
     struct Collect(Vec<tar::TarMeta>);
     impl tar::TarVisitor for Collect {
         fn on_entry(&mut self, meta: &tar::TarMeta) -> Result<(), tar::TarError> {
@@ -1336,6 +1535,7 @@ fn extract_deb_stream(
     install: &mut install_fs::StreamingInstall,
     observer: &mut dyn InstallObserver,
 ) -> Result<(), AptOpError> {
+    let _if_stage = IfStage::begin("install", "deb_extract");
     struct Sink<'a> {
         install: &'a mut install_fs::StreamingInstall,
         observer: &'a mut dyn InstallObserver,
@@ -1508,17 +1708,22 @@ fn install_timed(
     t: &mut Timings,
     observer: &mut dyn InstallObserver,
 ) -> Result<Vec<String>, AptOpError> {
-    let cfg = config();
+    let _if_stage = IfStage::begin("install", "install_total");
+    let cfg = config_snapshot();
 
     // Snapshot the session installed-set for the resolver.
-    let already = INSTALLED.lock().clone();
+    let (installed_base, already) = {
+        let _if_stage = IfStage::begin("install", "installed_snapshot");
+        installed_snapshot()
+    };
 
     // Plan the transaction and capture, for each package, the pool filename AND
-    // URL and the digest can never come from different stanzas. The index lock is
+    // URL and the digest can never come from different stanzas. Keep an immutable
+    // Arc alive after the short lock so resolve and all string copies are unlocked.
     let targets: Vec<Target> = {
-        let guard = INDEX.lock();
-        let index = guard.as_ref().ok_or(AptOpError::NoIndex)?;
-        let plan = resolve_install(index, name, &already).map_err(|e| match e {
+        let index = index_snapshot().ok_or(AptOpError::NoIndex)?;
+        let _if_stage = IfStage::begin("install", "resolve_install_copy");
+        let plan = resolve_install(&index, name, &already).map_err(|e| match e {
             AptError::NotFound(n) => AptOpError::NotFound(n),
         })?;
         let mut t = Vec::with_capacity(plan.len());
@@ -1556,6 +1761,7 @@ fn install_timed(
     let mut wrote_any = false;
     let mut failure: Option<AptOpError> = None;
     let mut installed: Vec<String> = Vec::new();
+    let _install_stage = IfStage::begin("install", "fetch_verify_unpack");
 
     for (i, target) in targets.into_iter().enumerate() {
         let step = i + 1;
@@ -1564,7 +1770,6 @@ fn install_timed(
         match install_target(&cfg, target, step, total, t, observer) {
             Ok(n) => {
                 t.count("files", n as u64);
-                INSTALLED.lock().insert(pkg.clone());
                 installed.push(pkg);
             }
             Err(e) => {
@@ -1573,6 +1778,8 @@ fn install_timed(
             }
         }
     }
+
+    publish_installed(installed_base, already, &installed);
 
     if wrote_any {
         if let Ok(node) = crate::vfs::lookup_path("/mnt") {
@@ -1685,8 +1892,7 @@ fn install_target(
 
 /// Look up a package summary by name (real or virtual). Returns `None` if no
 pub fn show(name: &str) -> Option<PkgSummary> {
-    let guard = INDEX.lock();
-    let index = guard.as_ref()?;
+    let index = index_snapshot()?;
     let rec = index.get(name).or_else(|| index.get_provider(name))?;
     Some(PkgSummary::from_record(rec))
 }
@@ -1698,13 +1904,12 @@ pub fn has_index() -> bool {
 
 /// The deterministic resident footprint of the currently-loaded index in bytes
 pub fn index_footprint() -> Option<usize> {
-    INDEX.lock().as_ref().map(|i| i.footprint())
+    index_snapshot().map(|index| index.footprint())
 }
 
 /// List package names known to the index. With `filter`, only names containing
 pub fn list(filter: Option<&str>) -> Vec<String> {
-    let guard = INDEX.lock();
-    match guard.as_ref() {
+    match index_snapshot() {
         Some(index) => index
             .names()
             .filter(|n| filter.map_or(true, |f| n.contains(f)))

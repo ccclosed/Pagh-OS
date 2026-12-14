@@ -7,7 +7,7 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::session_route::{self, MAX_SESSIONS};
-use crate::sync::spinlock::Spinlock;
+use crate::sync::spinlock::{Spinlock, SpinlockGuard};
 
 /// PID задачи-владельца каждой сессии. `[0]` не используется: boot-сессия
 /// существует всегда и ничьей задачей не «владеет».
@@ -126,9 +126,8 @@ static OPEN_FDS: [AtomicU32; MAX_SESSIONS] = [const { AtomicU32::new(0) }; MAX_S
 /// PID задачи-клиента, открывшей устройства сессии (`0` — клиентов нет).
 static OPEN_CLIENT: [AtomicU64; MAX_SESSIONS] = [const { AtomicU64::new(0) }; MAX_SESSIONS];
 
-/// Сериализует `open`/`close` устройств сессий.
-/// инкремент счётчика обязаны быть атомарны, иначе два окна одновременно
-/// решат, что сессия свободна, и второе получит ту же поверхность. Лок берётся
+/// Сериализует `open`/`close` устройств и завершение сессии. Новый `open`
+/// может занять слот только после сброса писателя предыдущей сессии.
 static OPEN_LOCK: Spinlock<()> = Spinlock::new(());
 
 /// Сессия, которую должен подхватить следующий [`session_entry`].
@@ -290,14 +289,18 @@ pub fn clear_reap(session: usize) {
 
 /// Выход задачи сессии: забыть сессию, погасить её писателя и завершить задачу.
 pub fn exit(session: usize) -> ! {
-    // Забыть fd прошлой генерации: их close придёт позже и не должен
+    exit_locked(session, OPEN_LOCK.lock())
+}
+
+fn exit_locked(session: usize, serial: SpinlockGuard<'_, ()>) -> ! {
     OPEN_FDS[session].store(0, Ordering::Relaxed);
-    OPEN_CLIENT[session].store(0, Ordering::Relaxed);
     // #172: задания, размер окна и foreground-группа — тоже по сессии.
     crate::shell::jobs::clear_session(session);
     crate::drivers::tty::reset_session(session);
-    reset(session);
     crate::drivers::framebuffer::reset_session(session);
+    reset(session);
+    // exit_current не возвращается, поэтому освобождаем лок до смены задачи.
+    drop(serial);
     crate::task::scheduler::exit_current()
 }
 
@@ -307,7 +310,11 @@ pub fn check_reap(session: usize) {
         && session < MAX_SESSIONS
         && REAP_REQUESTED[session].load(Ordering::Relaxed)
     {
-        exit(session);
+        // Быстрый open мог отменить запрос между первой проверкой и взятием лока.
+        let serial = OPEN_LOCK.lock();
+        if REAP_REQUESTED[session].load(Ordering::Relaxed) {
+            exit_locked(session, serial);
+        }
     }
 }
 
@@ -317,12 +324,13 @@ pub fn reset(session: usize) {
     if session == session_route::BOOT_SESSION || session >= MAX_SESSIONS {
         return;
     }
-    OWNERS[session].store(0, Ordering::Relaxed);
-    LIVE[session].store(false, Ordering::Relaxed);
-    // Указатель окна не должен переживать генерацию: зажатая кнопка/старая
+    // Сброс фокуса в vtinput ещё использует PID клиента этой сессии.
     crate::drivers::vt_mouse::reset(session);
     crate::drivers::vtinput::reset_session(session);
+    OPEN_CLIENT[session].store(0, Ordering::Relaxed);
     let mut binds = BINDS.lock();
     binds.retain(|_, s| *s != session as u64);
     BIND_COUNT.store(binds.len() as u32, Ordering::Relaxed);
+    OWNERS[session].store(0, Ordering::Relaxed);
+    LIVE[session].store(false, Ordering::Relaxed);
 }

@@ -1033,11 +1033,11 @@ fn read_secret(prompt: &str) -> Option<String> {
     let mut decoder = super::keys::Decoder::new();
     let mut line = String::new();
     loop {
-        let Some(scancode) = super::try_read_scancode() else {
+        let Some(event) = super::try_read_key_event(&mut decoder) else {
             crate::arch::cpu::halt();
             continue;
         };
-        match decoder.feed(scancode) {
+        match Some(event) {
             Some(super::keys::KeyEvent::Enter) => {
                 crate::kprintln!();
                 crate::fb_println!();
@@ -1647,14 +1647,10 @@ pub(super) fn cmd_nano(_ctx: &mut ShellCtx, args: &[&str]) {
     super::nano::run(operands[0]);
 }
 
-/// `rust <path> [args...]`: запустить Linux ELF через слой совместимости.
+/// Совместимый алиас `rust` для `lxrun`.
 pub(super) fn cmd_rust(ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
-        shell_println("usage: rust <static-elf> [args...]");
-        return;
-    }
-    if args[0].ends_with(".rs") || args[0].ends_with(".pbc") {
-        super::render::error_line("rust: mini-Rust removed; use lxrun for Linux ELF binaries");
+        shell_println("usage: rust <path|program> [args...]");
         return;
     }
     cmd_lxrun(ctx, args);
@@ -1665,16 +1661,7 @@ pub(super) fn cmd_cargo(ctx: &mut ShellCtx, args: &[&str]) {
     if crate::vfs::lookup_path("/mnt/usr/bin/cargo").is_ok() {
         runtime_command(ctx, "/mnt/usr/bin/cargo", &[], args);
     } else {
-        super::render::error_line("cargo: not installed (the embedded mini-Rust was removed)");
-    }
-}
-
-/// `rustc`: запустить установленный `/mnt/usr/bin/rustc` через Linux-слой.
-pub(super) fn cmd_rustc(ctx: &mut ShellCtx, args: &[&str]) {
-    if crate::vfs::lookup_path("/mnt/usr/bin/rustc").is_ok() {
-        runtime_command(ctx, "/mnt/usr/bin/rustc", &[], args);
-    } else {
-        super::render::error_line("rustc: not installed (the embedded mini-Rust was removed)");
+        super::render::error_line("cargo: not installed at /mnt/usr/bin/cargo");
     }
 }
 
@@ -1804,21 +1791,6 @@ pub(super) fn cmd_pythonc(ctx: &mut ShellCtx, args: &[&str]) {
     argv.push("py_compile");
     argv.extend_from_slice(args);
     cmd_lxrun(ctx, &argv);
-}
-
-/// `paint`: запустить framebuffer-приложение рисования (мышь + клавиатура).
-pub(super) fn cmd_paint(_ctx: &mut ShellCtx, _args: &[&str]) {
-    crate::kprintln!("paint: launching... (Esc or 'q' to quit)");
-    crate::kprintln!(
-        "paint keys: p=pencil e=eraser l=line r=rect f=fillrect c=circle d=disc b=bucket i=picker"
-    );
-    crate::kprintln!(
-        "paint keys: 1-0=color [ ]=brush u=undo x=clear m=maximize s=save g=load q=quit"
-    );
-    crate::kprintln!(
-        "paint window: title-bar buttons minimize/maximize/close; taskbar 'Paint' toggles minimize"
-    );
-    super::paint::run();
 }
 
 /// `pkg <host> <path> [port]`: скачать `.deb` по HTTP и установить его файлы на

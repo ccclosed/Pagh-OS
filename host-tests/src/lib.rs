@@ -543,8 +543,17 @@ pub mod input_ring;
 #[path = "../../src/drivers/vt_abi.rs"]
 pub mod vt_abi;
 
+#[path = "../../src/drivers/vt_utf8.rs"]
+pub mod vt_utf8;
+
+#[path = "../../src/drivers/unicode.rs"]
+pub mod unicode;
+
 #[path = "../../src/drivers/vt_keys.rs"]
 pub mod vt_keys;
+
+#[path = "../../src/drivers/vt_text.rs"]
+pub mod vt_text;
 
 // Протокол RNDIS: сообщения управления и data-конверты. Модуль `core`+`alloc`
 // и самодостаточен, поэтому host-тесты разбирают точный исходник ядра и подают

@@ -11,7 +11,7 @@
 | `host_tests.py` | Обёртка: определяет host triple через `rustc -vV`, запускает `cargo test --locked --target <host>` в `host-tests/` |
 | `toolchain.sh` | Guard для `build.sh`/`run.sh`: отказывается собирать ненайтовым (stable/дистрибутивным) `cargo` — тот падает с `-Zjson-target-spec` и не называет настоящую причину. `tools/build.py` его не требует |
 | `check_agents_md.py` | Гейт утверждений `AGENTS.md` против дерева (шесть гейтов, канонические entry points, версия/теги, release-notes) в обе стороны; `--probe` ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку; `--quiet` — только вердикт |
-| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `tcp-shot`, `smoke`, `usb`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
+| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
 | `check_safety.py` | CI-гейт unsafe-политики: сканирует `src/security/`, `src/arch/x86_64/linux/mod.rs`, `src/memory/vmm.rs`, `src/net/tls.rs`, `src/pkg/apt.rs` — каждый `unsafe {` обязан иметь `SAFETY:`-коммент в предыдущих 6 строках, иначе exit 1 |
 | `worktrees.py` | Гигиена worktree по правилу AGENTS.md «после мержа PR ветку удаляют»: таблица всех worktree (state `merged`/`unique`/`dirty`/`detached`, ahead/unique по `git cherry`, число грязных путей), `--prune` (dry-run без `--yes`; не трогает грязные/уникальные/detached и «активные» — тронутые меньше `--min-idle-minutes`, по умолчанию 30), `--self-test` собирает временный репозиторий и проверяет классификатор и правила prune на нём) |
 | `gen_ca_bundle.py` | Генератор trust-anchor бандла TLS-верификатора: скачивает curl/Mozilla CA extract, выбирает корни по subject CN (ISRG Root X1/X2, GTS R1/R4), пишет детерминированный `src/net/ca_bundle.rs` (DER-массивы + метки); сгенерированный файл коммитится, перегенерация — только осознанно |
@@ -21,15 +21,16 @@
 | `pgp_packets.py` | Мини-читалка OpenPGP-пакетов (реестр блоков, MPI, subpacket'ы, v4-фингерпринты) для обоих генераторов выше; только стандартная библиотека |
 | `group_probe.c` | Freestanding x86_64 Linux-проба для режима `e2e.py groups`: raw-сисколлы `getgroups`/`setgroups`/`access`/`open` (без libc), режимы `root`/`drop`/`dropvideo`/`file`. Собирается `gcc -static -nostdlib` в `.cache/grpprobe` и инжектится в ext2 через `debugfs`; вывод — строки `GPROBE …`, которые грепает харнесс |
 | `net_probe.c` | Freestanding x86_64 Linux-проба для режима `e2e.py netperms`: raw-сисколлы `socket`/`bind`/`listen` (без libc), режимы `root`/`drop`. Собирается `gcc -static -nostdlib` в `.cache/netprobe`, инжектится в ext2 через `debugfs`; вывод — строки `NPROBE …` (bind :80/:8080, `EADDRINUSE`, `EACCES`, raw-гейт), которые грепает харнесс |
-| `usb_probe.c` | Freestanding x86_64 Linux-проба для USB mass storage S1: raw-сисколлы `mount(2)`/`umount2(2)`, чтение `/dev/uevent` + `PUEV_IOC_SNAPSHOT`, `write`/`read`/`statfs`/`stat` на смонтированном томе; вывод — строки `UPROBE …`. Пока **нет** режима `e2e.py` (её шапка его обещает): собирать вручную `gcc -static -nostdlib -ffreestanding -fno-pie -no-pie -Os -Wl,-e,_start`, инжектить через `debugfs` и запускать `lxrun /mnt/usb_probe …`. Автоматический `e2e.py usb-storage` — незакрытая часть приёмки S1 (см. `AGENTS.md`, «Известные открытые пробелы») |
+| `usb_probe.c` | Freestanding x86_64 Linux-проба для USB mass storage S1: старые режимы `mount`/`umount`/`hold`/`busy` для ext2 сохраняются, а `ro-fat` дополнительно делает raw `mount(2)` с `vfat` + `MS_RDONLY`, читает `/dev/uevent` + `PUEV_IOC_SNAPSHOT`, сравнивает известный файл, проверяет `statfs`/`EROFS` и снимает mount; вывод — строки `UPROBE …` |
+| `usb_fat32.py` | Стандартная библиотека генерирует реалистичный FAT32-том с MBR, двумя FAT, FSInfo, backup boot sector и известным `/E2E.TXT`; `python3 tests/test_usb_storage_image.py` проверяет его структуру, режим `e2e.py usb-storage` пишет его только во временный путь и сверяет SHA-256 до/после QEMU |
 | `mini_repo.py` | Мини Debian-зеркало в `tools/mini_repo/` для apt-E2E: **шесть suite'ов** — `stable` (корректный и **подписанный**), `tampered-index` (подпись валидна, но отдаваемый `Packages` не тот, что описан в подписанном `Release`; длина совпадает — ловится только SHA-256), `tampered-deb` (метаданные корректны, а `.deb` не тот; тоже равной длины), `unsigned` (подписей нет), `untrusted` (подписан непроверенным ключом) и `stale` (корректный, но более старый triplet — `apt` его принимает, харнесс печатает NOTE). `stable` дополнительно несёт фикстуру `links-pagh` (symlink/hardlink/длинное имя, issue #18). Подпись — `tools/openpgp_sign.py` по детерминированному тестовому seed'у, без секретов в репозитории |
 | `openpgp_sign.py` | Детерминированная OpenPGP-подпись для фикстур (issue #32): RFC 8032 Ed25519 от фиксированного seed + v4-пакеты (public key с легаси-OID, UID, сертификация 0x13, detached/clearsign) + armor с CRC24. Только stdlib, векторы RFC 8032 проверяются перед каждой генерацией; применим только для тестовых фикстур |
 | `gen_openpgp_testkey.py` | Генератор E2E-**тестового** trust-anchor'а `src/pkg/openpgp_test_keys.rs` (компилируется только под `lx_selftest`/`lx_bigindex`): детерминированный Ed25519-ключ + три пиннутых ключа Debian в одной таблице. `--print-keyring DIR` выкладывает бинарные блоки для `gpg --list-packets` |
 | `gen_font.py` | Генератор шрифта консоли: растеризует TTF (по умолчанию ищет **Fira Code**, затем DejaVu Sans Mono) в `assets/font8x18.bin` — 95 глифов ASCII 0x20..0x7E, **8 бит покрытия** на пиксель (0 — фон, 255 — чернила), байт на пиксель, построчно. Размер em **выводится из ширины клетки** (0.6154 em у Fira Code → ровно 8.00 px при em 13 для клетки 8 px), базовая линия ставится по измеренным чернилам, `--check` требует побайтового совпадения с закоммиченным ассетом, `--png` рисует предпросмотр так, как его смешает ядро; `--gamma`/`--alpha-floor`/`--alpha-ceil` правят вес штрихов. Нужны fontTools + Pillow — только на хосте, в ядро и CI не попадают |
 | `font_check.py` | Проверка шрифта консоли: (1) без QEMU — контракт ассета (95 глифов × высота клетки, ровно один пустой глиф — пробел, дубликаты, края) и сверка `CHAR_WIDTH`/`CHAR_HEIGHT` из `src/drivers/framebuffer.rs` с ассетом; (2) по скриншоту — побайтовое сравнение нарисованного текста с ассетом: `--find` сам ищет строку на экране, `--fg` фиксирует цвет чернил, `--scan-all` обходит все клетки консоли, `--diff-out` пишет панели expected/screen/diff. Exit 0 = совпало, 1 = расхождение, 2 = ошибка входа. Ловит даже один стёртый пиксель в букве, поэтому подмена шрифта не может проехать незамеченной |
-| `qemu_shot.py` | Драйвер живого QEMU через monitor: `screendump` (PNG фреймбуфера — консоль, `paint`, курсор, статус-бар) и `sendkey` (ввод в гостя; shell читает **PS/2**, а не serial). `send_key`/`--key` шлёт клавиши без символа (стрелки, Enter, Esc) — `send_keys`/`--keys` печатают текст. Умеет сам поднять headless-инстанс, ответить `n` на вопрос про python3 и дождаться промпта |
+| `qemu_shot.py` | Драйвер живого QEMU через monitor: `screendump` (PNG фреймбуфера — консоль, `nano`, курсор, статус-бар) и `sendkey` (ввод в гостя; shell читает **PS/2**, а не serial). `send_key`/`--key` шлёт клавиши без символа (стрелки, Enter, Esc) — `send_keys`/`--keys` печатают текст. Умеет сам поднять headless-инстанс, ответить `n` на вопрос про python3 и дождаться промпта |
 | `build-rust-app.sh` | Сборка userland-приложений (`rust-apps/`) под `x86_64-unknown-linux-musl` |
-| `e2e_shell_tools.script` | Сценарий `e2e.py shell` для shell-команд (`free`, `date`, `head`/`tail`/`wc`/`grep`, `ls -l/-la/--`, `chmod`/`chown`), POSIX-форм getopt (`id -u/-un`, `df -H`, `ps -ef`, `nano --settings`, неизвестные опции) и PATH-поиска (`fastfetch`, `lxrun nano`, not-found со списком каталогов): 99 строк `cmd`/`expect`, 54 serial-ассерта, без сети |
+| `e2e_shell_tools.script` | Сценарий `e2e.py shell` для shell-команд (`free`, `date`, `head`/`tail`/`wc`/`grep`, `ls -l/-la/--`, `chmod`/`chown`), POSIX-форм getopt (`id -u/-un`, `df -H`, `ps -ef`, `nano --settings`, неизвестные опции) и PATH-поиска (`fastfetch`, `rustc`, `paint`, `lxrun nano`, not-found со списком каталогов), включая алиас `rust`: без сети |
 | `e2e_local_mirror.ps1` | Детерминированный apt E2E: release-сборка c `--features lx_selftest`, stage, serve mini_repo, QEMU, assert serial-маркеров |
 | `e2e_live_update.ps1` | Live `ppkg update` против `deb.debian.org` (`--features lx_livetest`) **по HTTPS** (issue #19 закрыт: живой путь идёт аутентифицированным транспортом, харнесс отказывается стартовать на cleartext-конфиге); assert `LIVE_APT_UPDATE: count=N`, N ≥ 50000; тайминги soft |
 | `e2e_bigindex.ps1` | Репро parse-краша #14 (`--features lx_bigindex`, `-InRam` добавляет `lx_bigindex_inram`); скан serial на `[EXC #14]` |
@@ -103,6 +104,16 @@
   шелла — `.cache/e2e_usb_*.png`; новых зависимостей нет (python3, qemu-system-x86_64, OVMF —
   как у остальных режимов, monitor-протокол — через `tools/qemu_shot.py`). `--disk`/`--nvme`
   режим не принимает: диск для меню он пишет сам.
+- `python3 tools/e2e.py usb-storage` — приёмка **USB mass storage S1**: харнесс создаёт
+  два независимых временных образа (системный ext2 и отдельный FAT32 с MBR), подключает
+  FAT32 через `qemu-xhci`/`usb-storage`, ждёт `usb0p1`, а затем запускает инжектированную
+  freestanding-пробу `usb_probe.c`. Режим проверяет реальный `/dev/uevent` ADD/FAT32,
+  `mount("usb0p1", "/usb0p1", "vfat", MS_RDONLY, ...)`, чтение `/usb0p1/E2E.TXT`,
+  `statfs` с `0x4d44`, отказ записи `EROFS=30`, `umount` и SHA-256 образа до/после
+  остановки QEMU. Образ генерируется `tools/usb_fat32.py` без `disk.img`, физических
+  дисков и host `mkfs`; probe собирается в `TemporaryDirectory`. Требуются QEMU/OVMF,
+  `debugfs` и gcc или clang для гостевой пробы; BOOTID обязателен, пользовательские
+  `--disk`/`--nvme` и повторное использование scratch-диска намеренно запрещены.
 - `python3 tools/e2e.py rndis` — приёмка **USB-тетеринга**: QEMU поднимается **без
   e1000**, с `-device qemu-xhci -device usb-net,msos-desc=on` (RNDIS-конфигурация
   QEMU), и проверяет, что зелёный результат нельзя объяснить Intel-NIC. Утверждения:
@@ -245,8 +256,8 @@ release-триплет — то, что делает возможным `python3
 
 ## qemu_shot.py — увидеть экран и нажать клавиши
 
-Serial-лог показывает только то, что ядро пишет в COM1. Фреймбуфер (консоль, статус-бар,
-`paint`, курсор) и **ввод** доступны через QEMU monitor, и это единственный способ
+Serial-лог показывает только то, что ядро пишет в COM1. Фреймбуфер (консоль, desktop,
+курсор, статус-бар) и **ввод** доступны через QEMU monitor, и это единственный способ
 запустить in-QEMU селфтесты без человека за клавиатурой: shell читает PS/2-сканкоды, из
 serial он не читает ничего.
 
@@ -258,8 +269,6 @@ python3 tools/qemu_shot.py --boot --answer-n --out /tmp/pagh-shell.png
 python3 tools/qemu_shot.py --boot --answer-n --keep-running --out /tmp/pagh.png
 python3 tools/qemu_shot.py --monitor /tmp/pagh_mon.sock --keys "selftest\n" --settle 100 --out /tmp/pagh-selftest.png
 
-# GUI: paint, затем выйти из него
-python3 tools/qemu_shot.py --monitor /tmp/pagh_mon.sock --keys "paint\n" --settle 6 --out /tmp/pagh-paint.png
 ```
 
 Результат — обычный PNG 1280×800; `screendump` работает и с `-display none` (VGA-устройство

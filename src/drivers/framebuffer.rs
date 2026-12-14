@@ -38,12 +38,24 @@ pub enum FbTarget {
     Offscreen(usize),
 }
 
+/// Одна клетка сетки `(codepoint, fg, bg, width, flags)`.
+pub type TextCell = (u32, u32, u32, u8, u8);
+
+/// A continuation stores a space. Its bitmap belongs to the preceding cell.
+fn glyph_column(col: usize, flags: u8) -> usize {
+    if flags & super::vt_abi::CELL_FLAG_WIDE_CONT != 0 {
+        col.saturating_sub(1)
+    } else {
+        col
+    }
+}
+
 /// Снимок текстовой сетки консоли для `/dev/vtconsole0` (ABI v1).
 pub struct TextSnapshot {
     pub cols: usize,
     pub rows: usize,
-    /// `(символ, fg, bg)` в row-major порядке.
-    pub cells: alloc::vec::Vec<(u8, u32, u32)>,
+    /// Клетки в row-major порядке, включая вторые половины широких глифов.
+    pub cells: alloc::vec::Vec<TextCell>,
     pub cursor: (usize, usize),
 }
 
@@ -67,10 +79,10 @@ pub fn release_takeover() {
     CONSOLE_TAKEOVER.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Бюджет истории консоли в байтах. Одна клетка строки — символ плюс его
+/// Бюджет истории консоли в байтах. Одна клетка хранит scalar, цвет и геометрию.
 const SCROLLBACK_BYTES: usize = 256 * 1024;
-/// Байт на клетку строки истории: `chars: Vec<u8>` + `fg: Vec<u32>`.
-const ROW_BYTES_PER_CELL: usize = 1 + core::mem::size_of::<u32>();
+/// Bytes per history cell: codepoint, fg, width and flags.
+const ROW_BYTES_PER_CELL: usize = 2 * core::mem::size_of::<u32>() + 2;
 
 /// Шрифт консоли: Fira Code (шрифт терминала хоста), растеризованный офлайн
 /// grid must change in the same commit.
@@ -84,27 +96,15 @@ const FONT_FIRST_CP: u8 = 0x20; // first codepoint present in the font
 const FONT_LAST_CP: u8 = 0x7E; // last codepoint present in the font
 const GLYPH_BYTES: usize = CHAR_HEIGHT * CHAR_WIDTH; // coverage bytes per glyph
 
-// Fallback glyph (hollow rectangle) for codepoints outside the font range. Built
-const FALLBACK_GLYPH: [u8; GLYPH_BYTES] = {
-    let mut g = [0u8; GLYPH_BYTES];
-    let mut i = 0;
-    while i < GLYPH_BYTES {
-        let (row, col) = (i / CHAR_WIDTH, i % CHAR_WIDTH); // pixel this byte holds
-        let border = row == 0 || row == CHAR_HEIGHT - 1 || col == 0 || col == CHAR_WIDTH - 1;
-        g[i] = if border { 0xFF } else { 0x00 };
-        i += 1;
-    }
-    g
-};
-
 /// Returns the coverage bitmap for `ch`, sourced from the embedded font.
-fn get_glyph(ch: u8) -> &'static [u8] {
-    if ch >= FONT_FIRST_CP && ch <= FONT_LAST_CP {
-        let idx = (ch - FONT_FIRST_CP) as usize;
+fn get_glyph(ch: u32) -> &'static [u8] {
+    if ch >= FONT_FIRST_CP as u32 && ch <= FONT_LAST_CP as u32 {
+        let idx = (ch - FONT_FIRST_CP as u32) as usize;
         let start = idx * GLYPH_BYTES;
         &FONT[start..start + GLYPH_BYTES]
     } else {
-        &FALLBACK_GLYPH
+        let start = (b'?' - FONT_FIRST_CP) as usize * GLYPH_BYTES;
+        &FONT[start..start + GLYPH_BYTES]
     }
 }
 
@@ -120,6 +120,16 @@ fn mix_rgb(a: u32, b: u32, t: u32) -> u32 {
 /// Coverage (0 = background, 255 = full ink) of pixel `(dx, dy)` of `glyph`.
 fn glyph_coverage(glyph: &[u8], dx: usize, dy: usize) -> u8 {
     glyph[dy * CHAR_WIDTH + dx]
+}
+
+fn narrow_coverage(ch: u32, dx: usize, dy: usize) -> u8 {
+    if (FONT_FIRST_CP as u32..=FONT_LAST_CP as u32).contains(&ch) {
+        return glyph_coverage(get_glyph(ch), dx, dy);
+    }
+    if let Some(glyph) = super::unicode::narrow_glyph(ch) {
+        return glyph[dy * CHAR_WIDTH + dx];
+    }
+    glyph_coverage(get_glyph(b'?' as u32), dx, dy)
 }
 
 /// Blend `fg` over `base` with 8-bit coverage: 0 leaves `base`, 255 is exactly
@@ -160,7 +170,10 @@ pub struct FramebufferWriter {
     /// Number of text rows above the status bar (`console_layout::console_grid`).
     rows: usize,
     /// A retained copy of what is currently on the text grid, `rows` rows of
-    grid: alloc::vec::Vec<u8>,
+    grid: alloc::vec::Vec<u32>,
+    /// PGVT cell geometry for wide glyphs and continuation cells.
+    grid_width: alloc::vec::Vec<u8>,
+    grid_flags: alloc::vec::Vec<u8>,
     /// The foreground color each grid cell was last drawn in, so a cell repainted
     grid_fg: alloc::vec::Vec<u32>,
     /// The background colour each grid cell was drawn on, for the same reason one
@@ -277,7 +290,9 @@ impl FramebufferWriter {
             cols,
             rows,
             // Bounded by construction: one cell per grid position, and the grid
-            grid: alloc::vec![b' '; rows * cols],
+            grid: alloc::vec![b' ' as u32; rows * cols],
+            grid_width: alloc::vec![1; rows * cols],
+            grid_flags: alloc::vec![0; rows * cols],
             grid_fg: alloc::vec![0xFFFFFF; rows * cols],
             grid_bg: alloc::vec![DEFAULT_BG; rows * cols],
             // History is bounded by BYTES, not by a row count: a wider console
@@ -319,6 +334,8 @@ impl FramebufferWriter {
                     // row, and a selection/share surface that reported one flat
                     // background would erase exactly that difference.
                     self.grid_bg[base + col],
+                    self.grid_width[base + col],
+                    self.grid_flags[base + col],
                 ));
             }
         }
@@ -356,8 +373,10 @@ impl FramebufferWriter {
         // A cleared screen has no history to scroll back into: keeping it would
         self.scroll.clear();
         for cell in self.grid.iter_mut() {
-            *cell = b' ';
+            *cell = b' ' as u32;
         }
+        self.grid_width.fill(1);
+        self.grid_flags.fill(0);
         for fg in self.grid_fg.iter_mut() {
             *fg = self.fg_color;
         }
@@ -398,21 +417,37 @@ impl FramebufferWriter {
 
     /// Record `ch` at grid cell `(col, row)` in the console's current colours;
     /// out-of-range writes are dropped.
-    fn set_cell(&mut self, col: usize, row: usize, ch: u8) {
+    fn set_cell(&mut self, col: usize, row: usize, ch: u32) {
+        self.set_cell_geometry(col, row, ch, self.fg_color, self.bg_color, 1, 0);
+    }
+
+    fn set_cell_geometry(
+        &mut self,
+        col: usize,
+        row: usize,
+        ch: u32,
+        fg: u32,
+        bg: u32,
+        width: u8,
+        flags: u8,
+    ) {
         if col >= self.cols || row >= self.rows {
             return;
         }
-        self.set_cell_colored(col, row, ch, self.fg_color, self.bg_color);
+        self.set_cell_colored(col, row, ch, fg, bg);
+        let idx = row * self.cols + col;
+        self.grid_width[idx] = if flags & super::vt_abi::CELL_FLAG_WIDE_CONT != 0 {
+            1
+        } else if width == 2 {
+            2
+        } else {
+            1
+        };
+        self.grid_flags[idx] = flags & super::vt_abi::CELL_FLAG_WIDE_CONT;
         // Инкрементальная публикация в /dev/vtconsole0. Пока поверхности
         // никто не открыл, `publish_shell_cell` — один atomic load.
         if self.owns_vt_surface() {
-            crate::drivers::vtsurface::publish_shell_cell(
-                col,
-                row,
-                ch,
-                self.fg_color,
-                self.bg_color,
-            );
+            crate::drivers::vtsurface::publish_shell_cell(col, row, ch, fg, bg, width, flags);
         }
     }
 
@@ -425,12 +460,14 @@ impl FramebufferWriter {
     /// it existed, the VT painted pixels straight into the shadow buffer and the
     /// model still said "blank" there — a selection then repainted those cells
     /// from the model and wiped the art it was supposed to highlight.
-    pub fn set_cell_colored(&mut self, col: usize, row: usize, ch: u8, fg: u32, bg: u32) {
+    fn set_cell_colored(&mut self, col: usize, row: usize, ch: u32, fg: u32, bg: u32) {
         if col < self.cols && row < self.rows {
             let idx = row * self.cols + col;
-            self.grid[idx] = ch;
+            self.grid[idx] = char::from_u32(ch).unwrap_or('\u{FFFD}') as u32;
             self.grid_fg[idx] = fg;
             self.grid_bg[idx] = bg;
+            self.grid_width[idx] = 1;
+            self.grid_flags[idx] = 0;
         }
     }
 
@@ -441,20 +478,49 @@ impl FramebufferWriter {
     /// of "where cell (col, row) is" is what keeps the glyphs the VT draws and
     /// the cells a selection repaints at the same coordinates.
     pub fn draw_cell(&mut self, col: usize, row: usize, ch: u8, fg: u32, bg: u32) {
+        self.draw_codepoint_cell(col, row, ch as u32, fg, bg, 1, 0);
+    }
+
+    /// Record the original scalar even when the rasterizer uses a fallback.
+    pub fn draw_codepoint_cell(
+        &mut self,
+        col: usize,
+        row: usize,
+        ch: u32,
+        fg: u32,
+        bg: u32,
+        width: u8,
+        flags: u8,
+    ) {
         if col >= self.cols || row >= self.rows {
             return;
         }
-        self.set_cell_colored(col, row, ch, fg, bg);
-        self.draw_glyph_px(ch, col * CHAR_WIDTH, row * CHAR_HEIGHT, fg, bg);
+        self.set_cell_geometry(col, row, ch, fg, bg, width, flags);
+        self.draw_cell_pixels(
+            col,
+            row,
+            self.cell_glyph(col, row),
+            fg,
+            bg,
+            true,
+            width,
+            flags,
+        );
     }
 
     /// The character recorded at grid cell `(col, row)`, or a space outside the
-    fn cell_char(&self, col: usize, row: usize) -> u8 {
+    fn cell_char(&self, col: usize, row: usize) -> u32 {
         if col < self.cols && row < self.rows {
             self.grid[row * self.cols + col]
         } else {
-            b' '
+            b' ' as u32
         }
+    }
+
+    /// Resolve the glyph in the source row before mapping it to the viewport.
+    fn cell_glyph(&self, col: usize, row: usize) -> u32 {
+        let (_, flags) = self.cell_geometry(col, row);
+        self.cell_char(glyph_column(col, flags), row)
     }
 
     /// The foreground color cell `(col, row)` was drawn in.
@@ -475,22 +541,85 @@ impl FramebufferWriter {
         }
     }
 
-    /// `(character, foreground, background)` of cell `(col, row)` as recorded in
+    /// Codepoint, colours and geometry of cell `(col, row)` as recorded in
     /// the model, or `None` outside the grid.
     ///
     /// Public because a selection must restore a cell *to its own* colours and an
     /// in-QEMU selftest must be able to see exactly what the model holds after a
     /// wash — reading pixels alone cannot tell "the glyph kept its colour" from
     /// "a coincidence of antialiasing".
-    pub fn cell_model(&self, col: usize, row: usize) -> Option<(u8, u32, u32)> {
+    pub fn cell_model(&self, col: usize, row: usize) -> Option<TextCell> {
         if col < self.cols && row < self.rows {
+            let (width, flags) = self.cell_geometry(col, row);
             Some((
                 self.cell_char(col, row),
                 self.cell_fg(col, row),
                 self.cell_bg(col, row),
+                width,
+                flags,
             ))
         } else {
             None
+        }
+    }
+
+    fn cell_geometry(&self, col: usize, row: usize) -> (u8, u8) {
+        if col < self.cols && row < self.rows {
+            let idx = row * self.cols + col;
+            (self.grid_width[idx], self.grid_flags[idx])
+        } else {
+            (1, 0)
+        }
+    }
+
+    fn draw_cell_pixels(
+        &mut self,
+        col: usize,
+        row: usize,
+        ch: u32,
+        fg: u32,
+        bg: u32,
+        explicit_bg: bool,
+        width: u8,
+        flags: u8,
+    ) {
+        let continuation = flags & super::vt_abi::CELL_FLAG_WIDE_CONT != 0;
+        let is_wide = continuation || width == 2;
+        let wide = if is_wide {
+            super::unicode::wide_glyph(ch)
+        } else {
+            None
+        };
+        let half = usize::from(continuation);
+        let x = col * CHAR_WIDTH;
+        let y = row * CHAR_HEIGHT;
+        let paint_bg = self.opaque_bg || explicit_bg;
+
+        for dy in 0..CHAR_HEIGHT {
+            if y + dy >= self.height {
+                break;
+            }
+            for dx in 0..CHAR_WIDTH {
+                if x + dx >= self.width {
+                    break;
+                }
+                let coverage = match wide {
+                    Some(bitmap) => {
+                        bitmap[dy * super::unicode::WIDE_WIDTH + half * CHAR_WIDTH + dx]
+                    }
+                    None if is_wide => narrow_coverage(b'?' as u32, dx, dy),
+                    None => narrow_coverage(ch, dx, dy),
+                };
+                if coverage == 0 && !paint_bg {
+                    continue;
+                }
+                let base = if paint_bg {
+                    bg
+                } else {
+                    self.get_pixel(x + dx, y + dy)
+                };
+                self.put_pixel(x + dx, y + dy, blend_px(base, fg, coverage));
+            }
         }
     }
 
@@ -506,9 +635,12 @@ impl FramebufferWriter {
         let to = to_col.min(self.cols);
         let row = row.min(self.rows - 1);
         for col in from..to {
-            let ch = self.grid[row * self.cols + col];
-            // The grid holds console bytes (printable ASCII, see `write_char`).
-            out.push(ch as char);
+            let idx = row * self.cols + col;
+            if self.grid_flags[idx] & super::vt_abi::CELL_FLAG_WIDE_CONT != 0 {
+                continue;
+            }
+            let ch = self.grid[idx];
+            out.push(char::from_u32(ch).unwrap_or('\u{FFFD}'));
         }
     }
 
@@ -529,21 +661,11 @@ impl FramebufferWriter {
                 // Backspace
                 if self.col > 0 {
                     self.col -= 1;
-                    self.draw_char(b' ', self.col, self.row);
-                    self.set_cell(self.col, self.row, b' ');
+                    self.erase_cell(self.col, self.row);
                 }
             }
             32..=126 => {
-                if self.col >= self.cols {
-                    self.col = 0;
-                    self.row += 1;
-                    if self.row >= max_rows {
-                        self.scroll();
-                    }
-                }
-                self.draw_char(ch, self.col, self.row);
-                self.set_cell(self.col, self.row, ch);
-                self.col += 1;
+                self.write_codepoint(ch as u32);
             }
             _ => {}
         }
@@ -557,34 +679,54 @@ impl FramebufferWriter {
         self.rows
     }
 
-    fn draw_char(&mut self, ch: u8, col: usize, row: usize) {
+    fn draw_char(&mut self, ch: u32, col: usize, row: usize) {
+        self.draw_cell_pixels(col, row, ch, self.fg_color, self.bg_color, false, 1, 0);
+    }
+
+    fn draw_wide_char(&mut self, ch: u32, col: usize, row: usize) {
         let x = col * CHAR_WIDTH;
         let y = row * CHAR_HEIGHT;
-
-        let glyph = get_glyph(ch);
-
+        let glyph = super::unicode::wide_glyph(ch);
         for dy in 0..CHAR_HEIGHT {
             if y + dy >= self.height {
                 break;
             }
-            for dx in 0..CHAR_WIDTH {
+            for dx in 0..(CHAR_WIDTH * 2) {
                 if x + dx >= self.width {
                     break;
                 }
-                let cov = glyph_coverage(glyph, dx, dy);
-                if cov == 0 && !self.opaque_bg {
-                    // Transparent console (wallpaper active): an empty pixel must
+                let coverage = match glyph {
+                    Some(bitmap) => bitmap[dy * super::unicode::WIDE_WIDTH + dx],
+                    None => narrow_coverage(b'?' as u32, dx % CHAR_WIDTH, dy),
+                };
+                if coverage == 0 && !self.opaque_bg {
                     continue;
                 }
-                // Opaque console: blend against the cell background. Transparent:
                 let base = if self.opaque_bg {
                     self.bg_color
                 } else {
                     self.get_pixel(x + dx, y + dy)
                 };
-                self.put_pixel(x + dx, y + dy, blend_px(base, self.fg_color, cov));
+                self.put_pixel(x + dx, y + dy, blend_px(base, self.fg_color, coverage));
             }
         }
+    }
+
+    fn erase_cell(&mut self, col: usize, row: usize) {
+        let idx = row * self.cols + col;
+        let flags = self.grid_flags[idx];
+        let width = self.grid_width[idx];
+        if flags & super::vt_abi::CELL_FLAG_WIDE_CONT != 0 && col > 0 {
+            self.erase_cell_single(col - 1, row);
+        } else if width == 2 && col + 1 < self.cols {
+            self.erase_cell_single(col + 1, row);
+        }
+        self.erase_cell_single(col, row);
+    }
+
+    fn erase_cell_single(&mut self, col: usize, row: usize) {
+        self.draw_char(b' ' as u32, col, row);
+        self.set_cell(col, row, b' ' as u32);
     }
 
     fn put_pixel(&mut self, x: usize, y: usize, color: u32) {
@@ -719,13 +861,17 @@ impl FramebufferWriter {
             let dst = row * cols;
             for col in 0..cols {
                 self.grid[dst + col] = self.grid[src + col];
+                self.grid_width[dst + col] = self.grid_width[src + col];
+                self.grid_flags[dst + col] = self.grid_flags[src + col];
                 self.grid_fg[dst + col] = self.grid_fg[src + col];
                 self.grid_bg[dst + col] = self.grid_bg[src + col];
             }
         }
         let last = (rows - 1) * cols;
         for col in 0..cols {
-            self.grid[last + col] = b' ';
+            self.grid[last + col] = b' ' as u32;
+            self.grid_width[last + col] = 1;
+            self.grid_flags[last + col] = 0;
             self.grid_fg[last + col] = self.fg_color;
             self.grid_bg[last + col] = self.bg_color;
         }
@@ -740,9 +886,11 @@ impl FramebufferWriter {
     /// Copy grid row `row` into an owned history row.
     fn row_snapshot(&self, row: usize) -> super::scrollback::Row {
         let base = row.min(self.rows - 1) * self.cols;
-        super::scrollback::Row::from_cells(
+        super::scrollback::Row::from_cells_with_geometry(
             &self.grid[base..base + self.cols],
             &self.grid_fg[base..base + self.cols],
+            &self.grid_width[base..base + self.cols],
+            &self.grid_flags[base..base + self.cols],
         )
     }
 
@@ -758,22 +906,30 @@ impl FramebufferWriter {
                     continue;
                 }
                 for col in 0..cols {
-                    // Copy the two cells out of the history row first: the row is
-                    let (ch, fg) = {
+                    // Both halves must come from this history row even if the
+                    // live grid underneath contains a different character.
+                    let (ch, fg, width, flags) = {
                         let hist = self.scroll.view_row(row).expect("row checked above");
+                        let flags = hist.flags.get(col).copied().unwrap_or(0);
                         (
-                            hist.chars.get(col).copied().unwrap_or(b' '),
+                            hist.chars
+                                .get(glyph_column(col, flags))
+                                .copied()
+                                .unwrap_or(b' ' as u32),
                             hist.fg.get(col).copied().unwrap_or(self.fg_color),
+                            hist.widths.get(col).copied().unwrap_or(1),
+                            flags,
                         )
                     };
-                    self.paint_cell_with_bg(col, row, ch, fg, bg, true);
+                    self.paint_cell_with_bg(col, row, ch, fg, bg, true, width, flags);
                 }
             } else {
                 let grid_row = row - view;
                 for col in 0..cols {
-                    let ch = self.cell_char(col, grid_row);
+                    let ch = self.cell_glyph(col, grid_row);
                     let fg = self.cell_fg(col, grid_row);
-                    self.paint_cell_with_bg(col, row, ch, fg, bg, true);
+                    let (width, flags) = self.cell_geometry(col, grid_row);
+                    self.paint_cell_with_bg(col, row, ch, fg, bg, true, width, flags);
                 }
             }
         }
@@ -827,8 +983,66 @@ impl FramebufferWriter {
     }
 
     pub fn write_string(&mut self, s: &str) {
-        for byte in s.bytes() {
-            self.write_char(byte);
+        for ch in s.chars() {
+            if ch.is_ascii() {
+                self.write_char(ch as u8);
+            } else {
+                self.write_codepoint(ch as u32);
+            }
+        }
+    }
+
+    /// Write a scalar in one or two cells. Raw write_char remains an ASCII byte API.
+    fn write_codepoint(&mut self, codepoint: u32) {
+        let scalar_width = super::unicode::width(codepoint);
+        if scalar_width == 0 {
+            return;
+        }
+        let width = if scalar_width == 2 && self.cols > 1 {
+            2
+        } else {
+            1
+        };
+        if self.col >= self.cols || (width == 2 && self.col + 1 >= self.cols) {
+            self.col = 0;
+            self.row += 1;
+            if self.row >= self.text_rows() {
+                self.scroll();
+            }
+        }
+        let col = self.col;
+        self.erase_cell(col, self.row);
+        if width == 2 {
+            self.erase_cell(col + 1, self.row);
+        }
+        if width == 2 {
+            self.draw_wide_char(codepoint, col, self.row);
+        } else {
+            self.draw_char(codepoint, col, self.row);
+        }
+        self.set_cell_geometry(
+            col,
+            self.row,
+            codepoint,
+            self.fg_color,
+            self.bg_color,
+            width as u8,
+            0,
+        );
+        if width == 2 {
+            self.set_cell_geometry(
+                col + 1,
+                self.row,
+                b' ' as u32,
+                self.fg_color,
+                self.bg_color,
+                1,
+                super::vt_abi::CELL_FLAG_WIDE_CONT,
+            );
+        }
+        self.col += width;
+        if self.owns_vt_surface() {
+            crate::drivers::vtsurface::publish_shell_cursor(self.col, self.row, true);
         }
     }
 
@@ -858,10 +1072,11 @@ impl FramebufferWriter {
         let (cols, rows) = self.text_grid();
         for row in 0..rows {
             for col in 0..cols {
-                let ch = self.cell_char(col, row);
+                let ch = self.cell_glyph(col, row);
                 let fg = self.cell_fg(col, row);
                 // Not `explicit_bg`: a transparent console must leave the wallpaper
-                self.paint_cell_with_bg(col, row, ch, fg, self.bg_color, false);
+                let (width, flags) = self.cell_geometry(col, row);
+                self.paint_cell_with_bg(col, row, ch, fg, self.bg_color, false, width, flags);
             }
         }
         self.publish_all();
@@ -889,51 +1104,25 @@ impl FramebufferWriter {
         (self.cols, self.text_rows())
     }
 
-    /// Repaint cell `(col, row)` with `ch`, **without moving the text cursor**.
-    pub fn paint_cell(&mut self, col: usize, row: usize, ch: u8, color: u32) {
-        let bg = self.bg_color;
-        self.paint_cell_with_bg(col, row, ch, color, bg, true);
-    }
-
-    /// As [`paint_cell`](Self::paint_cell), with an explicit cell background.
-    pub fn paint_cell_with_bg(
+    /// Repaint a cell without changing the model or moving the cursor.
+    /// `ch` is the lead glyph for both halves of a wide character.
+    fn paint_cell_with_bg(
         &mut self,
         col: usize,
         row: usize,
-        ch: u8,
+        ch: u32,
         color: u32,
         bg: u32,
         explicit_bg: bool,
+        width: u8,
+        flags: u8,
     ) {
         let (max_cols, max_rows) = self.text_grid();
         if col >= max_cols || row >= max_rows {
             return;
         }
         // Draw the glyph's own pixels in `color`, everything else in `bg`, so
-        let x = col * CHAR_WIDTH;
-        let y = row * CHAR_HEIGHT;
-        let glyph = get_glyph(ch);
-        let paint_bg = self.opaque_bg || explicit_bg;
-        for dy in 0..CHAR_HEIGHT {
-            if y + dy >= self.height {
-                break;
-            }
-            for dx in 0..CHAR_WIDTH {
-                if x + dx >= self.width {
-                    break;
-                }
-                let cov = glyph_coverage(glyph, dx, dy);
-                if cov == 0 && !paint_bg {
-                    continue;
-                }
-                let base = if paint_bg {
-                    bg
-                } else {
-                    self.get_pixel(x + dx, y + dy)
-                };
-                self.put_pixel(x + dx, y + dy, blend_px(base, color, cov));
-            }
-        }
+        self.draw_cell_pixels(col, row, ch, color, bg, explicit_bg, width, flags);
     }
 
     /// Paint a vertical bar in the **left** pixel column of cell `(col, row)`,
@@ -953,7 +1142,7 @@ impl FramebufferWriter {
         }
     }
 
-    // ─── Graphics primitives (used by `paint`, the cursor, the status bar) ───
+    // ─── Graphics primitives (used by the cursor and the status bar) ───
     // same lock as text output. All are bounds-checked through `put_pixel`, so
     // out-of-range coordinates are silently clipped (never panic).
 
@@ -1169,22 +1358,48 @@ impl FramebufferWriter {
 
     /// Draw one glyph at an arbitrary pixel position with explicit fg/bg
     pub fn draw_glyph_px(&mut self, ch: u8, px: usize, py: usize, fg: u32, bg: u32) {
-        let glyph = get_glyph(ch);
+        self.draw_codepoint_px(ch as u32, px, py, fg, bg);
+    }
+
+    fn draw_codepoint_px(&mut self, ch: u32, px: usize, py: usize, fg: u32, bg: u32) {
+        let width = super::unicode::width(ch);
+        if width == 2 {
+            for dy in 0..CHAR_HEIGHT {
+                for dx in 0..(CHAR_WIDTH * 2) {
+                    let coverage = match super::unicode::wide_glyph(ch) {
+                        Some(glyph) => glyph[dy * super::unicode::WIDE_WIDTH + dx],
+                        None => narrow_coverage(b'?' as u32, dx % CHAR_WIDTH, dy),
+                    };
+                    self.put_pixel(px + dx, py + dy, blend_px(bg, fg, coverage));
+                }
+            }
+            return;
+        }
         for dy in 0..CHAR_HEIGHT {
             for dx in 0..CHAR_WIDTH {
-                let cov = glyph_coverage(glyph, dx, dy);
+                let cov = narrow_coverage(ch, dx, dy);
                 self.put_pixel(px + dx, py + dy, blend_px(bg, fg, cov));
             }
         }
     }
 
-    /// Draw an ASCII string at a pixel position (left to right). Non-printable
+    /// Draw Unicode text at a pixel position using terminal cell widths.
     pub fn draw_text_px(&mut self, px: usize, py: usize, s: &str, fg: u32, bg: u32) {
         let mut x = px;
-        for b in s.bytes() {
-            self.draw_glyph_px(b, x, py, fg, bg);
-            x += CHAR_WIDTH;
+        for ch in s.chars() {
+            let width = super::unicode::width(ch as u32);
+            if width != 0 {
+                self.draw_codepoint_px(ch as u32, x, py, fg, bg);
+                x = x.saturating_add(width * CHAR_WIDTH);
+            }
         }
+    }
+
+    fn text_pixel_width(s: &str) -> usize {
+        s.chars()
+            .map(|ch| super::unicode::width(ch as u32))
+            .sum::<usize>()
+            .saturating_mul(CHAR_WIDTH)
     }
 
     /// Pixel `y` of the top of the reserved status-bar strip at the bottom of
@@ -1207,7 +1422,7 @@ impl FramebufferWriter {
         }
         let ty = top + (STATUS_BAR_HEIGHT - CHAR_HEIGHT) / 2;
         self.draw_text_px(6, ty, left, fg, bg);
-        let rw = right.len() * CHAR_WIDTH;
+        let rw = Self::text_pixel_width(right);
         if rw + 6 < self.width {
             self.draw_text_px(self.width - rw - 6, ty, right, fg, bg);
         }
@@ -1395,7 +1610,7 @@ impl FbWriter {
             if col >= max_cols || row >= max_rows {
                 return;
             }
-            let ch = writer.cell_char(col, row);
+            let ch = writer.cell_glyph(col, row);
             // Foreground is never touched: this is the whole fix.
             let fg = writer.cell_fg(col, row);
             let bg = writer.cell_bg(col, row);
@@ -1405,14 +1620,15 @@ impl FbWriter {
             };
             // A selection overlay really does want the cell filled — with the
             // washed (or restored) background, not a constant.
-            writer.paint_cell_with_bg(col, row, ch, fg, bg, true);
+            let (width, flags) = writer.cell_geometry(col, row);
+            writer.paint_cell_with_bg(col, row, ch, fg, bg, true, width, flags);
         }
     }
 
-    /// `(character, foreground, background)` recorded for cell `(col, row)`, or
+    /// Codepoint, colours and geometry recorded for cell `(col, row)`, or
     /// `None` when the console is not initialized or the cell is outside the
     /// grid. See [`FramebufferWriter::cell_model`].
-    pub fn cell_model(&self, col: usize, row: usize) -> Option<(u8, u32, u32)> {
+    pub fn cell_model(&self, col: usize, row: usize) -> Option<TextCell> {
         self.inner
             .lock()
             .as_ref()
@@ -1472,18 +1688,12 @@ impl FbWriter {
             .unwrap_or((0, 0))
     }
 
-    /// Draw a blinking caret as a vertical bar in cell `(col, row)`.
-    /// is sitting on. Both directions go through one method because they must be
+    /// Draw a blinking caret, restoring the underlying glyph and colours on hide.
     pub fn paint_caret(&self, col: usize, row: usize, visible: bool, color: u32, height: usize) {
-        if let Some(ref mut writer) = *self.inner.lock() {
-            if visible {
-                writer.paint_cell_bar(col, row, color, height);
-            } else {
-                // Repaint the cell's glyph in the console's own foreground color
-                let fg = writer.fg_color;
-                let ch = writer.cell_char(col, row);
-                writer.paint_cell(col, row, ch, fg);
-            }
+        if visible {
+            self.with(|writer| writer.paint_cell_bar(col, row, color, height));
+        } else {
+            self.paint_cell_selected(col, row, None);
         }
     }
 }
