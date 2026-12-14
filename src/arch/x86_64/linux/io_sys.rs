@@ -129,6 +129,7 @@ fn publish_read(ptr: u64, src: &[u8]) -> Result<(), Errno> {
 /// Свести ошибку записи в VFS к errno.
 fn write_errno(e: crate::vfs::VfsError) -> Errno {
     match e {
+        crate::vfs::VfsError::ReadOnly => Errno::EROFS,
         crate::vfs::VfsError::NotSupported => Errno::EACCES,
         // `/dev/full`: Linux отвечает ENOSPC, и POSIX-программы полагаются на
         crate::vfs::VfsError::NoSpace => Errno::ENOSPC,
@@ -1094,13 +1095,18 @@ fn walk(abs: &str, follow_final: bool) -> Result<Arc<dyn VfsNode>, Errno> {
 fn walk_as(abs: &str, follow_final: bool, creds: Creds) -> Result<Arc<dyn VfsNode>, Errno> {
     let may_search =
         |node: &Arc<dyn VfsNode>| creds.may(node.mode(), node.owner(), Access::Execute);
-    match vfs::lookup_path_walk_checked(abs, follow_final, &may_search) {
+    match vfs::lookup_path_walk_checked_io(abs, follow_final, &may_search) {
         Ok(node) => Ok(node),
-        Err(vfs::link_walk::WalkError::NotFound) => Err(Errno::ENOENT),
-        Err(vfs::link_walk::WalkError::NotDir) => Err(Errno::ENOTDIR),
-        Err(vfs::link_walk::WalkError::TooLong) => Err(Errno::ENAMETOOLONG),
-        Err(vfs::link_walk::WalkError::AccessDenied) => Err(Errno::EACCES),
-        Err(vfs::link_walk::WalkError::TooManyLinks) => {
+        Err(vfs::LookupWalkError::IoError) => Err(Errno::EIO),
+        Err(vfs::LookupWalkError::Walk(vfs::link_walk::WalkError::NotFound)) => Err(Errno::ENOENT),
+        Err(vfs::LookupWalkError::Walk(vfs::link_walk::WalkError::NotDir)) => Err(Errno::ENOTDIR),
+        Err(vfs::LookupWalkError::Walk(vfs::link_walk::WalkError::TooLong)) => {
+            Err(Errno::ENAMETOOLONG)
+        }
+        Err(vfs::LookupWalkError::Walk(vfs::link_walk::WalkError::AccessDenied)) => {
+            Err(Errno::EACCES)
+        }
+        Err(vfs::LookupWalkError::Walk(vfs::link_walk::WalkError::TooManyLinks)) => {
             crate::warn!(
                 "[linux] symlink budget {} exhausted at '{}': ELOOP",
                 vfs::link_walk::SYMLOOP_MAX,
@@ -1129,7 +1135,14 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
         false
     };
     let obj = if node.is_directory() {
-        let children = node.readdir().unwrap_or_default();
+        let children = node.readdir().map_err(|error| {
+            crate::error!("[linux] directory read failed: {:?} path={}", error, abs);
+            match error {
+                crate::vfs::VfsError::IoError => Errno::EIO,
+                crate::vfs::VfsError::ReadOnly => Errno::EROFS,
+                _ => Errno::EIO,
+            }
+        })?;
         OpenObject::Dir {
             path: String::from(abs),
             children,
@@ -1216,6 +1229,9 @@ pub(crate) fn open_path(path: &str, flags: u64, mode: u32) -> Result<u64, Errno>
             // Проверка прав ДО побочного эффекта O_TRUNC: вызывающий, которому
             // нельзя писать в файл, не должен иметь возможности его опустошить.
             check_open_mode(&node, flags)?;
+            if node.is_read_only() && (flags & 0o3 != 0 || flags & O_TRUNC_FL != 0) {
+                return Err(Errno::EROFS);
+            }
             // `/dev/fb0`: экран забирает первый открывший (композитор), а на
             if node.is_fbdev() {
                 if node.fb_info().is_none() {
@@ -1402,12 +1418,18 @@ pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
 /// `ftruncate` (77): изменить размер открытого regular-файла.
 /// Дескриптор обязан быть открыт на запись; символьные устройства (`fb0`,
 pub fn sys_ftruncate(fd: u64, length: u64) -> Result<u64, Errno> {
+    let resolved = resolve_fd(fd as u32).ok_or(Errno::EBADF)?;
+    if let Resolved::File { node, .. } = &resolved {
+        if node.is_read_only() {
+            return Err(Errno::EROFS);
+        }
+    }
     let acc = fd_open_flags(fd as u32).ok_or(Errno::EBADF)? & 0o3;
     if acc == 0 {
         return Err(Errno::EINVAL);
     }
-    match resolve_fd(fd as u32) {
-        Some(Resolved::File { node, .. }) => {
+    match resolved {
+        Resolved::File { node, .. } => {
             if node.is_fbdev()
                 || node.is_evdev()
                 || node.is_vtconsole()
@@ -1418,11 +1440,13 @@ pub fn sys_ftruncate(fd: u64, length: u64) -> Result<u64, Errno> {
             {
                 return Err(Errno::EINVAL);
             }
+            if node.is_read_only() {
+                return Err(Errno::EROFS);
+            }
             node.truncate(length).map_err(truncate_errno)?;
             Ok(0)
         }
-        Some(_) => Err(Errno::EINVAL),
-        None => Err(Errno::EBADF),
+        _ => Err(Errno::EINVAL),
     }
 }
 
@@ -1434,12 +1458,16 @@ pub fn sys_truncate(path: u64, length: u64) -> Result<u64, Errno> {
     if node.is_directory() {
         return Err(Errno::EISDIR);
     }
+    if node.is_read_only() {
+        return Err(Errno::EROFS);
+    }
     node.truncate(length).map_err(truncate_errno)?;
     Ok(0)
 }
 
 fn truncate_errno(e: crate::vfs::VfsError) -> Errno {
     match e {
+        crate::vfs::VfsError::ReadOnly => Errno::EROFS,
         crate::vfs::VfsError::NotSupported | crate::vfs::VfsError::InvalidArgument => Errno::EINVAL,
         _ => Errno::EIO,
     }
@@ -1507,6 +1535,7 @@ fn check_dir_mutation_of(
     }
     match child_owner {
         Some(child) if !creds.may_delete_child(mode, owner, child) => Err(Errno::EPERM),
+        _ if dir.is_read_only() => Err(Errno::EROFS),
         _ => Ok(()),
     }
 }
@@ -1554,6 +1583,9 @@ fn check_open_mode(node: &Arc<dyn VfsNode>, flags: u64) -> Result<(), Errno> {
 
 /// Сохранить `perms` на `node` и отразить их в stat-переопределении процесса.
 fn apply_node_mode(node: &Arc<dyn VfsNode>, perms: u32) -> Result<(), Errno> {
+    if node.is_read_only() {
+        return Err(Errno::EROFS);
+    }
     match node.set_mode(perms) {
         Ok(()) | Err(crate::vfs::VfsError::NotSupported) => {
             record_mode_override(node_ino(node), perms);
@@ -1577,7 +1609,11 @@ fn stamp_creation_owner(node: &Arc<dyn VfsNode>) {
 /// Проверка root-или-владелец, общая для `chmod`/`fchmod`.
 fn check_chmod_allowed(node: &Arc<dyn VfsNode>) -> Result<(), Errno> {
     if current_creds().may_chmod(node.owner()) {
-        Ok(())
+        if node.is_read_only() {
+            Err(Errno::EROFS)
+        } else {
+            Ok(())
+        }
     } else {
         Err(Errno::EPERM)
     }
@@ -1614,11 +1650,15 @@ fn optional_owner_id(raw: u64, current: u32) -> u32 {
 /// Применить `chown` к `node` или вернуть `EPERM`, если у узла нет постоянного владельца.
 fn apply_node_owner(node: &Arc<dyn VfsNode>, uid: u64, gid: u64) -> Result<(), Errno> {
     let (new_uid, new_gid) = resolve_chown_ids(node, uid, gid)?;
+    if node.is_read_only() {
+        return Err(Errno::EROFS);
+    }
     match node.set_owner(new_uid, new_gid) {
         Ok(()) => Ok(()),
         // Синтетические узлы не хранят владельца; сообщить успех было бы ложью
         Err(crate::vfs::VfsError::NotSupported) => Err(Errno::EPERM),
         Err(crate::vfs::VfsError::InvalidArgument) => Err(Errno::EINVAL),
+        Err(crate::vfs::VfsError::ReadOnly) => Err(Errno::EROFS),
         Err(_) => Err(Errno::EIO),
     }
 }
@@ -2126,6 +2166,7 @@ static STDIN_NONBLOCK: [core::sync::atomic::AtomicBool;
 pub(crate) fn stdin_input_available_for(session: usize) -> bool {
     !STDIN_PENDING[pending_slot(session)].lock().is_empty()
         || crate::drivers::vt::has_input_responses()
+        || crate::drivers::vtinput::has_input_for(session)
         || crate::drivers::ps2_kbd::has_scancode_for(session)
 }
 
@@ -2207,28 +2248,32 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
             }
         }
         // Скан-код кольца ИМЕННО этой сессии: физическое — у boot, кольцо
-        let sc = crate::drivers::ps2_kbd::take_scancode();
-        let sc = match sc {
-            Some(b) => b,
-            None => {
-                // Доставимый сигнал (pending ∧ ¬blocked) превращает блокирующее
-                if super::signal::has_deliverable_current() {
-                    return Err(Errno::EINTR);
+        let ev = match crate::drivers::vtinput::take_input_event_for(session) {
+            Some(crate::drivers::vt_text::Event::Text(ch)) => Some(KeyEvent::Char(ch)),
+            Some(crate::drivers::vt_text::Event::Scancode(scancode)) => decoder.feed(scancode),
+            None => match crate::drivers::ps2_kbd::take_scancode() {
+                Some(scancode) => decoder.feed(scancode),
+                None => {
+                    // Доставимый сигнал (pending ∧ ¬blocked) превращает блокирующее
+                    if super::signal::has_deliverable_current() {
+                        return Err(Errno::EINTR);
+                    }
+                    // Соблюдать O_NONBLOCK: блокировка здесь останавливала TUI-цикл
+                    if STDIN_NONBLOCK[pending_slot(session)]
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        && (!consumed_any || spins > 200)
+                    {
+                        if !DIAG_STDIN_EAGAIN.swap(true, core::sync::atomic::Ordering::Relaxed) {}
+                        return Err(Errno::EAGAIN);
+                    }
+                    spins += 1;
+                    crate::task::scheduler::yield_current();
+                    continue;
                 }
-                // Соблюдать O_NONBLOCK: блокировка здесь останавливала TUI-цикл
-                if STDIN_NONBLOCK[pending_slot(session)].load(core::sync::atomic::Ordering::Relaxed)
-                    && (!consumed_any || spins > 200)
-                {
-                    if !DIAG_STDIN_EAGAIN.swap(true, core::sync::atomic::Ordering::Relaxed) {}
-                    return Err(Errno::EAGAIN);
-                }
-                spins += 1;
-                crate::task::scheduler::yield_current();
-                continue;
-            }
+            },
         };
         consumed_any = true;
-        let ev = match decoder.feed(sc) {
+        let ev = match ev {
             Some(ev) => ev,
             None => continue,
         };
@@ -2318,27 +2363,32 @@ fn read_stdin_line(buf: u64, count: u64) -> Result<u64, Errno> {
                 return Ok(n);
             }
         }
-        let sc = crate::drivers::ps2_kbd::take_scancode();
-        let sc = match sc {
-            Some(b) => b,
-            None => {
-                // Доставимый сигнал → -EINTR (см. read_stdin_raw).
-                if super::signal::has_deliverable_current() {
-                    return Err(Errno::EINTR);
+        let ev = match crate::drivers::vtinput::take_input_event_for(session) {
+            Some(crate::drivers::vt_text::Event::Text(ch)) => Some(KeyEvent::Char(ch)),
+            Some(crate::drivers::vt_text::Event::Scancode(scancode)) => decoder.feed(scancode),
+            None => match crate::drivers::ps2_kbd::take_scancode() {
+                Some(scancode) => decoder.feed(scancode),
+                None => {
+                    // Доставимый сигнал → -EINTR (см. read_stdin_raw).
+                    if super::signal::has_deliverable_current() {
+                        return Err(Errno::EINTR);
+                    }
+                    // Нет готового сканкода: дать другим задачам (и IRQ, питающему
+                    crate::task::scheduler::yield_current();
+                    continue;
                 }
-                // Нет готового сканкода: дать другим задачам (и IRQ, питающему
-                crate::task::scheduler::yield_current();
-                continue;
-            }
+            },
         };
-        let ev = match decoder.feed(sc) {
+        let ev = match ev {
             Some(ev) => ev,
             None => continue,
         };
         match ev {
             KeyEvent::Enter | KeyEvent::Char('\n') => {
                 console_write(b"\n");
-                line.push(b'\n');
+                if line.len() < STDIN_LINE_MAX {
+                    line.push(b'\n');
+                }
                 break;
             }
             KeyEvent::Tab | KeyEvent::Char('\t') => {
@@ -2352,11 +2402,15 @@ fn read_stdin_line(buf: u64, count: u64) -> Result<u64, Errno> {
             KeyEvent::Char(c) => {
                 let mut utf8 = [0u8; 4];
                 let s = c.encode_utf8(&mut utf8);
-                console_write(s.as_bytes());
-                line.extend_from_slice(s.as_bytes());
+                if line.len() + s.len() <= STDIN_LINE_MAX {
+                    console_write(s.as_bytes());
+                    line.extend_from_slice(s.as_bytes());
+                }
             }
             KeyEvent::Backspace => {
-                if line.pop().is_some() {
+                if !line.is_empty() {
+                    // Erase one scalar, keeping the UTF-8 line valid.
+                    while line.pop().is_some_and(|byte| byte & 0xC0 == 0x80) {}
                     console_write(b"\x08 \x08");
                 }
             }
@@ -2523,7 +2577,12 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     }
     data.truncate(off);
     // Создать/заменить приёмник и записать содержимое.
-    if ndir.lookup(nname).is_ok() {
+    let target_exists = match ndir.lookup(nname) {
+        Ok(_) => true,
+        Err(crate::vfs::VfsError::NotFound) => false,
+        Err(_) => return Err(Errno::EIO),
+    };
+    if target_exists {
         ndir.remove(nname).map_err(|e| {
             crate::warn!("[linux] rename: replace target failed: {:?} {}", e, newabs);
             Errno::EIO
@@ -3220,11 +3279,13 @@ const EXT2_SUPER_MAGIC: i64 = 0xEF53;
 /// Магия ramfs (`RAMFS_MAGIC` в Linux): псевдо-ФС, у которой нет блочной
 const RAMFS_MAGIC: i64 = 0x858458F6;
 
-/// Собрать снимок `statfs`. Если ФС узла сообщает ёмкость (`vfs::FsStat`, ext2),
-fn build_statfs_for(fs: Option<vfs::FsStat>) -> LinuxStatfs {
+/// Собрать снимок `statfs`. Магия и read-only берутся с корневого узла mount;
+/// `fs_stat()` остаётся старым источником ёмкости.
+fn build_statfs_for(fs: Option<vfs::FsStat>, magic: Option<i64>, read_only: bool) -> LinuxStatfs {
+    let flags = if read_only { 1 } else { 0 };
     match fs {
         Some(fs) => LinuxStatfs {
-            f_type: EXT2_SUPER_MAGIC,
+            f_type: magic.unwrap_or(EXT2_SUPER_MAGIC),
             f_bsize: fs.block_size as i64,
             f_blocks: fs.blocks_total,
             f_bfree: fs.blocks_free,
@@ -3234,11 +3295,11 @@ fn build_statfs_for(fs: Option<vfs::FsStat>) -> LinuxStatfs {
             f_fsid: [0, 0],
             f_namelen: 255,
             f_frsize: fs.block_size as i64,
-            f_flags: 0,
+            f_flags: flags,
             f_spare: [0; 4],
         },
         None => LinuxStatfs {
-            f_type: RAMFS_MAGIC,
+            f_type: magic.unwrap_or(RAMFS_MAGIC),
             f_bsize: 4096,
             f_blocks: 0,
             f_bfree: 0,
@@ -3248,15 +3309,20 @@ fn build_statfs_for(fs: Option<vfs::FsStat>) -> LinuxStatfs {
             f_fsid: [0, 0],
             f_namelen: 255,
             f_frsize: 4096,
-            f_flags: 0,
+            f_flags: flags,
             f_spare: [0; 4],
         },
     }
 }
 
 /// Скопировать собранный `statfs` в проверенный буфер пользователя.
-fn write_statfs(buf: u64, fs: Option<vfs::FsStat>) -> Result<(), Errno> {
-    let sf = build_statfs_for(fs);
+fn write_statfs(
+    buf: u64,
+    fs: Option<vfs::FsStat>,
+    magic: Option<i64>,
+    read_only: bool,
+) -> Result<(), Errno> {
+    let sf = build_statfs_for(fs, magic, read_only);
     let bytes = unsafe {
         core::slice::from_raw_parts(
             &sf as *const LinuxStatfs as *const u8,
@@ -3279,17 +3345,10 @@ pub fn sys_mount(
     if !current_creds().is_root() {
         return Err(Errno::EPERM);
     }
-    if mountflags != 0 {
-        // MS_RDONLY/MS_REMOUNT и прочее — future; молча игнорировать флаг
-        return Err(Errno::EINVAL);
-    }
     if filesystemtype == 0 {
         return Err(Errno::EINVAL);
     }
     let fstype = read_user_cstr(filesystemtype)?;
-    if fstype != "ext2" {
-        return Err(Errno::EINVAL);
-    }
     let source = read_user_cstr(source)?;
     let target = read_user_cstr(target)?;
     if target.len() > 15 {
@@ -3310,13 +3369,14 @@ pub fn sys_mount(
         );
         return Err(Errno::EINVAL);
     }
-    match crate::drivers::usb_storage::mount(&source, &target) {
+    match crate::drivers::usb_storage::mount_typed(&source, &target, &fstype, mountflags) {
         Ok(()) => Ok(0),
         Err(crate::drivers::usb_storage::MountError::NoDevice) => Err(Errno::ENODEV),
         Err(crate::drivers::usb_storage::MountError::NotPagh) => Err(Errno::EINVAL),
         Err(crate::drivers::usb_storage::MountError::Busy) => Err(Errno::EBUSY),
         Err(crate::drivers::usb_storage::MountError::Io) => Err(Errno::EIO),
         Err(crate::drivers::usb_storage::MountError::Invalid) => Err(Errno::EINVAL),
+        Err(crate::drivers::usb_storage::MountError::ReadOnly) => Err(Errno::EROFS),
     }
 }
 
@@ -3346,7 +3406,7 @@ pub fn sys_statfs(path: u64, buf: u64) -> Result<u64, Errno> {
     let abs = resolve_path(&p);
     // `statfs(2)` разыменовывает симлинки, как `stat`.
     let node = walk(&abs, true)?;
-    write_statfs(buf, node.fs_stat())?;
+    write_statfs(buf, node.fs_stat(), node.fs_magic(), node.is_read_only())?;
     Ok(0)
 }
 
@@ -3354,12 +3414,12 @@ pub fn sys_statfs(path: u64, buf: u64) -> Result<u64, Errno> {
 /// дескриптора (он обязан быть валидным, иначе `EBADF`). Возвращает 0.
 pub fn sys_fstatfs(fd: u64, buf: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(buf, core::mem::size_of::<LinuxStatfs>() as u64)?;
-    let fs = match resolve_fd(fd as u32) {
+    let (fs, magic, read_only) = match resolve_fd(fd as u32) {
         None => return Err(Errno::EBADF),
-        Some(Resolved::File { node, .. }) => node.fs_stat(),
-        _ => None,
+        Some(Resolved::File { node, .. }) => (node.fs_stat(), node.fs_magic(), node.is_read_only()),
+        _ => (None, None, false),
     };
-    write_statfs(buf, fs)?;
+    write_statfs(buf, fs, magic, read_only)?;
     Ok(0)
 }
 

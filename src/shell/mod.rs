@@ -20,7 +20,6 @@ pub(crate) mod keys;
 pub(crate) mod lxpath;
 pub(crate) mod nano;
 pub(crate) mod nano_config;
-pub(crate) mod paint;
 pub(crate) mod path;
 pub(crate) mod shadow;
 // Pure `ppkg install` progress model/renderers (host-tested in
@@ -366,7 +365,7 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
         // Промпт с учётом CWD, например `pagh:/> ` (R5.1–R5.3).
         render::prompt(&path::cwd());
         // Отбросить пакеты колеса, сгенерированные, пока клавиатурой/экраном
-        // владела команда (`paint`, `nano`, полноэкранная программа): они не для
+        // владела команда (`nano`, полноэкранная программа): они не для
         last_wheel = crate::drivers::ps2_mouse::poll().wheel;
 
         // Свежий редактор на каждый промпт; `shown` отслеживает ширину отрисованного ввода.
@@ -397,7 +396,8 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
             let ticks = crate::task::scheduler::ticks();
             let secs = ticks / crate::arch::x86_64::apic::TICK_HZ;
             let blink = caret::Caret::blink_on(ticks);
-            let key_pending = crate::drivers::ps2_kbd::has_scancode();
+            let key_pending = crate::drivers::ps2_kbd::has_scancode()
+                || crate::drivers::vtinput::has_input_for(session);
             if !key_pending
                 && mouse.seq == last_mouse_seq
                 && secs == last_secs
@@ -479,13 +479,7 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
             }
 
             let mut entered = false;
-            while let Some(scancode) = try_read_scancode() {
-                // Неподдерживаемые / mid-prefix / break-коды декодируются в None
-                let event = match decoder.feed(scancode) {
-                    Some(e) => e,
-                    None => continue,
-                };
-
+            while let Some(event) = try_read_key_event(&mut decoder) {
                 // PageUp/PageDown — клавиши прокрутки консоли; любая другая
                 let scroll_key = matches!(event, keys::KeyEvent::PageUp | keys::KeyEvent::PageDown);
                 if !scroll_key && console_scrolled() {
@@ -715,9 +709,26 @@ fn caret_cell(editor: &editor::LineEditor) -> Option<caret::Cell> {
     caret::Caret::cell_for(console_cell, editor, cols)
 }
 
-/// Попробовать прочитать сканкод клавиатуры **текущей консольной сессии**.
-pub(super) fn try_read_scancode() -> Option<u8> {
-    crate::drivers::ps2_kbd::take_scancode()
+/// Read one logical key/text event, merging VT UTF-8 input with physical keys.
+fn try_read_key_event(decoder: &mut keys::Decoder) -> Option<keys::KeyEvent> {
+    loop {
+        match crate::drivers::vtinput::take_input_event_for(crate::drivers::session::current()) {
+            Some(crate::drivers::vt_text::Event::Text(ch)) => {
+                return Some(keys::KeyEvent::Char(ch));
+            }
+            Some(crate::drivers::vt_text::Event::Scancode(scancode)) => {
+                if let Some(event) = decoder.feed(scancode) {
+                    return Some(event);
+                }
+                continue;
+            }
+            None => {}
+        }
+        let scancode = crate::drivers::ps2_kbd::take_scancode()?;
+        if let Some(event) = decoder.feed(scancode) {
+            return Some(event);
+        }
+    }
 }
 
 /// Показывает ли консоль историю вместо живого низа.

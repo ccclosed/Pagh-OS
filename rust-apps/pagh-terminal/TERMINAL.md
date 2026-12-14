@@ -655,8 +655,8 @@ short frame, `ENODEV`/IO
   потребовал бы консоли с переменной сеткой;
 * поверхность не несёт DEC-режимов → стрелки всегда normal, bracketed paste и
   mouse-reporting из окна не включаются; alternate screen `\e[?1049h` ядро не
-  реализует (полноэкранные редакторы kernel-shell — `nano`/`paint` — рисуют на
-  поверхности сами, без ANSI);
+  реализует (полноэкранный редактор kernel-shell — `nano` — рисует на поверхности
+  сам, без ANSI);
 * окон — до трёх (слоты 1..3, `/dev/vtfb{N}`/`vtinput{N}`/`vtmouse{N}`);
   четвёртое получает `EBUSY`. Второй клиент того же слота видит занятость, а не
   общую поверхность; respawn после `exit` идёт в том же окне, а не вторым
@@ -803,34 +803,30 @@ return EAGAIN
 фокусе; kernel дополнительно проверяет, что вызывающий — владелец консоли
 (0600 root).  Вывод ядра не блокируется на медленном композиторе.
 
-### Отображение на текущий kernel VT
+### Kernel VT: вывод Unicode (phase 1)
 
-`src/drivers/vt.rs` сегодня хранит `Cell { ch: u8, fg: u32, bg: u32 }`
-(по умолчанию `0xAAAAAA` / `0x000000`), сетку `cols × rows`, курсор, saved
-cursor, scroll region и рисует клетки сразу во framebuffer.  Минимальный
-bridge v1:
+Kernel VT декодирует UTF-8 байты stdout/stderr Linux-процесса ограниченным
+потоковым декодером с состоянием не более одной последовательности (до четырёх
+байт), включая случаи, когда последовательность разбита между `write(2)`.
+Допустимы только Unicode scalar values: malformed, overlong, surrogate,
+вне-диапазона и незавершённый при границе управляющей последовательности или
+перед возвратом курсора shell ввод преобразуются в U+FFFD. ASCII, включая
+control/CSI, остаётся доступен обычному VT-парсеру.
 
-1. Добавить рядом с `cells` массив `shared: Box<[SharedCell]>` (16 байт) и
-   `shared_header` в page-aligned буфере; буфер создаётся при инициализации VT.
-2. В `put`/`paint_all`/`scroll*`/`erase*`/`set cursor` обновлять shadow-клетки
-   (`codepoint = ch as u32`, `fg`, `bg`, `attrs = 0`, `width = 1`,
-   `continuation = 0`) и выполнять seqlock + `write_seq++`.  Оптимальнее
-   бампать `seq` только когда видимая матрица реально изменилась, одним
-   обновлением на операцию, а не на каждую клетку `paint_all`.
-3. Публиковать `cols/rows/cursor/scroll_top/scroll_bot`, `cursor_style=Block`.
-4. Добавить `/dev/vtconsole0` (mmap/read) и `/dev/vtinput` (write → `Vt::feed`)
-   в VFS/devfs; выдать их через существующий dev-слой, не менять shell/ABI
-   без согласования.
-5. UTF-8 не обязателен для v1: текущий VT принимает байты и хранит `u8`;
-   `codepoint = byte as u32` даёт ASCII/Latin-1.  Чтобы terminal показывал
-   настоящий UTF-8 из shell, kernel VT должен декодировать UTF-8 в `u32`
-   (v2/отдельный PR); это явно вне scope.
+Клетка VT хранит `codepoint: u32`; `/dev/vtconsole0` публикует его через
+существующие 16-байтные PGVT v1 клетки (`FLAG_UNICODE` уже определён ABI), без
+изменения версии/размера заголовка или клетки. Обычная shell-сетка по-прежнему
+ASCII (`u8`): framebuffer и selection-модель показывают `?` для glyph вне
+ASCII, а shared PGVT сохраняет настоящий codepoint.
 
-Ограничения v1: только видимая матрица (scrollback остаётся в kernel и не
-экспортируется), одна консоль, нет palette-override, нет hyperlinks и
-selection в shared surface (selection делает композитор), нет частичных
-damage-обновлений (клиент сравнивает `seq` и перерисовывает весь видимый
-экран).
+Ширина каждого codepoint в этом этапе равна одной клетке. Здесь нет wcwidth,
+широких continuation-клеток, combining/grapheme composition или специализированной
+растеризации Unicode; CJK и emoji поэтому занимают одну клетку и отображаются
+как `?` на kernel framebuffer. UTF-8 **input** к kernel shell через
+`/dev/vtinput` также остаётся отдельным follow-up: его set-1 мост пока
+поддерживает printable ASCII. Остальные границы v1 остаются: одна видимая
+консоль, без scrollback/selection в shared surface, palette-override,
+hyperlinks или частичных damage-обновлений.
 
 ### Безопасность
 
@@ -874,10 +870,10 @@ Kernel-side проверка (после реализации): boot-тест п
   не входит в CI (compositor появился в dev после base этого PR).  Дефолтный
   сокет — `/tmp/pagh-desktop.sock`, переопределяется
   `--socket`/`PAGH_DESKTOP_SOCKET`.
-* **Kernel shared surface реализован** (`/dev/vtconsole0` + `/dev/vtinput`),
-  но v1 публикует ASCII/Latin-1 `u8`-клетки без attrs/wide, без scrollback и
-  без частичных damage; `/dev/vtinput` переводит байты в PS/2-скан-коды shell
-  (см. `docs/desktop-b.md` §5.4 — UTF-8 > ASCII пока отбрасывается).
+* **Kernel shared surface реализован** (`/dev/vtconsole0` + `/dev/vtinput`):
+  v1 публикует Unicode codepoint'ы вывода Linux в клетках без attrs/wide,
+  scrollback и частичных damage; `/dev/vtinput` переводит ASCII в PS/2-скан-коды
+  shell. Ограничения Unicode output/input — `docs/desktop-b.md` §5.1, §5.4–5.5.
   `kernel/src/**` этим крейтом не тронут.
 * **Нет PTY/termios в userspace.** У режима kernel-session управляющий
   терминал — ядро: shell, эхо, `winsize`, `SIGWINCH` и job-control

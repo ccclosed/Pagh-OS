@@ -374,7 +374,7 @@ pub fn run_panel() {
     let mut decoder = Decoder::new();
     loop {
         // Панель — полноэкранный кадр: скрыть стрелку, пока он рисуется, затем
-        // вернуть её поверх готового кадра (тот же контракт, что у `paint`).
+        // вернуть её поверх готового кадра.
         crate::drivers::cursor::hide();
         draw_panel(sel);
         crate::drivers::framebuffer::flush();

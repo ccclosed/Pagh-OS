@@ -2,6 +2,40 @@
 
 Новое сверху, один раздел на версию `Cargo.toml`.
 
+## Unreleased (dev 2.25.0)
+
+* **UTF-8 terminal input.** `/dev/vtinput` and `/dev/vtinputN` retain valid
+  pasted UTF-8 as per-session text events for the shell line editor and cooked
+  Linux stdin. Invalid byte sequences become U+FFFD. ASCII/control behavior,
+  `ISIG`, session ownership, and physical-input deduplication remain intact;
+  user bytes are not treated as physical scan codes. Each session has a bounded
+  1024-event queue and drops new events after it fills.
+
+* **Unicode kernel-VT output, phase 1.** Linux stdout/stderr bytes are decoded
+  incrementally as bounded UTF-8; valid Unicode scalar values are published
+  through the existing PGVT v1 `codepoint: u32` cell fields. Invalid or
+  unfinished sequences produce U+FFFD, without consuming a following ASCII or
+  VT control byte. The framebuffer and selection grid remain ASCII and render
+  unsupported characters as `?`. Every scalar occupies one cell: CJK/emoji
+  width, combining marks, grapheme clusters, and UTF-8 terminal input are not
+  implemented by this phase.
+* **Shell cleanup.** Полностью удалено встроенное framebuffer-приложение Paint и его
+  команда. Удалены остатки mini-Rust и встроенная команда `rustc`: установленный
+  компилятор запускается обычным поиском по PATH. `rust` сохранён как алиас `lxrun`,
+  `cargo` — как оболочка установленного `/mnt/usr/bin/cargo`.
+* **Read-only storage, Phase 1.** Добавлены гостевые проверки FAT32 через разреженное
+  блочное устройство: короткое имя, чтение фрагментированной цепочки кластеров, отказ
+  битой геометрии и счётчик, подтверждающий отсутствие попыток записи. VFS-узлы новых
+  ФС сообщают read-only состояние и magic, а операции мутации возвращают
+  `VfsError::ReadOnly`. `/proc/filesystems` учитывает `vfat`, `iso9660` и `exfat` рядом
+  с прежними `proc`, `ramfs` и `ext2`.
+* **USB mount contract.** Источники `usbN` и `usbNpM` адресуются в `/<source>`; для
+  ext2 используются `flags=0`, для vfat/FAT32, ISO9660 и exFAT — обязательно
+  `flags=1` (`MS_RDONLY`). Shell `mount` остаётся заглушкой, а `tools/usb_probe.c`
+  служит низкоуровневым probe-инструментом.
+* **Границы этапа.** Для новых ФС документируется только чтение: запись, ext4,
+  аппаратный CD-ROM и ранняя автоматическая загрузка с USB в этот этап не входят.
+
 ## 2.24.0
 
 Desktop-вариант B: kernel-примитивы под userspace-композитор (`pagh-desktop`), плюс

@@ -21,8 +21,9 @@ use ::alloc::vec::Vec;
 use crate::drivers::BlockDevice;
 use crate::fs::journal::{Journal, JournalArea};
 use crate::fs::FsError;
-use crate::sync::spinlock::{Spinlock, SpinlockGuard};
+use crate::sync::spinlock::Spinlock;
 use crate::vfs::{FsStat, VfsError, VfsNode, VfsResult};
+use spin::{Mutex, MutexGuard};
 use structs::JNL_MAGIC;
 
 /// Features, которые реализует драйвер. Всё вне этих масок принадлежит
@@ -71,9 +72,91 @@ struct Ext2Inner {
 pub struct Ext2Fs {
     dev: Arc<dyn BlockDevice>,
     inner: Spinlock<Ext2Inner>,
-    journal: Spinlock<Journal>,
-    /// Сериализует мутирующие транзакции: `Tx` снимает снимок `sb`/`gds` и
-    tx_lock: Spinlock<()>,
+    // Только process context (также boot до sti), никогда IRQ. Эти mutex
+    // сохраняют IF на всём I/O; inner маскирует IF лишь на снимок/публикацию.
+    // Порядок: tx_lock -> inner; отпустить inner -> journal; отпустить
+    // journal -> inner. Ни один из внутренних локов не захватывает tx_lock.
+    journal: Mutex<Journal>,
+    /// Сериализует мутирующие транзакции от снимка `sb`/`gds` до публикации.
+    tx_lock: Mutex<()>,
+}
+
+/// Observe the real IF while the long locks are held, including error exits.
+/// Boot callers may enter with IF clear; this probe never changes their IF.
+#[cfg(feature = "lx_selftest")]
+struct Ext2IfProbe {
+    section: &'static str,
+    bit: u8,
+    expected_if: bool,
+    entry_if: bool,
+    entry_ticks: u64,
+    if_failure_reported: bool,
+}
+
+#[cfg(feature = "lx_selftest")]
+impl Ext2IfProbe {
+    fn new(section: &'static str, bit: u8) -> Self {
+        let expected_if = crate::arch::cpu::interrupts_enabled();
+        Self {
+            section,
+            bit,
+            expected_if,
+            entry_if: expected_if,
+            entry_ticks: 0,
+            if_failure_reported: false,
+        }
+    }
+
+    fn acquired(&mut self) {
+        self.entry_if = crate::arch::cpu::interrupts_enabled();
+        self.entry_ticks = crate::task::scheduler::ticks();
+        self.check_if();
+    }
+
+    fn check_if(&mut self) {
+        if self.expected_if && !self.if_failure_reported && !crate::arch::cpu::interrupts_enabled()
+        {
+            self.if_failure_reported = true;
+            // local-mirror already rejects this harness failure marker. A
+            // later apt_e2e PASS must not hide an IF-masking ext2 regression.
+            crate::error!(
+                "LXSELFTEST apt_e2e FAIL ext2_irq section={} if=false ticks={} entry_ticks={}",
+                self.section,
+                crate::task::scheduler::ticks(),
+                self.entry_ticks
+            );
+        }
+    }
+}
+
+#[cfg(feature = "lx_selftest")]
+impl Drop for Ext2IfProbe {
+    fn drop(&mut self) {
+        self.check_if();
+        if !self.expected_if {
+            return;
+        }
+        let enabled = crate::arch::cpu::interrupts_enabled();
+        let ticks = crate::task::scheduler::ticks();
+        let advanced = ticks.wrapping_sub(self.entry_ticks) != 0;
+        // Log the first sample and the first actual tick progress per section.
+        // Logging every Tx would feed the on-disk log flusher indefinitely.
+        use core::sync::atomic::{AtomicU8, Ordering};
+        static REPORTED: AtomicU8 = AtomicU8::new(0);
+        let bits = self.bit | if advanced { self.bit << 2 } else { 0 };
+        let previous = REPORTED.fetch_or(bits, Ordering::Relaxed);
+        if bits & !previous != 0 || !enabled {
+            crate::info!(
+                "EXT2_IF_CHECK section={} entry_if={} if={} entry_ticks={} ticks={} ticks_advanced={}",
+                self.section,
+                self.entry_if,
+                enabled,
+                self.entry_ticks,
+                ticks,
+                advanced
+            );
+        }
+    }
 }
 
 /// Находит inode `ino` в inode-таблице его группы.
@@ -163,8 +246,11 @@ impl Ext2Fs {
 /// Рабочий набор грязных блоков в памяти плюс рабочие `sb`/`gd`. На `commit`
 struct Tx<'a> {
     fs: &'a Ext2Fs,
-    /// Держится всё время жизни Tx: мутирующие транзакции сериализуются на
-    _tx_guard: SpinlockGuard<'a, ()>,
+    // Fields drop in declaration order: sample IF before releasing tx_lock.
+    #[cfg(feature = "lx_selftest")]
+    _if_probe: Ext2IfProbe,
+    /// Держится всё время жизни Tx, включая commit и публикацию, не меняя IF.
+    _tx_guard: MutexGuard<'a, ()>,
     sb: Ext2SuperBlock,
     gds: Vec<Ext2GroupDesc>,
     dirty: BTreeMap<u64, Vec<u8>>,
@@ -174,13 +260,22 @@ struct Tx<'a> {
 
 impl<'a> Tx<'a> {
     fn new(fs: &'a Ext2Fs) -> Self {
+        #[cfg(feature = "lx_selftest")]
+        let mut if_probe = Ext2IfProbe::new("tx", 1);
         let _tx_guard = fs.tx_lock.lock();
+        #[cfg(feature = "lx_selftest")]
+        if_probe.acquired();
         let inner = fs.inner.lock();
+        let sb = inner.sb;
+        let gds = inner.gds.clone();
+        drop(inner);
         Tx {
             fs,
+            #[cfg(feature = "lx_selftest")]
+            _if_probe: if_probe,
             _tx_guard,
-            sb: inner.sb,
-            gds: inner.gds.clone(),
+            sb,
+            gds,
             dirty: BTreeMap::new(),
             data: ::alloc::collections::BTreeSet::new(),
         }
@@ -552,7 +647,14 @@ impl<'a> Tx<'a> {
         }
         // Остальные (метаданные) грязные блоки отдаём журналу одной атомарной
         {
+            #[cfg(feature = "lx_selftest")]
+            let journal_probe = Ext2IfProbe::new("journal", 2);
             let mut j = self.fs.journal.lock();
+            // Declared after j so error/normal exits sample IF before unlock.
+            #[cfg(feature = "lx_selftest")]
+            let mut journal_probe = journal_probe;
+            #[cfg(feature = "lx_selftest")]
+            journal_probe.acquired();
             let mut txn = j.begin();
             for (blk, data) in self.dirty.iter() {
                 if !self.data.contains(blk) {
@@ -960,8 +1062,8 @@ impl Ext2Fs {
         Ok(Arc::new(Ext2Fs {
             dev,
             inner: Spinlock::new(Ext2Inner { sb, gds }),
-            journal: Spinlock::new(journal),
-            tx_lock: Spinlock::new(()),
+            journal: Mutex::new(journal),
+            tx_lock: Mutex::new(()),
         }))
     }
 
@@ -1526,7 +1628,7 @@ impl Ext2Fs {
                 tx.write_inode(ino, &inode)?;
                 tx.commit()?;
             }
-            // Транзакция отпустила `tx_lock` и `inner`, то есть прерывания снова
+            // Транзакция отпустила tx_lock: можно уступить CPU между чанками.
             crate::task::scheduler::cooperative_checkpoint();
         }
         Ok(written)

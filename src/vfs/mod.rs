@@ -35,6 +35,8 @@ pub enum VfsError {
     NotSupported,
     InvalidArgument,
     IoError,
+    /// Файловая система или узел доступны только для чтения (`EROFS`).
+    ReadOnly,
     /// Нет места на устройстве (`ENOSPC`): `/dev/full` отвергает любую запись,
     NoSpace,
     AlreadyExists,
@@ -62,6 +64,15 @@ pub struct FsStat {
 pub trait VfsNode: Send + Sync {
     fn name(&self) -> &str;
     fn is_directory(&self) -> bool;
+    /// Является ли файловая система этого узла read-only.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    /// Магическое число файловой системы для Linux `statfs`/`fstatfs`.
+    /// `None` сохраняет совместимый fallback по `fs_stat()`.
+    fn fs_magic(&self) -> Option<i64> {
+        None
+    }
     /// Ёмкость ФС за этим узлом, если ФС её ведёт.
     fn fs_stat(&self) -> Option<FsStat> {
         None
@@ -412,6 +423,12 @@ impl VfsNode for MountNode {
     fn is_directory(&self) -> bool {
         self.inner.is_directory()
     }
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+    fn fs_magic(&self) -> Option<i64> {
+        self.inner.fs_magic()
+    }
     fn fs_stat(&self) -> Option<FsStat> {
         self.inner.fs_stat()
     }
@@ -572,17 +589,20 @@ pub struct MountInfo {
     pub point: alloc::string::String,
     /// Имя драйвера ФС для третьего поля (`rootfs`, `ext2`, `proc`, ...).
     pub fs: &'static str,
+    /// Реальный режим точки монтирования, снятый с корневого VFS-узла.
+    pub read_only: bool,
 }
 
 static MOUNTS: Spinlock<Option<Vec<MountInfo>>> = Spinlock::new(None);
 
-fn record_mount(point: &str, fs: &'static str) {
+fn record_mount(point: &str, fs: &'static str, read_only: bool) {
     let mut mounts = MOUNTS.lock();
     let table = mounts.get_or_insert_with(Vec::new);
     table.retain(|entry| entry.point != point);
     table.push(MountInfo {
         point: alloc::string::String::from(point),
         fs,
+        read_only,
     });
 }
 
@@ -654,9 +674,9 @@ pub fn init() {
     });
     *ROOT_DIR.lock() = Some(Arc::clone(&root));
     *VFS_ROOT.lock() = Some(root as Arc<dyn VfsNode>);
-    record_mount("/", "rootfs");
-    record_mount("/dev", "devtmpfs");
-    record_mount("/tmp", "ramfs");
+    record_mount("/", "rootfs", false);
+    record_mount("/dev", "devtmpfs", false);
+    record_mount("/tmp", "ramfs", false);
     // Синтетический /proc монтируется здесь, а не в `boot::init_fs`, чтобы
     if let Err(e) = mount_at_named("/proc", procfs::root(), "proc") {
         crate::warn!("vfs: mounting /proc failed: {:?}", e);
@@ -687,6 +707,7 @@ pub fn mount_at_named(path: &str, node: Arc<dyn VfsNode>, fs: &'static str) -> V
         None => return Err(VfsError::NotFound),
     };
 
+    let read_only = node.is_read_only();
     let mount = Arc::new(MountNode {
         name: String::from(name),
         inner: node,
@@ -696,7 +717,7 @@ pub fn mount_at_named(path: &str, node: Arc<dyn VfsNode>, fs: &'static str) -> V
     children.retain(|c| c.name() != name);
     children.push(mount);
     drop(children);
-    record_mount(path.trim_end_matches('/'), fs);
+    record_mount(path.trim_end_matches('/'), fs, read_only);
     Ok(())
 }
 
@@ -786,6 +807,7 @@ pub fn lookup_path_walk_checked(
         nodes: alloc::vec![Arc::clone(&root)],
         root: 0,
         may_search,
+        io_error: false,
     };
     let id = link_walk::resolve(&mut nodes, path, follow_final)?;
     nodes
@@ -795,12 +817,55 @@ pub fn lookup_path_walk_checked(
         .ok_or(link_walk::WalkError::NotFound)
 }
 
+/// Syscall-путь обхода, который не смешивает отказ чтения каталога с
+/// отсутствующим именем. Публичный legacy-вариант выше сохраняет прежнюю
+/// сигнатуру для kernel-side потребителей.
+pub fn lookup_path_walk_checked_io(
+    path: &str,
+    follow_final: bool,
+    may_search: &dyn Fn(&Arc<dyn VfsNode>) -> bool,
+) -> Result<Arc<dyn VfsNode>, LookupWalkError> {
+    if !path.starts_with('/') {
+        return Err(LookupWalkError::Walk(link_walk::WalkError::NotFound));
+    }
+    let root = VFS_ROOT
+        .lock()
+        .clone()
+        .ok_or(LookupWalkError::Walk(link_walk::WalkError::NotFound))?;
+    let mut nodes = WalkNodes {
+        nodes: alloc::vec![Arc::clone(&root)],
+        root: 0,
+        may_search,
+        io_error: false,
+    };
+    let id = match link_walk::resolve(&mut nodes, path, follow_final) {
+        Ok(id) => id,
+        Err(_) if nodes.io_error => return Err(LookupWalkError::IoError),
+        Err(error) => return Err(LookupWalkError::Walk(error)),
+    };
+    if nodes.io_error {
+        return Err(LookupWalkError::IoError);
+    }
+    nodes
+        .nodes
+        .get(id)
+        .cloned()
+        .ok_or(LookupWalkError::Walk(link_walk::WalkError::NotFound))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupWalkError {
+    IoError,
+    Walk(link_walk::WalkError),
+}
+
 /// Интернер `Arc<dyn VfsNode>` за [`lookup_path_walk`].
 struct WalkNodes<'a> {
     nodes: alloc::vec::Vec<Arc<dyn VfsNode>>,
     root: usize,
     /// Решение о credential для каталога, который обход собирается искать.
     may_search: &'a dyn Fn(&Arc<dyn VfsNode>) -> bool,
+    io_error: bool,
 }
 
 impl WalkNodes<'_> {
@@ -829,7 +894,18 @@ impl link_walk::LinkTree for WalkNodes<'_> {
     }
 
     fn lookup(&mut self, id: usize, name: &str) -> Option<usize> {
-        let child = self.nodes.get(id)?.lookup(name).ok()?;
+        let child = match self.nodes.get(id)?.lookup(name) {
+            Ok(child) => child,
+            Err(VfsError::IoError) => {
+                self.io_error = true;
+                return None;
+            }
+            Err(VfsError::ReadOnly) => {
+                self.io_error = true;
+                return None;
+            }
+            Err(_) => return None,
+        };
         Some(self.intern(child))
     }
 

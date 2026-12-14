@@ -353,8 +353,10 @@ stdin/stdout, поэтому чистое окно не показывает boo
 Клетка: `codepoint u32` (0 = пробел), `fg u32` `0x00RRGGBB`, `bg u32`,
 `attrs u16` (bold 1, dim 2, italic 4, underline 8, blink 16, reverse 32,
 hidden 64, strike 128, overline 256), `width u8` (1/2), `flags u8`
-(bit0 = wide continuation). В v1 kernel публикует `attrs=0`, `width=1`:
-kernel-VT хранит `u8`, а не Unicode-атрибуты; цвета уже RGB.
+(bit0 = wide continuation). В v1 kernel публикует `attrs=0`, `width=1`.
+Kernel-VT вывод декодирует из UTF-8 и публикует Unicode scalar values;
+shell framebuffer-сетка остаётся ASCII, а неподдерживаемые символы на ней
+показываются как `?`.
 
 ### 5.2. mmap и read
 
@@ -413,8 +415,9 @@ const uint8_t *surf = mmap(NULL, info.total_bytes, PROT_READ,
   Home/End/Insert/Delete/PageUp/PageDown;
 * разорванная CSI-последовательность между `write`'ами сохраняется; одиночный
   `ESC` в конце write — Esc;
-* UTF-8 > ASCII в v1 отбрасывается (kernel-VT хранит `u8`, shell-editor
-  принимает ASCII) — это задокументированное сужение, а не молчаливая порча.
+* shell-editor bridge пока синтезирует только printable ASCII: UTF-8 input
+  через `/dev/vtinput` не реализован. Выводная UTF-8 поддержка kernel-VT
+  описана отдельно в §5.5.
 
 Если foreground-процесс — Linux-программа (`lxrun`), её stdin читается из
 собственной очереди ядра (`STDIN_PENDING`): `/dev/vtinput` отдаёт байты туда
@@ -449,8 +452,10 @@ B shell и так виден только через окно Terminal.
 
 Одна консоль (`vtconsole0`); scrollback/selection остаются в kernel и не
 экспортируются; нет частичных damage-обновлений (клиент сравнивает `seq` и
-перерисовывает весь видимый экран); `attrs`/широкие символы в v1 всегда 0/1;
-UTF-8-сетка — v2; палитра-override и hyperlinks не публикуются.
+перерисовывает весь видимый экран); kernel публикует `attrs=0`, `width=1` для
+каждого Unicode scalar. Политики wcwidth/grapheme для CJK, emoji и combining
+marks нет, а ASCII-only framebuffer показывает для них `?`. UTF-8 input,
+палитра-override и hyperlinks не реализованы.
 
 ## 6. Минимальный цикл композитора (C)
 
@@ -819,7 +824,7 @@ AF_UNIX без соединения (несвязанный, слушающий)
 
 Второй shell desktop'а реализован на стороне ядра как **настоящая консольная
 сессия**, а не имитация: та же команда `shell_main` (полный реестр команд,
-`nano+`, `paint`, история, Tab, scrollback), но со своим экземпляром консоли,
+`nano+`, история, Tab, scrollback), но со своим экземпляром консоли,
 своим кольцом ввода и своим `cwd`. Композитору она видна двумя устройствами,
 которые дополняют §5 (текстовая сетка `vtconsole0` и ввод boot-консоли):
 

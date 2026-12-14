@@ -10,24 +10,44 @@ use alloc::vec::Vec;
 /// перерисовка темы) должен уметь вернуть цветной текст.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    pub chars: Vec<u8>,
+    pub chars: Vec<u32>,
     pub fg: Vec<u32>,
+    pub widths: Vec<u8>,
+    pub flags: Vec<u8>,
 }
 
 impl Row {
     /// A row of `width` spaces drawn in `fg` — what a freshly cleared console row is.
     pub fn blank(width: usize, fg: u32) -> Self {
         Self {
-            chars: vec![b' '; width],
+            chars: vec![b' ' as u32; width],
             fg: vec![fg; width],
+            widths: vec![1; width],
+            flags: vec![0; width],
         }
     }
 
     /// Copy one console row into an owned history row.
-    pub fn from_cells(chars: &[u8], fg: &[u32]) -> Self {
+    pub fn from_cells<T: Copy + Into<u32>>(chars: &[T], fg: &[u32]) -> Self {
+        Self {
+            chars: chars.iter().copied().map(Into::into).collect(),
+            fg: fg.to_vec(),
+            widths: vec![1; chars.len()],
+            flags: vec![0; chars.len()],
+        }
+    }
+
+    pub fn from_cells_with_geometry(
+        chars: &[u32],
+        fg: &[u32],
+        widths: &[u8],
+        flags: &[u8],
+    ) -> Self {
         Self {
             chars: chars.to_vec(),
             fg: fg.to_vec(),
+            widths: widths.to_vec(),
+            flags: flags.to_vec(),
         }
     }
 
@@ -131,12 +151,15 @@ impl Scrollback {
         let end = row
             .chars
             .iter()
-            .rposition(|&c| c != b' ')
+            .rposition(|&c| c != b' ' as u32)
             .map(|i| i + 1)
             .unwrap_or(0);
         let mut out = alloc::string::String::with_capacity(end);
-        for &c in &row.chars[..end] {
-            out.push(c as char);
+        for (index, &c) in row.chars[..end].iter().enumerate() {
+            if row.flags.get(index).copied().unwrap_or(0) & super::vt_abi::CELL_FLAG_WIDE_CONT == 0
+            {
+                out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+            }
         }
         Some(out)
     }
@@ -149,7 +172,7 @@ mod tests {
 
     fn row(marker: u8) -> Row {
         let mut r = Row::blank(4, 0xFFFFFF);
-        r.chars[0] = marker;
+        r.chars[0] = marker as u32;
         r
     }
 
@@ -169,12 +192,12 @@ mod tests {
         let mut sb = Scrollback::new(320, 8);
         assert_eq!(sb.width(), 320);
         let mut wide = Row::blank(320, 0x102030);
-        wide.chars[319] = b'x';
+        wide.chars[319] = b'x' as u32;
         sb.push(wide);
         sb.scroll(1);
         let row = sb.view_row(0).expect("history row");
         assert_eq!(row.width(), 320);
-        assert_eq!(row.chars[319], b'x');
+        assert_eq!(row.chars[319], b'x' as u32);
     }
 
     #[test]
@@ -213,8 +236,8 @@ mod tests {
         }
         sb.scroll(2);
         // Two newest history rows sit above the live grid: c then d.
-        assert_eq!(sb.view_row(0).unwrap().chars[0], b'c');
-        assert_eq!(sb.view_row(1).unwrap().chars[0], b'd');
+        assert_eq!(sb.view_row(0).unwrap().chars[0], b'c' as u32);
+        assert_eq!(sb.view_row(1).unwrap().chars[0], b'd' as u32);
         assert!(sb.view_row(2).is_none());
         assert_eq!(sb.view_top_text().as_deref(), Some("c"));
     }
@@ -227,8 +250,8 @@ mod tests {
         sb.push(row(b'c'));
         assert_eq!(sb.len(), 2);
         sb.scroll(2);
-        assert_eq!(sb.view_row(0).unwrap().chars[0], b'b');
-        assert_eq!(sb.view_row(1).unwrap().chars[0], b'c');
+        assert_eq!(sb.view_row(0).unwrap().chars[0], b'b' as u32);
+        assert_eq!(sb.view_row(1).unwrap().chars[0], b'c' as u32);
     }
 
     #[test]
@@ -260,7 +283,7 @@ mod tests {
     #[test]
     fn blank_rows_are_spaces() {
         let r = Row::blank(4, 0x123456);
-        assert_eq!(r.chars, vec![b' '; 4]);
+        assert_eq!(r.chars, vec![b' ' as u32; 4]);
         assert_eq!(r.fg, vec![0x123456; 4]);
         assert_eq!(r.width(), 4);
     }
@@ -268,7 +291,7 @@ mod tests {
     #[test]
     fn from_cells_copies_exactly_one_row() {
         let r = Row::from_cells(b"abc ", &[1, 2, 3, 4]);
-        assert_eq!(r.chars, b"abc ".to_vec());
+        assert_eq!(r.chars, vec![97, 98, 99, 32]);
         assert_eq!(r.fg, vec![1, 2, 3, 4]);
     }
 }

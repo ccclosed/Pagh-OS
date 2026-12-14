@@ -30,18 +30,21 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 
 ## Ключевые символы
 
-- `VfsResult<T>`, `VfsError::{NotFound, NotSupported, InvalidArgument, IoError, AlreadyExists}`.
+- `VfsResult<T>`, `VfsError::{NotFound, NotSupported, InvalidArgument, IoError, ReadOnly, AlreadyExists}`.
 - `FsStat { block_size, blocks_total, blocks_free, inodes_total, inodes_free }` — для `statfs`/`fstatfs`.
   `fs_stat() == None` означает «ФС не ведёт учёта ёмкости» (псевдо-ФС `/dev`,
   `/proc`, ramfs `/tmp`): слой Linux-compat отвечает на `statfs` для таких узлов
   `f_type = RAMFS_MAGIC` и нулевыми блоками, а **не** счётчиками кадров PMM —
   иначе RAM выдавалась бы за ёмкость диска (`fastfetch` печатал `Disk (/)` равным
-  объёму памяти). Реальную ёмкость отдаёт ext2 через `Some(FsStat)`; гостевой `/`
+  объёму памяти). `fs_magic()` уточняет `f_type` для procfs и новых RO-ФС; реальную
+  ёмкость ext2/FAT32/ISO9660/exFAT отдаёт через `Some(FsStat)`; гостевой `/`
   резолвится в его корень.
 - `trait VfsNode: Send + Sync` — обязательные только `name`/`is_directory`; дефолты:
   `read/write/truncate/readdir/create_dir/create_file/remove/create_symlink/link` →
   `Err(NotSupported)`, `lookup` → `Err(NotFound)`, `fs_stat` → `None`, `size`/`fs_ino` → `0`,
-  `is_symlink` → `false`, `read_link` → `None`, `nlink` → `1`, `sync` → no-op.
+  `is_symlink` → `false`, `read_link` → `None`, `nlink` → `1`, `is_read_only` → `false`,
+  `fs_magic` → `None`, `sync` → no-op. Read-only узлы возвращают `VfsError::ReadOnly`
+  на любой мутации; `MountNode` форвардит оба свойства.
   Desktop-устройства добавляют `fb_info()`/`is_fbdev()`/`is_evdev()`/`shared_page()`/
   `is_memfd()`/`is_vtconsole()`/`vtconsole_info()`/`vtconsole_page()`/`is_vtinput()`/
   `is_vtfb1()`/`vtfb_info()`/`vtfb_page()`/`is_vtinput1()`
@@ -51,6 +54,8 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   и `lookup_path_walk_checked(path, follow_final, may_search)` — тот же обход с предикатом
   поиска (`x`) на каждом каталоге (его использует syscall-слой; ядро-внутренние вызовы
   остаются на непроверяемом варианте).
+  `mount_at_named(path, root, fs)` фиксирует `root.is_read_only()` и имя ФС в снимке
+  монтирований; Linux-compat использует этот режим для mounts/mountinfo и statfs.
 - `link_walk::{resolve, LinkTree, WalkError, SYMLOOP_MAX, map_guest_target, guest_path_keeps_root}`;
   `LinkTree::may_search` — хук прав поиска, который спрашивает чистый walker перед каждым lookup.
 - `VfsNode::is_symlink()` / `read_link() -> Option<String>` — понятие ссылки в трейте
@@ -132,7 +137,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   крейта (`env!("CARGO_PKG_VERSION")`), а не поддельная Linux-строка. `#1 SMP` —
   фиксированный build-тег формы; ядро однопроцессорное и SMP не заявляет.
 - `/proc/filesystems` — только реально реализованные драйверы: `nodev\tproc`,
-  `nodev\tramfs`, `\text2`. Это статическая таблица (`procfs_format::FILESYSTEMS`),
+  `nodev\tramfs`, `\text2`, `\tvfat`, `\tiso9660`, `\texfat`. Это статическая таблица (`procfs_format::FILESYSTEMS`),
   а не wildcard; новый драйвер обязан добавить строку в тот же коммит.
 - `/proc/loadavg` — `X.XX X.XX X.XX <runnable>/<total> <last_pid>\n`. Средние —
   реальные экспоненциально затухающие 1/5/15-минутные значения в fixed point 16.16

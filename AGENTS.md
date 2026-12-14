@@ -589,11 +589,12 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   исправлены в 2.18.2. **Не проверено: реальное железо** (следующий полевой тест его
   прогонит); не реализованы хабы (только корневые порты) и изохронные передачи.
   USB mass storage S1 (BOT/SCSI, `usbN`/`usbNpM`, `/dev/uevent` v2,
-  `mount(2)`/`umount2(2)`, hot-unplug) влит в `dev` (PR #170): только
-  512-байтовый логический блок, LBA ≤ 32 бит, LUN 0, хабы/UAS/EHCI вне
-  Phase 1; QEMU `usb-storage` проверен вручную (serial `usb-msc:`/`part:` и
-  ring-3 проба `tools/usb_probe.c`), автоматического `e2e.py usb-storage` и
-  host-свойств трёх чистых модулей пока нет; реальное железо — нет.
+  `mount(2)`/`umount2(2)`, hot-unplug) влит в `dev` (PR #170). Phase 2 добавляет
+  FAT32/exFAT/ISO9660 read-only: USB mount требует `MS_RDONLY`, мутации дают `EROFS`.
+  Есть автоматический `tools/e2e.py usb-storage` с generated FAT32 и ring-3 пробой
+  `tools/usb_probe.c`, чистые mount/block/exFAT/FAT32/ISO9660 host-тесты. Транспорт:
+  BOT, блок 512 байт, LBA32, LUN 0; запись новых ФС, физический ISO-привод,
+  4K/LBA64/LUN>0/UAS/хабы/EHCI и проверка реальных устройств остаются вне этапа.
   USB-RNDIS (тетеринг
   телефона) добавлен в 2.23.0: он использует тот же xHCI-контроллер, поддерживает
   INITIALIZE/QUERY/SET/keepalive и bulk-пару, но не опрашивает interrupt-IN
@@ -626,9 +627,10 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   override для `stat` (ramfs `/tmp` с фазы 2 хранит `mode`/`owner` на узле); SMEP —
   единственная аппаратная митигация (SMAP/KPTI отсутствуют). `access(2)` проверяет real
   ids; `stat` сообщает реальные метаданные inode.
-- **В работе, а не в `dev`** (не описывайте как готовое): USB mass storage UX
+- **Отложено, а не в `dev`**: USB mass storage app UX
   (S2–S5: композитор читает `/dev/uevent`, Files показывает устройства и зовёт
-  `mount(2)`/`umount2(2)`) и всё, что от него зависит (чтение флешки вместо RAM-диска);
+  `mount(2)`/`umount2(2)`) и чтение флешки через Files вместо RAM-диска. Read-only
+  USB mount и ring-3 чтение через системный путь уже доступны;
   привязка терминального окна к kernel-сессии по умолчанию (открытый PR #147 — до него окно
   запускает собственный shell-потомок через pipe'ы, `--mirror-vt` остаётся диагностикой);
   PTY/полный job control и per-window `^Z`/`fg`/`bg` (управляющий терминал один, его

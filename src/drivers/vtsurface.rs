@@ -312,7 +312,7 @@ fn end_publish(s: &mut Surface) {
 }
 
 /// Опубликовать одну клетку shell-консоли (вызывается из framebuffer при
-pub fn publish_shell_cell(col: usize, row: usize, ch: u8, fg: u32, bg: u32) {
+pub fn publish_shell_cell(col: usize, row: usize, ch: u32, fg: u32, bg: u32, width: u8, flags: u8) {
     if !is_active() {
         return;
     }
@@ -322,7 +322,11 @@ pub fn publish_shell_cell(col: usize, row: usize, ch: u8, fg: u32, bg: u32) {
         return;
     }
     begin_publish(s);
-    s.put_cell(col as u16, row as u16, &Cell::from_byte(ch, fg, bg));
+    s.put_cell(
+        col as u16,
+        row as u16,
+        &Cell::from_codepoint_with_width(ch, fg, bg, width, flags),
+    );
     end_publish(s);
 }
 
@@ -348,7 +352,7 @@ pub fn publish_shell_cursor(col: usize, row: usize, visible: bool) {
 
 /// Полный снимок shell-сетки (после scroll/clear/repaint).
 pub fn publish_shell_full(
-    cells: &[(u8, u32, u32)],
+    cells: &[(u32, u32, u32, u8, u8)],
     cols: u16,
     rows: u16,
     cursor_x: u16,
@@ -364,10 +368,14 @@ pub fn publish_shell_full(
     for row in 0..rows.min(s.rows) {
         for col in 0..cols.min(s.cols) {
             let idx = row as usize * cols as usize + col as usize;
-            let Some(&(ch, fg, bg)) = cells.get(idx) else {
+            let Some(&(ch, fg, bg, width, flags)) = cells.get(idx) else {
                 continue;
             };
-            s.put_cell(col, row, &Cell::from_byte(ch, fg, bg));
+            s.put_cell(
+                col,
+                row,
+                &Cell::from_codepoint_with_width(ch, fg, bg, width, flags),
+            );
         }
     }
     let bottom = s.rows.saturating_sub(1);
@@ -383,7 +391,7 @@ pub fn publish_shell_clear(fg: u32, bg: u32) {
     let mut g = SURFACE.lock();
     let Some(s) = g.as_mut() else { return };
     begin_publish(s);
-    let blank = Cell::from_byte(b' ', fg, bg);
+    let blank = Cell::from_codepoint(b' ' as u32, fg, bg);
     for row in 0..s.rows {
         for col in 0..s.cols {
             s.put_cell(col, row, &blank);
@@ -395,13 +403,13 @@ pub fn publish_shell_clear(fg: u32, bg: u32) {
 }
 
 /// Опубликовать одну клетку kernel-VT (`vt.rs`).
-pub fn publish_vt_cell(col: usize, row: usize, ch: u8, fg: u32, bg: u32) {
-    publish_shell_cell(col, row, ch, fg, bg);
+pub fn publish_vt_cell(col: usize, row: usize, ch: u32, fg: u32, bg: u32, width: u8, flags: u8) {
+    publish_shell_cell(col, row, ch, fg, bg, width, flags);
 }
 
 /// Опубликовать полный снимок kernel-VT после scroll/erase.
 pub fn publish_vt_full(
-    cells: &[(u8, u32, u32)],
+    cells: &[(u32, u32, u32, u8, u8)],
     cols: u16,
     rows: u16,
     cursor_x: u16,
@@ -418,10 +426,14 @@ pub fn publish_vt_full(
     for row in 0..rows.min(s.rows) {
         for col in 0..cols.min(s.cols) {
             let idx = row as usize * cols as usize + col as usize;
-            let Some(&(ch, fg, bg)) = cells.get(idx) else {
+            let Some(&(ch, fg, bg, width, flags)) = cells.get(idx) else {
                 continue;
             };
-            s.put_cell(col, row, &Cell::from_byte(ch, fg, bg));
+            s.put_cell(
+                col,
+                row,
+                &Cell::from_codepoint_with_width(ch, fg, bg, width, flags),
+            );
         }
     }
     s.set_cursor(cursor_x, cursor_y, true, 0, scroll_top, scroll_bot);

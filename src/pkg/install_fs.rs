@@ -626,7 +626,13 @@ fn resolve_confined(
     let trimmed = root.trim_end_matches('/');
     let root_path = if trimmed.is_empty() { "/" } else { trimmed };
     let root_node =
-        vfs::lookup_path_walk(root_path, true).map_err(|e| ResolveFailure::Vfs(walk_err(e)))?;
+        vfs::lookup_path_walk_checked_io(root_path, true, &|_| true).map_err(|error| {
+            let error = match error {
+                vfs::LookupWalkError::IoError => VfsError::IoError,
+                vfs::LookupWalkError::Walk(error) => walk_err(error),
+            };
+            ResolveFailure::Vfs(error)
+        })?;
     if !root_node.is_directory() {
         return Err(ResolveFailure::Vfs(VfsError::InvalidArgument));
     }

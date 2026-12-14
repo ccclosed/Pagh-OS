@@ -368,23 +368,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         handler: super::commands::cmd_cargo,
     },
     CommandSpec {
-        name: "rustc",
-        description: "Run the installed Rust compiler through Linux compatibility",
-        usage: "rustc <file.rs> [args...]",
-        handler: super::commands::cmd_rustc,
-    },
-    CommandSpec {
         name: "rust",
-        description:
-            "Run a static Linux ELF (e.g. a native Rust musl binary) through Linux compatibility",
-        usage: "rust <static-elf> [args...]",
+        description: "Run a Linux ELF by path or by bare name searched in PATH (alias for lxrun)",
+        usage: "rust [path|program] [args...]",
         handler: super::commands::cmd_rust,
-    },
-    CommandSpec {
-        name: "paint",
-        description: "Launch the framebuffer paint app",
-        usage: "paint",
-        handler: super::commands::cmd_paint,
     },
     CommandSpec {
         name: "pkg",

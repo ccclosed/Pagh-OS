@@ -1,5 +1,7 @@
 // drivers/mod.rs — Device Manager и трейты драйверов
 
+/// Совместимый контракт блочного устройства и чистые правила диапазонов.
+pub mod block;
 /// Чистое смешивание акцента выделения с фоном клетки (host-тестируемое):
 /// выделение меняет только фон, глиф сохраняет свой цвет.
 pub mod cell_wash;
@@ -39,6 +41,7 @@ pub mod session;
 /// Чистая маршрутизация «задача → консольная сессия» (host-тестируемая).
 pub mod session_route;
 pub mod tty;
+pub mod unicode;
 pub mod usb_desc;
 pub mod usb_hid;
 pub mod usb_hid_report;
@@ -54,21 +57,26 @@ pub mod virtio;
 pub mod vt;
 /// Чистый ABI `/dev/vtconsole0` (128-байтный заголовок + 16-байтные клетки).
 pub mod vt_abi;
-/// Чистый переводчик VT-байтов `/dev/vtinput` в PS/2 set-1.
+/// Чистый переводчик ASCII VT-клавиш в PS/2 set-1.
 pub mod vt_keys;
 /// Указатель терминальных сессий: `/dev/vtmouse*` → состояние мыши сессии.
 pub mod vt_mouse;
 /// Чистый ABI `/dev/vtmouse*` (16-байтная запись указателя).
 pub mod vt_mouse_abi;
+/// Per-session text/key event queue for UTF-8 userspace terminal input.
+pub mod vt_text;
+/// Bounded streaming UTF-8 decoder used by kernel-VT output.
+pub mod vt_utf8;
 /// Чистый ABI `/dev/vtfb1` (24-байтный `VTFBIOGET_INFO` + план `read`).
 pub mod vtfb_abi;
-/// `/dev/vtinput`: VT-байты → вход kernel-shell.
+/// `/dev/vtinput*`: typed key/text input для shell и cooked stdin.
 pub mod vtinput;
 /// Разделяемая VT-поверхность (публикация из shell/VT, mmap/read).
 pub mod vtsurface;
 pub mod xhci;
 mod xhci_hub;
 
+pub use self::block::{BlockDevice, BlockError, BlockGeometry};
 use crate::sync::spinlock::Spinlock;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -84,30 +92,6 @@ pub trait Console: Send + Sync {
 pub trait CharacterDevice: Send + Sync {
     fn name(&self) -> &str;
     fn read_char(&self) -> Option<u8>;
-}
-
-/// Trait for block-device drivers (disk, etc.).
-pub trait BlockDevice: Send + Sync {
-    fn name(&self) -> &str;
-    fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()>;
-    fn write_block(&self, block: u64, buf: &[u8]) -> Result<usize, ()>;
-    /// Total addressable 512-byte sectors reported by the device.
-    /// from capacity (e.g. `ext2::format`) must treat `0` as "no capacity
-    fn sector_count(&self) -> u64 {
-        0
-    }
-
-    /// Flush the device's volatile write cache to stable storage (`NVMe FLUSH`,
-    /// (issue #15 — on virtio-blk under QEMU ordering effectively holds because
-    fn flush(&self) -> Result<(), ()> {
-        Ok(())
-    }
-
-    /// Устройство физически исчезло (hot-unplug). `umount2` на мёртвом
-    /// устройстве не может сделать clean flush и обязан сообщить `unclean`.
-    fn is_dead(&self) -> bool {
-        false
-    }
 }
 
 /// Global device registry.

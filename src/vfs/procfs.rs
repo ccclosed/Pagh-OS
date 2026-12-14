@@ -235,6 +235,14 @@ impl VfsNode for ProcDir {
         true
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn fs_magic(&self) -> Option<i64> {
+        Some(0x9fa0)
+    }
+
     fn fs_ino(&self) -> u64 {
         self.ino
     }
@@ -583,25 +591,25 @@ impl ProcFile {
             ProcKind::PidLimits => self.render_limits(self.pid),
             ProcKind::SelfMountInfo | ProcKind::PidMountInfo => {
                 let snapshot = crate::vfs::mount_snapshot();
-                let owned: Vec<(String, &'static str)> = snapshot
+                let owned: Vec<(String, &'static str, bool)> = snapshot
                     .into_iter()
-                    .map(|entry| (entry.point, entry.fs))
+                    .map(|entry| (entry.point, entry.fs, entry.read_only))
                     .collect();
-                let refs: Vec<(&str, &str)> = owned
+                let refs: Vec<(&str, &str, bool)> = owned
                     .iter()
-                    .map(|(point, fs)| (point.as_str(), *fs))
+                    .map(|(point, fs, read_only)| (point.as_str(), *fs, *read_only))
                     .collect();
                 fmt::format_mountinfo(&refs)
             }
             ProcKind::Mounts | ProcKind::SelfMounts => {
                 let snapshot = crate::vfs::mount_snapshot();
-                let owned: Vec<(String, &'static str)> = snapshot
+                let owned: Vec<(String, &'static str, bool)> = snapshot
                     .into_iter()
-                    .map(|entry| (entry.point, entry.fs))
+                    .map(|entry| (entry.point, entry.fs, entry.read_only))
                     .collect();
-                let refs: Vec<(&str, &str)> = owned
+                let refs: Vec<(&str, &str, bool)> = owned
                     .iter()
-                    .map(|(point, fs)| (point.as_str(), *fs))
+                    .map(|(point, fs, read_only)| (point.as_str(), *fs, *read_only))
                     .collect();
                 fmt::format_mounts(&refs)
             }
@@ -1109,6 +1117,14 @@ impl VfsNode for ProcFile {
 
     fn is_directory(&self) -> bool {
         false
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn fs_magic(&self) -> Option<i64> {
+        Some(0x9fa0)
     }
 
     fn fs_ino(&self) -> u64 {

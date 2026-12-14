@@ -14,6 +14,7 @@ in-guest verification the project does:
     (new)                        ->  python3 tools/e2e.py selftest
     (new, generic)               ->  python3 tools/e2e.py shell --cmd '...' --expect '...'
     (new, USB input)             ->  python3 tools/e2e.py usb
+    (new, USB storage)           ->  python3 tools/e2e.py usb-storage
     (new, console scroll)        ->  python3 tools/e2e.py scroll
 
 BOOT IDENTITY (why a green run is trustworthy): `elf_sha256` is the hash of the
@@ -74,6 +75,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -95,6 +97,7 @@ import limine  # noqa: E402
 # `usb` mode drives the emulated USB HID devices through it rather than growing a
 # second implementation of the monitor protocol next to `Keyboard`.
 import qemu_shot  # noqa: E402
+import usb_fat32  # noqa: E402
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -141,6 +144,9 @@ MODE_DEFAULTS = {
     # The waits are generous on purpose: this runs under TCG, and a timeout is a
     # verdict, not a retry knob.
     "usb": {"timeout": 180.0, "serial": "serial_usb.log"},
+    # USB mass storage: format a private ext2 system disk on the first boot,
+    # then attach a generated FAT32 MBR image over xHCI and run the ring-3 probe.
+    "usb-storage": {"timeout": 240.0, "serial": "serial_usb_storage.log"},
     # USB RNDIS tethering: boot with no e1000, one emulated usb-net device on
     # xHCI, then prove enumeration/MAC/DHCP/ping/HTTP over the driver's bulk pair.
     "rndis": {"timeout": 240.0, "serial": "serial_rndis.log"},
@@ -176,7 +182,7 @@ MODE_EVIDENCE = {
         r"Self-test complete", r"Running kernel self-test", r"pagh:/>",
     ),
     "local-mirror": (
-        r"ppkg:|LXSELFTEST apt_e2e|hello from apt|LXSELFTEST https_get|Package_Fetcher\(tls\)",
+        r"ppkg:|PPKG_IF_CHECK|LXSELFTEST apt_e2e|hello from apt|LXSELFTEST https_get|Package_Fetcher\(tls\)",
     ),
     "live-update": (
         r"ppkg:|LIVE_APT_UPDATE|LXSELFTEST live_update|Resident_Index_Footprint|net::tls|busybox",
@@ -194,6 +200,10 @@ MODE_EVIDENCE = {
     "usb": (
         r"input: usb:|xhci: HID device on port|usb: \d+ controller|usb: key reports|"
         r"fs: operator chose to format|ext2 mounted at /mnt|pagh:/>",
+    ),
+    "usb-storage": (
+        r"usb-msc:|part: MBR on usb\d+:|usb-storage: mounted|UPROBE|"
+        r"ext2 mounted at /mnt|pagh:/>",
     ),
     "rndis": (
         r"usb-rndis:|net: usb-rndis|net: DHCP lease|eth0  inet|ping: reply|pkg:|pagh:/>",
@@ -1588,6 +1598,7 @@ class Harness:
 
     def boot(self, *, net: bool = True, need_keyboard: bool = False,
              usb_hid: bool = False, rndis: bool = False,
+             usb_storage_disk: pathlib.Path | None = None,
              disk: pathlib.Path | None = None) -> None:
         """Start one headless QEMU instance.
 
@@ -1649,6 +1660,14 @@ class Harness:
             # QEMU user-net: the guest reaches a host-side mirror on 10.0.2.2:8000
             # and, for the live mode, the outside world.
             argv += ["-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
+        if usb_storage_disk is not None:
+            # A real QEMU USB mass-storage block device, attached through the
+            # kernel-owned xHCI controller. The generated image is never backed
+            # by the host's physical block devices or developer disk.img.
+            if not any(token.startswith("qemu-xhci") for token in argv):
+                argv += ["-device", "qemu-xhci,id=xhci"]
+            argv += ["-drive", f"file={usb_storage_disk},format=raw,if=none,id=usbdrive",
+                     "-device", "usb-storage,bus=xhci.0,drive=usbdrive"]
         if a.rtc:
             # Guest-visible wall clock. Needed for the negative TLS clock-gate case:
             # `--rtc base=2020-01-01` boots before the committed certificate's
@@ -1766,6 +1785,56 @@ def mode_selftest(h: Harness) -> tuple[str, int]:
     return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
 
 
+def ppkg_if_check_errors(text: str) -> list[str]:
+    """Validate every observed IfStage boundary and require both operations.
+
+    Match apt.rs's begin/end formats, including repeated stages/operations from
+    the trust-chain cases. A later PASS must never hide an earlier bad boundary.
+    Short individual stages need not advance ticks; each total operation must.
+    """
+    errors: list[str] = []
+    pending: dict[tuple[str, str], int] = {}
+    totals: set[str] = set()
+    pattern = re.compile(
+        r"PPKG_IF_CHECK cmd=(update|install) stage=(\w+) "
+        r"boundary=(begin|end) if=(true|false) ticks=(\d+)"
+        r"(?: ticks_advanced=(true|false) status=(\w+))?")
+    for line in text.splitlines():
+        if "PPKG_IF_CHECK" not in line:
+            continue
+        marker = line[line.index("PPKG_IF_CHECK"):].strip()
+        match = pattern.fullmatch(marker)
+        if match is None:
+            errors.append(f"malformed marker: {marker}")
+            continue
+        cmd, stage, boundary, enabled, ticks, advanced, status = match.groups()
+        key = (cmd, stage)
+        if enabled != "true":
+            errors.append(f"IF disabled: {marker}")
+        if boundary == "begin":
+            if advanced is not None or status is not None:
+                errors.append(f"unexpected end fields on begin: {marker}")
+            pending[key] = pending.get(key, 0) + 1
+            continue
+        if status != "PASS" or advanced is None:
+            errors.append(f"end requires status=PASS and ticks_advanced: {marker}")
+        if pending.get(key, 0) == 0:
+            errors.append(f"end without begin: {marker}")
+        else:
+            pending[key] -= 1
+        if stage == f"{cmd}_total":
+            totals.add(cmd)
+            if advanced != "true":
+                errors.append(f"total requires ticks_advanced=true: {marker}")
+    for (cmd, stage), count in pending.items():
+        if count:
+            errors.append(f"cmd={cmd} stage={stage}: {count} begin marker(s) without end")
+    for cmd in ("update", "install"):
+        if cmd not in totals:
+            errors.append(f"missing cmd={cmd} stage={cmd}_total boundary=end")
+    return errors
+
+
 def mode_local_mirror(h: Harness) -> tuple[str, int]:
     """Deterministic local-mirror apt E2E (port of e2e_local_mirror.ps1)."""
     a = h.a
@@ -1815,6 +1884,10 @@ def mode_local_mirror(h: Harness) -> tuple[str, int]:
     ok &= h.check("installed static binary ran ('hello from apt')", "hello from apt" in text)
     ok &= h.check("no FAIL marker on serial",
                   not re.search(r"LXSELFTEST apt_e2e FAIL", text))
+    if_errors = ppkg_if_check_errors(text)
+    ok &= h.check("ppkg update/install IF boundaries and total tick progress",
+                  not if_errors, "; ".join(if_errors) if if_errors else
+                  "both totals ended; all stages if=true status=PASS; total ticks advanced")
     for extra in h.extra_evidence:
         found_extra = re.search(extra, text)
         h.check(f"extra marker /{extra}/ (best effort)", bool(found_extra),
@@ -5423,6 +5496,188 @@ def mode_netperms(h: "Harness") -> tuple[str, int]:
     return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
 
 
+# ── USB mass storage: generated FAT32 + real ring-3 read-only probe ─────────
+
+
+def _usb_probe_binary(out_dir: pathlib.Path) -> pathlib.Path:
+    """Build ``usb_probe.c`` into a private temporary ELF.
+
+    The probe is deliberately compiled for the guest as a freestanding static
+    x86_64 ELF. It is not copied to ``.cache``: a storage run must be isolated
+    from a previous probe or a user disk image, just like the generated USB
+    medium itself.
+    """
+    host_is_x86_64 = os.uname().machine in ("x86_64", "amd64")
+    compiler = ((shutil.which("gcc") or shutil.which("clang")) if host_is_x86_64
+                else (shutil.which("clang") or shutil.which("gcc")))
+    if not compiler:
+        raise SetupError("usb-storage: gcc or clang is required to build tools/usb_probe.c")
+    src = TOOLS / "usb_probe.c"
+    if not src.is_file():
+        raise SetupError(f"usb-storage: probe source missing: {src}")
+    out = out_dir / "usb_probe"
+    command = [compiler]
+    if "clang" in pathlib.Path(compiler).name.lower():
+        # Some hosts run the harness on ARM (including Android/Termux) but use
+        # the probe inside the x86_64 guest. This code has no libc dependency,
+        # so Clang+LLD can cross-link it without a sysroot.
+        command += ["--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld"]
+    elif not host_is_x86_64:
+        raise SetupError("usb-storage: gcc must target x86_64; use clang for cross-compilation")
+    run_checked(
+        command + ["-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
+                   "-fno-pie", "-no-pie", "-Os", "-o", out, src,
+                   "-Wl,-e,_start", "-Wl,--build-id=none"],
+        "USB storage probe build", timeout=120,
+    )
+    if not out.is_file():
+        raise SetupError("usb-storage: probe build produced no ELF")
+    elf = out.read_bytes()
+    if elf[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", elf, 18)[0] != 62:
+        raise SetupError("usb-storage: built probe is not an x86_64 ELF")
+    return out
+
+
+def _usb_storage_prepare_system_disk(h: "Harness", image: pathlib.Path,
+                                     probe: pathlib.Path) -> None:
+    """Create a private blank system disk, let Pagh format it, then inject probe."""
+    if not shutil.which("debugfs"):
+        raise SetupError("usb-storage: debugfs is required to inject the guest probe")
+    image.parent.mkdir(parents=True, exist_ok=True)
+    with image.open("wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    log("usb-storage: first boot formats a private 64 MiB system ext2 image")
+    h.boot(need_keyboard=True, disk=image, net=False)
+    assert h.guest is not None and h.kb is not None
+    if not wait_for_shell(h.guest, h.kb, h.a, h.a.boot_timeout):
+        raise HarnessError("usb-storage: shell never appeared during system-disk format; "
+                           f"serial tail:\n{tail(h.guest.serial())}")
+    if wait_for(h.guest, [r"ext2 mounted at /mnt"], 90.0,
+                label="system ext2 mount") is None:
+        raise HarnessError("usb-storage: private system ext2 did not mount; serial tail:\n"
+                           + tail(h.guest.serial()))
+    h.verify_boot()
+    time.sleep(1.0)
+    h.guest.stop()
+    h.guest = None
+    h.kb.close()
+    h.kb = None
+    _debugfs_inject_exec(image, probe, "usb_probe")
+    log(f"usb-storage: injected private probe as /usb_probe into {image}")
+
+
+def mode_usb_storage(h: "Harness") -> tuple[str, int]:
+    """Exercise USB BOT/SCSI discovery and a real read-only FAT32 mount.
+
+    The system ext2 volume and the USB image are independent temporary files.
+    The second one is generated by ``usb_fat32.py`` and attached through QEMU's
+    ``usb-storage`` device on xHCI. The guest-side probe makes the actual
+    ``/dev/uevent`` read, ``mount(vfat, MS_RDONLY)``, file read, ``statfs``,
+    write rejection and ``umount`` syscalls; the host only prepares/injects the
+    probe and compares the image hash around QEMU teardown.
+    """
+    a = h.a
+    with tempfile.TemporaryDirectory(prefix="pagh-usb-storage-") as temp_name:
+        temp = pathlib.Path(temp_name)
+        system_disk = temp / "system-ext2.img"
+        usb_image = temp / "usb-fat32-mbr.img"
+        probe = _usb_probe_binary(temp)
+        image_info = usb_fat32.create_usb_fat32_image(usb_image)
+        before_sha = sha256_file(usb_image)
+        h.metrics["USB image"] = f"temporary FAT32 MBR ({image_info['volume_bytes']} bytes)"
+        h.metrics["USB image sha256 before"] = before_sha
+
+        try:
+            _usb_storage_prepare_system_disk(h, system_disk, probe)
+            h.boot(need_keyboard=True, disk=system_disk, net=False,
+                   usb_storage_disk=usb_image)
+            assert h.guest is not None and h.kb is not None
+            guest, kb = h.guest, h.kb
+            if not wait_for_shell(guest, kb, a, a.boot_timeout):
+                raise HarnessError("usb-storage: shell never appeared with USB image; "
+                                   f"serial tail:\n{tail(guest.serial())}")
+
+            if wait_for(guest, [r"usb-msc: dev=usb0 "], h.timeout,
+                        label="USB mass-storage enumeration") is None:
+                raise HarnessError("usb-storage: no usb-msc enumeration marker; serial tail:\n"
+                                   + tail(guest.serial()))
+            if wait_for(guest, [r"part: MBR on usb0: 1 partition\(s\)"], h.timeout,
+                        label="USB MBR partition") is None:
+                raise HarnessError("usb-storage: usb0 MBR partition was not registered; "
+                                   f"serial tail:\n{tail(guest.serial())}")
+
+            command = ("lxrun /mnt/usb_probe ro-fat usb0p1 /usb0p1 "
+                       "/usb0p1/E2E.TXT PAGH_USB_STORAGE_READ_ONLY_E2E")
+            log(f"usb-storage: typing real probe: {command}")
+            kb.text(command)
+            kb.key("ret")
+            pass_marker = r"UPROBE ro-fat result=pass\r?$"
+            fail_marker = r"UPROBE ro-fat result=fail\r?$"
+            result = wait_for(guest, ["(?m)" + fail_marker, "(?m)" + pass_marker],
+                              h.timeout, label="USB FAT32 read-only probe")
+            if result is None:
+                raise HarnessError("usb-storage: probe did not pass; serial tail:\n"
+                                   + tail(guest.serial()))
+            if result == "(?m)" + fail_marker:
+                raise HarnessError("usb-storage: probe reported result=fail; serial tail:\n"
+                                   + tail(guest.serial()))
+            time.sleep(a.settle)
+            text = guest.serial()
+            ok = h.check(
+                "QEMU command line carries xHCI USB mass storage",
+                any(token.startswith("qemu-xhci") for token in guest.argv)
+                and any(token.startswith("usb-storage,") for token in guest.argv),
+                "-device qemu-xhci + -device usb-storage")
+            ok &= h.check("USB BOT/SCSI enumeration registered usb0",
+                          bool(re.search(r"usb-msc: dev=usb0 ", text)),
+                          regex_first(r"usb-msc:[^\r\n]*", text) or "not found")
+            ok &= h.check("MBR registered usb0p1", "part: MBR on usb0: 1 partition(s)" in text,
+                          regex_first(r"part: MBR on usb0[^\r\n]*", text) or "not found")
+            ok &= h.check("/dev/uevent reported a FAT32 ADD record",
+                          bool(re.search(r"UPROBE uevent add dev=usb0p1 fs=6 read_only=1\b", text)),
+                          regex_first(r"UPROBE uevent add[^\r\n]*", text) or "not found")
+            ok &= h.check("mount(vfat, MS_RDONLY) succeeded",
+                          "UPROBE ro-fat mount rc=0" in text,
+                          regex_first(r"UPROBE ro-fat mount[^\r\n]*", text) or "not found")
+            expected_len = int(image_info["payload_bytes"])
+            read_line = regex_first(r"UPROBE ro-fat read rc=-?\d+ match=(?:yes|no)", text)
+            ok &= h.check("known FAT32 test file was read and compared",
+                          bool(re.search(rf"UPROBE ro-fat read rc={expected_len} match=yes", text)),
+                          read_line or "not found")
+            ok &= h.check("statfs returned FAT32 magic 0x4d44",
+                          bool(re.search(r"UPROBE ro-fat statfs rc=0 type=19780 hex=0x0*4d44", text)),
+                          regex_first(r"UPROBE ro-fat statfs[^\r\n]*", text) or "not found")
+            ok &= h.check("statfs reported ST_RDONLY",
+                          bool(re.search(r"UPROBE ro-fat statfs rc=0[^\r\n]* read_only=1\b", text)),
+                          regex_first(r"UPROBE ro-fat statfs[^\r\n]*", text) or "not found")
+            ok &= h.check("write attempt was rejected with EROFS=30",
+                          bool(re.search(r"UPROBE ro-fat (?:write open=-30|write open=-?\d+ write=-30)", text)),
+                          regex_first(r"UPROBE ro-fat write[^\r\n]*", text) or "not found")
+            ok &= h.check("read-only USB volume unmounted cleanly",
+                          "UPROBE ro-fat umount rc=0" in text,
+                          regex_first(r"UPROBE ro-fat umount[^\r\n]*", text) or "not found")
+            ok &= h.check("probe completed without an internal failure marker",
+                          "UPROBE ro-fat result=fail" not in text,
+                          "no UPROBE failure line")
+            crashes = re.findall(r"PANIC|\[EXC [^\]]+\]|DOUBLE FREE|PAGE FAULT", text)
+            ok &= h.check("no panic/exception during USB storage run", not crashes,
+                          crashes[0] if crashes else "none")
+            h.metrics["probe"] = "ro-fat /dev/uevent + mount + read + statfs + EROFS + umount"
+        finally:
+            # Hash only after QEMU has stopped. A RO mount must leave the
+            # generated FAT32 medium byte-identical, even if the probe failed.
+            if h.guest is not None:
+                h.guest.stop()
+            after_sha = sha256_file(usb_image)
+            h.metrics["USB image sha256 after"] = after_sha
+            image_unchanged = h.check("USB image unchanged across QEMU", after_sha == before_sha,
+                                      f"before={before_sha} after={after_sha}")
+        # Keep exceptions from setup/probing intact; only a completed probe can
+        # reach this verdict, and its result includes the post-stop image hash.
+        ok &= image_unchanged
+        return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
+
+
 MODES = {
     "selftest": mode_selftest,
     "local-mirror": mode_local_mirror,
@@ -5439,6 +5694,7 @@ MODES = {
     "termwindow": mode_termwindow,
     "groups": mode_groups,
     "netperms": mode_netperms,
+    "usb-storage": mode_usb_storage,
     "smoke": mode_smoke,
     "boot-check": mode_boot_check,
     "restore": mode_restore,
@@ -5686,6 +5942,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "the boot disk menu and the shell through them, and assert "
                         "the driver's HID evidence on serial")
 
+    sub.add_parser(
+        "usb-storage", parents=[common],
+        help="USB BOT/SCSI acceptance: attach a generated FAT32 MBR image and run "
+             "the freestanding ring-3 read-only mount/read/statfs/write/umount probe")
+
     rn = sub.add_parser("rndis", parents=[common],
                         help="USB RNDIS tethering acceptance: boot with no e1000, one "
                              "emulated usb-net, require link/MAC, DHCP, ping and HTTP")
@@ -5759,6 +6020,21 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
         print("\nE2E RESULT: REFUSED (usb mode owns its disk) (exit 2)", flush=True)
         return EXIT_SETUP
+    if mode == "usb-storage" and (
+            args.disk or getattr(args, "nvme", False) or args.reuse_scratch_disk):
+        print("[e2e] usb-storage: --disk/--nvme are not supported: this mode creates "
+              "a private temporary ext2 system image and a separate generated FAT32 "
+              "USB image; it never reads disk.img or a user-supplied block device, "
+              "and does not reuse the normal scratch disk.",
+              file=sys.stderr, flush=True)
+        print("\nE2E RESULT: REFUSED (usb-storage owns temporary images) (exit 2)", flush=True)
+        return EXIT_SETUP
+    if mode == "usb-storage":
+        # This mode's acceptance claim explicitly includes boot identity. A
+        # kernel that predates the staged [BOOTID] marker cannot produce a
+        # trustworthy storage verdict, so do not allow the optional legacy
+        # behaviour used by older modes here.
+        args.require_boot_proof = True
     h = Harness(args, mode)
     verdict, code = "FAIL", EXIT_FAIL
     try:
