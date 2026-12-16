@@ -22,7 +22,8 @@
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
-  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs.
+  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs,
+  `close_range(2)` с `CLOEXEC`/`UNSHARE` (fd-таблица уже частная для потока).
 - **Гибридный IPC:** схемы как capability (`NAME:NUMBER` через namespace), SQE/CQE,
   zero-copy `capture_user` страниц клиента в сервера, пиннинг с отложенным освобождением,
   fmap с разделением кадров.
