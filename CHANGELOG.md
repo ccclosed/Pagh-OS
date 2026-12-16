@@ -4,6 +4,13 @@
 
 ## Unreleased (dev 2.25.0)
 
+* **`close_range(2)` (436).** Закрывает включительный диапазон дескрипторов,
+  пропуская дырки, или выставляет `FD_CLOEXEC` с `CLOSE_RANGE_CLOEXEC`.
+  `UINT_MAX` ограничивается размером таблицы; `CLOSE_RANGE_UNSHARE` принимается,
+  поскольку fd-таблицы уже частные для каждого compat-потока. Неверные границы
+  и неизвестные флаги дают `EINVAL` до изменений. Добавлены host-свойство и
+  `LXSELFTEST close_range`.
+
 * **UTF-8 terminal input.** `/dev/vtinput` and `/dev/vtinputN` retain valid
   pasted UTF-8 as per-session text events for the shell line editor and cooked
   Linux stdin. Invalid byte sequences become U+FFFD. ASCII/control behavior,

@@ -39,6 +39,7 @@ pub fn run() {
     check_open_absent();
     check_out_writable();
     check_fd_table_limit();
+    check_close_range();
     check_arch_prctl_uname_tid();
     check_register_preservation();
     check_oom_rollback();
@@ -2343,6 +2344,93 @@ fn check_fd_table_limit() {
     }
 }
 
+/// `close_range` через диспетчер: границы, дырки, CLOEXEC, UNSHARE и uint-ABI.
+fn check_close_range() {
+    let name = "close_range";
+    fn call(first: u64, last: u64, flags: u64) -> u64 {
+        let mut regs = SavedRegs {
+            rax: 436,
+            rdi: first,
+            rsi: last,
+            rdx: flags,
+            ..SavedRegs::default()
+        };
+        linux_dispatch(&mut regs, 0)
+    }
+
+    let result: Result<(), &'static str> =
+        with_synth_compat(0x40_0000, scheduler::current_pid(), || {
+            for expected in 3..=7 {
+                if io_sys::sys_dup(0) != Ok(expected) {
+                    return Err("could not allocate test descriptors");
+                }
+            }
+            if io_sys::sys_close(4) != Ok(0) {
+                return Err("could not create a hole in the range");
+            }
+            let einval = crate::arch::x86_64::linux::errno::encode_errno(Errno::EINVAL);
+            if call(7, 3, 0) != einval || call(3, 7, 1) != einval {
+                return Err("invalid range/flags did not return EINVAL");
+            }
+            if !compat::with_current_compat(|cs| {
+                (3..=7).all(|fd| fd == 4 || cs.fds.get(fd).is_some())
+            })
+            .unwrap_or(false)
+            {
+                return Err("invalid request changed the fd table");
+            }
+            if call(4, 6, 0) != 0 || call(4, 6, 0) != 0 {
+                return Err("close over holes was not idempotent");
+            }
+            if !compat::with_current_compat(|cs| {
+                cs.fds.get(3).is_some()
+                    && cs.fds.get(7).is_some()
+                    && (4..=6).all(|fd| cs.fds.get(fd).is_none())
+            })
+            .unwrap_or(false)
+            {
+                return Err("close did not respect inclusive range boundaries");
+            }
+            if io_sys::sys_dup(0) != Ok(4) || io_sys::sys_dup(0) != Ok(5) {
+                return Err("closed slots were not reusable");
+            }
+            // Старшие 32 бита аргументов игнорируются, младшие flags = 2|4.
+            if call((1u64 << 32) | 4, u64::MAX, (1u64 << 32) | 6) != 0 {
+                return Err("UNSHARE|CLOEXEC or unsigned-int argument decoding failed");
+            }
+            if !compat::with_current_compat(|cs| {
+                cs.fds.get(3).is_some()
+                    && !cs.fds.is_cloexec(3)
+                    && [4, 5, 7]
+                        .iter()
+                        .all(|&fd| cs.fds.get(fd).is_some() && cs.fds.is_cloexec(fd))
+            })
+            .unwrap_or(false)
+            {
+                return Err("CLOEXEC closed descriptors or marked a descriptor below first");
+            }
+            compat::with_current_compat(|cs| cs.fds.close_cloexec());
+            if !compat::with_current_compat(|cs| {
+                cs.fds.get(3).is_some() && (4..=7).all(|fd| cs.fds.get(fd).is_none())
+            })
+            .unwrap_or(false)
+            {
+                return Err("exec cleanup did not close the marked descriptors");
+            }
+            if call(3, u32::MAX as u64, 2) != 0
+                || call(u32::MAX as u64, u32::MAX as u64, 0) != 0
+                || compat::with_current_compat(|cs| cs.fds.get(3).is_some()).unwrap_or(true)
+            {
+                return Err("UNSHARE or UINT_MAX range failed");
+            }
+            Ok(())
+        });
+    match result {
+        Ok(()) => pass(name),
+        Err(d) => fail(name, d),
+    }
+}
+
 /// 12.6 — `arch_prctl(ARCH_SET_FS)` records `FS.base`; `set_tid_address` returns the
 fn check_arch_prctl_uname_tid() {
     let name = "arch_prctl_uname_tid";
@@ -3663,6 +3751,7 @@ fn check_links() {
     const DIR_LEN: u64 = (4096 - DIR_OFF) as u64;
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
     const S_IFREG: u32 = 0o100000;
     const S_IFLNK: u32 = 0o120000;
 

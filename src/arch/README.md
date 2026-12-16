@@ -34,7 +34,7 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `tty.rs` | Чистая модель управления терминалом (job control): foreground-pgid + `TOSTOP`, вердикт доступа (`SIGTTIN` на фоновое чтение, `SIGTTOU` на фоновую запись при `TOSTOP`), декодирование `int`-аргумента `TIOCSPGRP` (отрицательный → `EINVAL`) и `may_set_foreground` (живая группа / текущая / группа shell; иначе `EPERM`), константы `TIOCGPGRP` 0x540F / `TIOCSPGRP` 0x5410 и `TOSTOP`; `struct winsize` (`Winsize`, `encode/decode_winsize`, `surface_winsize`, `TIOCGWINSZ` 0x5413 / `TIOCSWINSZ` 0x5414, `winsize_changed`) — хост-тестируемая, свойство `tty_job`; состояние (на каждую сессию) — в `drivers/tty.rs` |
 | `cred.rs` | Чистая модель креденшелов: `Creds` (6 id + до 32 дополнительных групп, `GROUPS_CAP`), `Access`, POSIX `may` (owner/group/other; group-класс по `egid` **или любому** supplementary gid; root bypass r/w, execute требует x), `in_group`/`with_groups`/`setgroups` (root-only), `with_real_ids` для `access(2)`, переходы setuid/setgid/setreuid/setregid/setresuid/setresgid, `may_chmod`/`may_chown`, константы gid (tty/disk/wheel/video/input/net) (хост-тестируемая, свойство P56) |
 | `errno.rs` | Модель errno; ядро складывает `Err(e)` в rax как `-errno` (`-4095..=-1`) |
-| `io.rs` | Чистое планирование `read`/`lseek` |
+| `io.rs` | Чистое планирование `read`/`lseek`/`close_range` |
 | `io_sys.rs` | Эффектные обработчики файлового I/O (FdTable, консоль, VFS/ext2) |
 | `mem.rs` | Чистое планирование `brk`/`mmap`/`munmap`, `prot_to_flags` |
 | `mem_sys.rs` | Эффектные memory-syscall'ы: `handle_user_page_fault` (demand paging для anon mmap/brk), VmRegionSet + VMM/PMM |
@@ -58,6 +58,14 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 хост-крейт `host-tests` — они обязаны быть только `core`+`alloc`.
 
 ## Ключевые символы
+
+`close_range(2)` (436) закрывает включительный диапазон fd, пропуская дырки;
+`last = UINT_MAX` ограничивается размером fd-таблицы. `CLOSE_RANGE_CLOEXEC` (4)
+выставляет `FD_CLOEXEC`, `CLOSE_RANGE_UNSHARE` (2) принимается: таблицы fd уже
+частные для каждого `CompatState`, в том числе после clone (`CLONE_FILES` пока
+не разделяет таблицу). Неизвестные флаги и `first > last` дают `EINVAL` до изменений.
+Закрытие использует `sys_close` с его TCP/VT/uevent-эффектами вне compat-лока.
+Проверки: host-свойство `close_range`, boot-проверка `LXSELFTEST close_range`.
 
 - `cpu`: `enable_sse()`, `halt_loop() -> !`, `enable/disable_interrupts()`, `without_interrupts(f)`.
 - `gdt`: `init()`, `Selectors::{kernel_code, kernel_data, user_code, user_data}`, `set_kernel_stack(rsp0)`, `IST_DOUBLE_FAULT=1`, `IST_PAGE_FAULT=2`.
