@@ -609,6 +609,8 @@ pub extern "C" fn linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64) -> 
         process_sys::sys_execve(r, args[0], args[1], args[2])
     } else if nr == sysno::CLONE {
         process_sys::sys_clone(r, args[0], args[1], args[2], args[3], args[4])
+    } else if nr == sysno::FORK {
+        process_sys::sys_fork(r)
     } else if nr == sysno::RT_SIGRETURN {
         // Нужен сохранённый фрейм (per-task слот user-RSP +120), а не шесть
         signal::sys_rt_sigreturn(r)
