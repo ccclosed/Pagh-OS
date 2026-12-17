@@ -1,0 +1,21 @@
+[package]
+name = "pagh-http"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+embedded-tls = { version = "=0.19.0", default-features = false, features = ["alloc"] }
+embedded-io = { version = "=0.7.1", default-features = false, features = ["std"] }
+rand_core = { version = "=0.6.4", default-features = false }
+libc = "0.2"
+rsa = { version = "=0.9.9", default-features = false, features = ["sha2"] }
+p384 = { version = "=0.13.0", default-features = false, features = ["ecdsa", "sha384"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["oid", "force-soft"] }
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+signature = { version = "=2.2.0", default-features = false }
+const-oid = { version = "=0.9.6", default-features = false }

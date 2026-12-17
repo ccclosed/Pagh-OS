@@ -5,6 +5,7 @@
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Errno {
+    EXDEV = 18,
     /// Операция не разрешена.
     EPERM = 1,
     /// Нет такого файла или каталога.

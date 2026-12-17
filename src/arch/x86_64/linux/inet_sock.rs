@@ -349,9 +349,13 @@ pub fn tcp_write(fd: u64, data: &[u8]) -> Result<usize, Errno> {
 
 /// `recv`/`read` на AF_INET TCP fd.
 pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+    tcp_read_flags(fd, dst, false)
+}
+
+pub(super) fn tcp_read_flags(fd: u64, dst: &mut [u8], dontwait: bool) -> Result<usize, Errno> {
     let sock = tcp_sock(fd)?;
     let mut handle = sock.handle.lock().ok_or(Errno::ENOTCONN)?;
-    let nb = sock.nonblocking.load(Ordering::Relaxed);
+    let nb = dontwait || sock.nonblocking.load(Ordering::Relaxed);
     loop {
         // `shutdown(SHUT_RD)` закрывает приём: `recv` отвечает `0`, как после
         if sock.read_shut.load(Ordering::Relaxed) {
@@ -470,6 +474,14 @@ pub fn udp_sendto_fd(fd: u64, data: &[u8], addr: u64, len: u64) -> Result<usize,
 
 /// `recvfrom` на AF_INET/INET6 UDP fd; возвращает (байты, эндпоинт-источник).
 pub fn udp_recvfrom_fd(fd: u64, dst: &mut [u8]) -> Result<(usize, IpEndpoint), Errno> {
+    udp_recvfrom_fd_flags(fd, dst, false)
+}
+
+pub(super) fn udp_recvfrom_fd_flags(
+    fd: u64,
+    dst: &mut [u8],
+    dontwait: bool,
+) -> Result<(usize, IpEndpoint), Errno> {
     let sock = udp_sock(fd)?;
     // `bind(2)` может заменить хэндл между вызовами; читаем его один раз за
     let handle = sock.handle.load(Ordering::Relaxed);
@@ -481,7 +493,7 @@ pub fn udp_recvfrom_fd(fd: u64, dst: &mut [u8]) -> Result<(usize, IpEndpoint), E
         if let Some((n, ep)) = net::udp_recvfrom(handle, dst) {
             return Ok((n, ep));
         }
-        if sock.nonblocking.load(Ordering::Relaxed) || spins >= deadline_spins {
+        if dontwait || sock.nonblocking.load(Ordering::Relaxed) || spins >= deadline_spins {
             return Err(Errno::EAGAIN);
         }
         crate::task::scheduler::yield_current();

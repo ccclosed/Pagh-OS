@@ -130,6 +130,7 @@ SYSTEM_OVMF_VARS = (
 )
 
 MODE_DEFAULTS = {
+    "ppkg-userspace": {"timeout": 240.0, "serial": "serial_ppkg_userspace.log"},
     "selftest": {"timeout": 300.0, "serial": "serial_selftest.log"},
     "local-mirror": {"timeout": 240.0, "serial": "serial_e2e.log"},
     "live-update": {"timeout": 1200.0, "serial": "serial_live.log"},
@@ -177,6 +178,7 @@ MODE_REQUIRED_FEATURES = {
 # Default evidence filters per mode (the `[WATCHDOG]`/`[DIAG]`/`LXSELFTEST`/`[EXC #N]`
 # marker family AGENTS.md pins the E2E surface to).
 MODE_EVIDENCE = {
+    "ppkg-userspace": (r"ppkg:|Package:|hello from apt|lxrun:|PANIC|\[EXC|pagh:/>",),
     "selftest": (
         r"SELFTEST SUMMARY", r"=== kernel self-test", r"^FAIL", r"^ok\s",
         r"Self-test complete", r"Running kernel self-test", r"pagh:/>",
@@ -786,8 +788,13 @@ def stage_iso_root(elf: pathlib.Path, stage_dir: pathlib.Path, limine_dir: str) 
     shutil.rmtree(stage_dir, ignore_errors=True)
     (stage_dir / "EFI" / "BOOT").mkdir(parents=True)
     shutil.copy2(elf, stage_dir / "pagh.elf")
+    # Use the same ordinary userspace tool as normal boot media. Test signing
+    # keys are never enabled by this staging path.
+    subprocess.run([sys.executable, str(ROOT / "tools/build-ppkg.py")], check=True)
+    shutil.copy2(ROOT / "rust-apps/out/ppkg", stage_dir / "ppkg")
     shutil.copy2(loader, stage_dir / "EFI" / "BOOT" / "BOOTX64.EFI")
     conf = (ROOT / "boot" / "limine.conf").read_text(encoding="utf-8")
+    conf += "\n    module_path: boot():/ppkg\n"
     (stage_dir / "limine.conf").write_text(conf, encoding="utf-8")
     (stage_dir / "EFI" / "BOOT" / "limine.conf").write_text(conf, encoding="utf-8")
     log(f"staged {rel(stage_dir)}/pagh.elf ({elf.stat().st_size} bytes) "
@@ -5690,7 +5697,169 @@ def mode_usb_storage(h: "Harness") -> tuple[str, int]:
         return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
 
 
+def _ppkg_command_result(output: str, marker: str) -> bool | None:
+    """Return a verdict only after a fresh prompt, never the echoed input line."""
+    prompt = r"(?:\r?\n)" + re.escape(SHELL_PROMPT) + r"[ \t]*(?:$|\r?\n)"
+    if re.search(prompt, output) is None:
+        return None
+    return re.search(marker, output) is not None
+
+
+def _ppkg_probe_repository(directory: pathlib.Path, udp_port: int) -> pathlib.Path:
+    """Add an ABI probe to a private, explicitly test-key-signed repository."""
+    import mini_repo
+    directory.mkdir(parents=True, exist_ok=True)
+    compiler = shutil.which("gcc") or shutil.which("clang")
+    if not compiler:
+        raise SetupError("ppkg-userspace: gcc or clang is required for the ring-3 probe")
+    executable = directory / "ppkg-probe"
+    run_checked([compiler, "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
+                 f"-DPPKG_UDP_PORT={udp_port}",
+                 "-fno-pie", "-no-pie", "-Os", "-o", str(executable),
+                 str(TOOLS / "ppkg_probe.c"), "-Wl,-e,_start", "-Wl,--build-id=none"],
+                "ppkg filesystem probe build", timeout=120)
+    repository = directory / "mirror"
+    shutil.copytree(MINI_REPO, repository)
+    control = mini_repo.make_tar_gz([{"name": "control", "data":
+        b"Package: ppkg-probe\nVersion: 1.0\nArchitecture: amd64\n"}])
+    payload = mini_repo.make_tar_gz([{"name": "usr/bin/ppkg-probe", "mode": 0o755,
+                                        "data": executable.read_bytes()}])
+    deb = mini_repo.build_deb(control, payload)
+    pool = repository / "pool/main/p/ppkg-probe"
+    pool.mkdir(parents=True)
+    (pool / "ppkg-probe_1.0_amd64.deb").write_bytes(deb)
+    suite = repository / "dists/stable"
+    index = suite / "main/binary-amd64/Packages"
+    packages = index.read_bytes() + mini_repo.stanza("ppkg-probe", "stable", deb, "1.0", "filesystem ABI probe")
+    compressed = mini_repo.gzip_bytes(packages)
+    index.write_bytes(packages)
+    index.with_name("Packages.gz").write_bytes(compressed)
+    release = mini_repo.suite_release("stable", packages, compressed)
+    (suite / "Release").write_bytes(release)
+    mini_repo.sign_release(str(suite), release, "test")
+    return repository
+
+
+def mode_ppkg_userspace(h: Harness) -> tuple[str, int]:
+    """Exercise actual ring-3 ppkg with the ordinary kernel.
+
+    This mode explicitly stages the separate test-key executable into a private
+    boot tree and a fresh temporary system disk. Ordinary staging always keeps
+    the production executable. BOOTID proves which kernel ran.
+    """
+    live = h.a.live
+    if h.features:
+        raise SetupError("ppkg-userspace requires the ordinary kernel without reference features")
+    server = worker = udp_server = udp_worker = None
+    binary = ROOT / "rust-apps/out/ppkg"
+    try:
+        if not live:
+            import socketserver
+            class Echo(socketserver.BaseRequestHandler):
+                def handle(self):
+                    payload, sock = self.request
+                    sock.sendto(payload, self.client_address)
+            udp_server = socketserver.ThreadingUDPServer(("127.0.0.1", 0), Echo)
+            run_checked([sys.executable, str(TOOLS / "build-ppkg.py"), "--test-repo"], "test ppkg build", timeout=1800)
+            binary = ROOT / "rust-apps/out/ppkg-test"
+            shutil.copy2(binary, h.stage_dir / "ppkg")
+            repository = _ppkg_probe_repository(h.run_dir, udp_server.server_address[1])
+            udp_worker = threading.Thread(target=udp_server.serve_forever, daemon=True)
+            udp_worker.start()
+            handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(repository))
+            server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), handler)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+        h.run_dir.mkdir(parents=True, exist_ok=True)
+        disk = h.run_dir / "ppkg-system.img"
+        prepare_usb_menu_disk(disk)
+        h.boot(need_keyboard=True, disk=disk)
+        assert h.guest is not None and h.kb is not None
+        if wait_for(h.guest, [r"part: MBR on virtio-blk0: 2 partition\(s\)"],
+                    h.a.boot_timeout, label="private ppkg disk menu") is None:
+            raise HarnessError("userspace ppkg: private disk did not reach the format menu")
+        time.sleep(3.0)  # allow the first framebuffer menu to finish before typing
+        h.kb.key("f")
+        time.sleep(1.2)
+        h.kb.text("virtio-blk0p1")
+        h.kb.key("ret")
+        if wait_for(h.guest, [r"ext2 mounted at /mnt"], h.a.boot_timeout,
+                    label="private ppkg disk formatted") is None:
+            raise HarnessError("userspace ppkg: private partition was not formatted")
+        if not wait_for_shell(h.guest, h.kb, h.a, h.a.boot_timeout):
+            raise HarnessError("userspace ppkg: shell did not start")
+
+        def command(text: str, marker: str) -> bool:
+            log(f"type: {text}")
+            h.kb.text(text)
+            # The first prompt may still arrive while keyboard input is queued.
+            # Start after typing, and require a fresh prompt line after Enter;
+            # a prompt prefixed to the echoed command is not completion.
+            offset = len(h.guest.serial())
+            h.kb.key("ret")
+            deadline = time.monotonic() + h.timeout
+            while time.monotonic() < deadline:
+                output = h.guest.serial()[offset:]
+                found = _ppkg_command_result(output, marker)
+                if found is not None:
+                    return h.check(text, found, marker if found else tail(output, 15))
+                fatal = r"PANIC|PPROBE FAIL|ppkg: .*failed|ppkg: .*error"
+                if text != "selftest":
+                    fatal += r"|\[EXC"
+                if re.search(fatal, output):
+                    break
+                time.sleep(0.5)
+            return h.check(text, False, tail(h.guest.serial()[offset:], 15))
+
+        if live:
+            ok = command("ppkg update", r"ppkg: done - \d+ packages available")
+            matched = re.search(r"ppkg: done - (\d+) packages available", h.guest.serial())
+            ok &= h.check("full signed Debian index over userspace HTTPS",
+                          matched is not None and int(matched.group(1)) >= 50000,
+                          matched.group(0) if matched else "index did not finish")
+            if ok:
+                ok &= command("ppkg show busybox-static", r"Package: busybox-static")
+                ok &= command("ppkg install --progress=plain busybox-static", r"ppkg: installed busybox-static")
+            if ok:
+                ok &= command("lxrun /mnt/usr/bin/busybox echo ppkg-userspace-live-ok",
+                              r"(?m)^ppkg-userspace-live-ok\r?$")
+        else:
+            assert server is not None
+            ok = command(f"ppkg setmirror http://10.0.2.2:{server.server_port} /", r"ppkg: mirror set to")
+            if ok:
+                ok &= command("ppkg update", r"ppkg: done - \d+ packages available")
+            if ok:
+                ok &= command("ppkg show hello-pagh", r"Package: hello-pagh")
+                ok &= command("ppkg install --progress=plain hello-pagh links-pagh ppkg-probe", r"ppkg: installed ppkg-probe")
+            if ok:
+                ok &= command("lxrun /mnt/usr/bin/hello-pagh", r"hello from apt")
+                ok &= command("lxrun /mnt/usr/bin/ppkg-probe", r"PPROBE PASS dirfd nofollow hardlink stat mode fsync ownership")
+                ok &= h.check("UDP recvmsg scatter/truncation/address bounds/nonblocking",
+                              "PPROBE UDP recvmsg scatter truncation sender-bound dontwait PASS" in h.guest.serial())
+        crashes = re.findall(r"PANIC|\[EXC|DOUBLE FREE", h.guest.serial())
+        ok &= h.check("no kernel/user exception during package operations", not crashes, str(crashes))
+        if h.a.kernel_selftest:
+            ok &= command("selftest", r"SELFTEST SUMMARY: \d+ routines, 0 failed checks, \d+ skipped")
+        h.metrics["ppkg binary sha256"] = sha256_file(binary)
+        h.metrics["package engine"] = "ring 3; ordinary kernel; separate commands"
+        h.metrics["repository"] = "Debian HTTPS; production keyring" if live else "signed test mini-repo"
+        return ("PASS" if ok else "FAIL"), (EXIT_PASS if ok else EXIT_FAIL)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if worker is not None:
+            worker.join(timeout=5)
+        if udp_server is not None:
+            if udp_worker is not None:
+                udp_server.shutdown()
+            udp_server.server_close()
+        if udp_worker is not None:
+            udp_worker.join(timeout=5)
+
+
 MODES = {
+    "ppkg-userspace": mode_ppkg_userspace,
     "selftest": mode_selftest,
     "local-mirror": mode_local_mirror,
     "live-update": mode_live_update,
@@ -5797,6 +5966,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="e2e.py", parents=[common], description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="mode", required=True)
+    ppkg = sub.add_parser("ppkg-userspace", parents=[common],
+                   help="real ring-3 ppkg update/show/install against the signed local repository")
+    ppkg.add_argument("--live", action="store_true",
+                      help="production ppkg and full Debian HTTPS index + busybox-static install/run")
+    ppkg.add_argument("--kernel-selftest", action="store_true",
+                      help="run the in-guest kernel selftest after the package operations")
 
     sel = sub.add_parser("selftest", parents=[common],
                          help="boot the default kernel, run the in-guest `selftest` shell "
@@ -6032,16 +6207,15 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
         print("\nE2E RESULT: REFUSED (usb mode owns its disk) (exit 2)", flush=True)
         return EXIT_SETUP
-    if mode == "usb-storage" and (
+    if mode in ("usb-storage", "ppkg-userspace") and (
             args.disk or getattr(args, "nvme", False) or args.reuse_scratch_disk):
-        print("[e2e] usb-storage: --disk/--nvme are not supported: this mode creates "
-              "a private temporary ext2 system image and a separate generated FAT32 "
-              "USB image; it never reads disk.img or a user-supplied block device, "
+        print(f"[e2e] {mode}: --disk/--nvme are not supported: this mode creates "
+              "private temporary disk images; it never reads disk.img or a user-supplied block device, "
               "and does not reuse the normal scratch disk.",
               file=sys.stderr, flush=True)
-        print("\nE2E RESULT: REFUSED (usb-storage owns temporary images) (exit 2)", flush=True)
+        print(f"\nE2E RESULT: REFUSED ({mode} owns temporary images) (exit 2)", flush=True)
         return EXIT_SETUP
-    if mode == "usb-storage":
+    if mode in ("usb-storage", "ppkg-userspace"):
         # This mode's acceptance claim explicitly includes boot identity. A
         # kernel that predates the staged [BOOTID] marker cannot produce a
         # trustworthy storage verdict, so do not allow the optional legacy

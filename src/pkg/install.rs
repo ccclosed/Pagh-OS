@@ -418,6 +418,16 @@ where
     for (member, entry) in entries.iter().enumerate() {
         // Long paths arrive through the GNU `'L'` header or the ustar `prefix`
         let raw = entry.plan_path();
+        // Debian archives commonly include a metadata-only `./` directory.
+        // It creates no entry and must not be confused with a path escaping the
+        // root. Only dots/separators qualify; `..` remains unsafe below.
+        if entry.plan_kind() == TarType::Directory
+            && !raw.is_empty()
+            && raw.split('/').all(|part| part.is_empty() || part == ".")
+        {
+            plan.skipped_other += 1;
+            continue;
+        }
         let path = match normalize_entry_path(&raw) {
             NormPath::Keep(p) => p,
             NormPath::SkipUnsafe => {

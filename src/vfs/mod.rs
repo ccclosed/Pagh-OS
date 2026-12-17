@@ -64,6 +64,11 @@ pub struct FsStat {
 pub trait VfsNode: Send + Sync {
     fn name(&self) -> &str;
     fn is_directory(&self) -> bool;
+    /// Identity of the owning filesystem instance for hard-link boundaries.
+    /// Zero means this node does not support cross-node hard links.
+    fn fs_identity(&self) -> u64 {
+        0
+    }
     /// Является ли файловая система этого узла read-only.
     fn is_read_only(&self) -> bool {
         false
@@ -417,6 +422,9 @@ struct MountNode {
 }
 
 impl VfsNode for MountNode {
+    fn fs_identity(&self) -> u64 {
+        self.inner.fs_identity()
+    }
     fn name(&self) -> &str {
         &self.name
     }

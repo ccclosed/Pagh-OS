@@ -50,13 +50,17 @@ def build(profile: str, features: str) -> pathlib.Path:
 
 
 def stage(elf: pathlib.Path, limine_dir: str | None) -> pathlib.Path:
+    subprocess.run([sys.executable, str(ROOT / "tools/build-ppkg.py")], check=True)
+    ppkg = ROOT / "rust-apps/out/ppkg"
     loader = limine.ensure(ROOT, pathlib.Path(limine_dir) if limine_dir else None)
     dest = ROOT / "iso_root"
     shutil.rmtree(dest, ignore_errors=True)
     (dest / "EFI" / "BOOT").mkdir(parents=True)
     shutil.copy2(elf, dest / "pagh.elf")
+    shutil.copy2(ppkg, dest / "ppkg")
     shutil.copy2(loader, dest / "EFI" / "BOOT" / "BOOTX64.EFI")
     conf = (ROOT / "boot" / "limine.conf").read_text(encoding="utf-8")
+    conf += "\n    module_path: boot():/ppkg\n"
     (dest / "limine.conf").write_text(conf, encoding="utf-8")
     (dest / "EFI" / "BOOT" / "limine.conf").write_text(conf, encoding="utf-8")
     return dest

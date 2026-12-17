@@ -6513,12 +6513,22 @@ mod linux_stop_tests {
         }
     }
 
-    /// Bounded helper: wait a few ticks, note whether the target is parked, then
+    /// Wait for the actual stop state, then resume. A fixed delay races with
+    /// preemption during the delivery path's logging on a busy/TCG guest.
+    /// On timeout still send SIGCONT so a failing test cannot strand the caller.
     fn resumer_entry() {
-        scheduler::sleep_ticks(5);
         let target = RESUMER_TARGET.load(Ordering::Relaxed);
-        if scheduler::is_stopped(target) {
-            RESUMER_SAW_PARKED.store(true, Ordering::Relaxed);
+        let deadline =
+            scheduler::ticks().saturating_add(crate::arch::x86_64::apic::ms_to_ticks(2000));
+        loop {
+            if scheduler::is_stopped(target) {
+                RESUMER_SAW_PARKED.store(true, Ordering::Relaxed);
+                break;
+            }
+            if scheduler::ticks() >= deadline {
+                break;
+            }
+            scheduler::sleep_ticks(1);
         }
         let _ = signal::send_signal(target, SIGCONT);
     }
@@ -12464,7 +12474,7 @@ mod ipc_namespace_tests {
             }
 
             assert_eq_kernel!(
-                scheme::sys_ipc_openat(0, BAD_PATH_BUF, 0, 0),
+                scheme::sys_ipc_openat((-100i64) as u64, BAD_PATH_BUF, 0, 0),
                 Err(crate::arch::x86_64::linux::errno::Errno::ENOENT),
                 "S5d: an unknown prefix falls through to the VFS"
             );

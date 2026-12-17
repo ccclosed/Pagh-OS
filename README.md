@@ -23,6 +23,10 @@
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
   с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs.
+- **Пакетный менеджер в userspace:** `ppkg`, HTTP/TLS, OpenPGP, парсеры и
+  декомпрессоры выполняются в ring 3; обычная сборка ядра их не включает.
+  Конфигурация и проверенный индекс сохраняются между запусками. См.
+  [`docs/ppkg-userspace.md`](docs/ppkg-userspace.md).
 - **Гибридный IPC:** схемы как capability (`NAME:NUMBER` через namespace), SQE/CQE,
   zero-copy `capture_user` страниц клиента в сервера, пиннинг с отложенным освобождением,
   fmap с разделением кадров.
