@@ -78,6 +78,7 @@ serial: yes
     protocol: limine
     kernel_path: boot():/pagh.elf
     module_path: boot():/disk.img
+    module_path: boot():/ppkg
 """
 
 BOOT_MENU = """timeout: 5
@@ -88,11 +89,19 @@ serial: yes
     protocol: limine
     kernel_path: boot():/pagh.elf
     module_path: boot():/disk.img
+    module_path: boot():/ppkg
 """
 
 
 def log(msg: str) -> None:
     print(f"[mkimage] {msg}", flush=True)
+
+
+def ppkg_binary() -> pathlib.Path:
+    binary = ROOT / "rust-apps/out/ppkg"
+    if not binary.is_file():
+        fail("userspace ppkg missing; run python3 tools/build-ppkg.py first")
+    return binary
 
 
 def fail(msg: str) -> "NoReturn":  # type: ignore[name-defined]
@@ -302,6 +311,7 @@ def build_iso_from(dest: str, loader: pathlib.Path, kernel: pathlib.Path,
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         shutil.copy2(kernel, root / "pagh.elf")
+        shutil.copy2(ppkg_binary(), root / "ppkg")
         shutil.copy2(diskimg, root / "disk.img")
         shutil.copy2(bios_cd, root / "limine-bios-cd.bin")
         shutil.copy2(uefi_cd, root / "limine-uefi-cd.bin")
@@ -340,7 +350,8 @@ def run(argv: list[str], what: str) -> None:
 def build_usb(dest: pathlib.Path, kernel: pathlib.Path, diskimg: pathlib.Path,
               loader: pathlib.Path, size_mb: int) -> None:
     """GPT + one FAT32 ESP, sized to hold the loader, the kernel and the disk."""
-    needed = (ESP_OFFSET + kernel.stat().st_size + diskimg.stat().st_size) // (1024 * 1024)
+    ppkg = ppkg_binary()
+    needed = (ESP_OFFSET + kernel.stat().st_size + diskimg.stat().st_size + ppkg.stat().st_size) // (1024 * 1024)
     total_mb = max(size_mb, needed + 16)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with open(dest, "wb") as fh:
@@ -360,6 +371,7 @@ def build_usb(dest: pathlib.Path, kernel: pathlib.Path, diskimg: pathlib.Path,
             (conf, "limine.conf"),
             (conf, "EFI/BOOT/limine.conf"),
             (kernel, "pagh.elf"),
+            (ppkg, "ppkg"),
             (diskimg, "disk.img"),
         ], total_mb)
     log(f"USB image: {dest} ({dest.stat().st_size // (1024 * 1024)} MiB, "

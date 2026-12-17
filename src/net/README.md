@@ -1,5 +1,11 @@
 # `src/net/` — собственный TCP/IP-стек
 
+В обычном ядре остаются сетевые пакеты и TCP/UDP-сокеты. HTTP/TLS, DNS-клиент
+reference-конвейера, X.509, CA-бандл и криптографические верификаторы компилируются
+в ядро только с `kernel_pkg_reference`. Обычный `ppkg` использует musl resolver и
+userspace-сокеты; `crates/pagh-http` подключает чистые HTTP/X.509/TLS-алгоритмы и
+тот же CA-бандл через `#[path]`. Описание kernel-fetch ниже относится к reference.
+
 Полностью своя реализация (без сетевых крейтов): IPv4/IPv6, ARP/NDP, ICMP/ICMPv6, DHCP,
 TCP с window scaling/SACK/Reno, UDP, DNS, HTTP(S). Канал — `e1000` или USB-RNDIS
 (`link.rs`), стек не знает, какой драйвер его обслуживает. Всё изменяемое — в одном

@@ -26,6 +26,7 @@ mod logfile;
 mod memory;
 mod net;
 mod os_identity;
+#[cfg(feature = "kernel_pkg_reference")]
 mod pkg;
 mod provision;
 mod security;

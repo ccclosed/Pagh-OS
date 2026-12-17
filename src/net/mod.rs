@@ -4,22 +4,33 @@
 //! прерываний, так что вложенность локов не может дедлокнуться.
 
 pub mod arp;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod ca_bundle;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod dns;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod hostname;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod http;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod http_fetch;
 pub mod ip;
 pub mod link;
 pub mod netstats;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod progress;
 pub mod tcp;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls_auth;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls_chain;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls_verify;
 pub mod udp;
 pub mod wire;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod x509;
 
 use alloc::string::{String, ToString};
@@ -66,15 +77,20 @@ const RNDIS_FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 21);
 const RNDIS_FALLBACK_GW: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 129);
 
 /// QEMU user-mode networking всегда отвечает DNS на этом адресе, так что это
+#[cfg(feature = "kernel_pkg_reference")]
 const QEMU_DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
 /// Число подсказок `spin_loop` на шаг между шагами насоса DNS (как у `nc_echo`).
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_STEP_SPIN: u32 = 20_000;
 /// Таймаут DNS-разрешения (~700 мс).
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(700);
 /// Интервал ретрансмиссии DNS-запроса: если ответ не пришёл за столько тиков,
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_RESEND_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(100);
 /// Жёсткий верхний предел итераций насоса DNS, независимый от часов.
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_MAX_STEPS: u32 = 20_000;
 /// Таймаут DHCP (~5 с) до применения статического fallback (R13.3).
 const DHCP_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(5_000);
@@ -778,6 +794,7 @@ pub fn ip6_gateway() -> Option<Ipv6Addr> {
 }
 
 /// Первый пригодный DNS-сервер или `None`, пока адрес не настроен.
+#[cfg(feature = "kernel_pkg_reference")]
 pub fn dns_server() -> Option<Ipv4Addr> {
     let guard = NET.lock();
     let state = guard.as_ref()?;
@@ -798,6 +815,7 @@ pub fn dns_server() -> Option<Ipv4Addr> {
 
 /// Разрешить `hostname` в [`IpAddr`] через DNS-запрос.
 /// locked steps: AAAA первым, когда у интерфейса есть IPv6-адрес, затем A;
+#[cfg(feature = "kernel_pkg_reference")]
 pub fn resolve(hostname: &str) -> Option<IpAddr> {
     // Сначала литералы (v4 dotted-quad или любая текстовая форма v6).
     if hostname.contains(':') {
@@ -821,6 +839,7 @@ pub fn resolve(hostname: &str) -> Option<IpAddr> {
 }
 
 /// Один DNS-обмен `qtype` на временном сокете; возвращает первый подходящий адрес.
+#[cfg(feature = "kernel_pkg_reference")]
 fn dns_query_once(server: Ipv4Addr, hostname: &str, qtype: u16) -> Option<IpAddr> {
     // Случайный transaction id: id, выведенный из тика, предсказуем и
     let id: u16 = random_u32() as u16;

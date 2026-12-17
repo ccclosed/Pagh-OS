@@ -61,6 +61,10 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 - `VfsNode::is_symlink()` / `read_link() -> Option<String>` — понятие ссылки в трейте
   (дефолты `false`/`None`; переопределён у `/proc/self/exe` и ext2-симлинков).
   `MountNode` форвардит оба метода.
+- `VfsNode::fs_identity()` — внутренний идентификатор экземпляра ФС для границы
+  hardlink: ext2-узлы одного mount имеют одно значение, `MountNode` его форвардит.
+  Дефолт `0` означает отсутствие поддержки ссылок; syscall отвечает `EXDEV` при
+  разных ФС. Значение не публикуется как адрес в пользовательском `stat`.
 - `VfsNode::{mode, owner, set_mode, set_owner}` — **метаданные**, не политика:
   дефолты `0o755`/`0o644` по `is_directory`, владелец `(0, 0)`, set*-методы →
   `NotSupported`. ext2 читает/пишет `i_mode`, `i_uid`, `i_gid` через журнал;

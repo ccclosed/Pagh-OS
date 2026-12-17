@@ -889,7 +889,68 @@ pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
     }
 }
 
-/// `recvmsg` (47): данные и `SCM_RIGHTS` из AF_UNIX SOCK_STREAM.
+/// Receive from a userspace TCP/UDP socket. In particular, musl's resolver uses
+/// UDP recvmsg, including msg_name, rather than recvfrom.
+fn recvmsg_inet(
+    fd: u64,
+    msg_addr: u64,
+    flags: u64,
+    hdr: &Msghdr,
+    cap: u64,
+    udp: bool,
+) -> Result<u64, Errno> {
+    let dontwait = flags & cmsg::MSG_DONTWAIT as u64 != 0;
+    if !udp {
+        if cap == 0 {
+            write_msghdr_out(msg_addr, 0, 0, 0)?;
+            return Ok(0);
+        }
+        let mut bytes = super::io_sys::try_user_buf(cap)?;
+        let n = super::inet_sock::tcp_read_flags(fd, &mut bytes, dontwait)?;
+        scatter_iovecs(hdr.iov, hdr.iovlen, &bytes[..n])?;
+        write_msghdr_out(msg_addr, 0, 0, 0)?;
+        return Ok(n as u64);
+    }
+    // The UDP table buffers at most 2048 bytes. Read one whole queued datagram
+    // before scattering so a short iovec gets an accurate MSG_TRUNC result.
+    let mut bytes = [0; 2048];
+    let (length, source) = super::inet_sock::udp_recvfrom_fd_flags(fd, &mut bytes, dontwait)?;
+    let n = core::cmp::min(length, cap as usize);
+    scatter_iovecs(hdr.iov, hdr.iovlen, &bytes[..n])?;
+    let mut name = [0u8; 28];
+    name[2..4].copy_from_slice(&source.port.to_be_bytes());
+    let name_length = match source.addr {
+        crate::net::IpAddr::V4(address) => {
+            name[..2].copy_from_slice(&2u16.to_ne_bytes());
+            name[4..8].copy_from_slice(&address.octets());
+            16
+        }
+        crate::net::IpAddr::V6(address) => {
+            name[..2].copy_from_slice(&10u16.to_ne_bytes());
+            name[8..24].copy_from_slice(&address.octets());
+            28
+        }
+    };
+    let out_name_length = if hdr.name == 0 {
+        0
+    } else {
+        let copied = core::cmp::min(name_length, hdr.namelen as usize);
+        if copied != 0 {
+            super::io_sys::copy_out_pub(hdr.name, &name[..copied])?;
+        }
+        name_length as u32
+    };
+    const MSG_TRUNC: u32 = 0x20;
+    write_msghdr_out(
+        msg_addr,
+        out_name_length,
+        0,
+        if n < length { MSG_TRUNC } else { 0 },
+    )?;
+    Ok(n as u64)
+}
+
+/// `recvmsg` (47): socket data, and `SCM_RIGHTS` for AF_UNIX SOCK_STREAM.
 pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !RECVMSG_FLAGS != 0 {
         return Err(Errno::EINVAL);
@@ -902,6 +963,15 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::EMSGSIZE);
     }
     let cap = recv_capacity(hdr.iov, hdr.iovlen)?;
+    let internet = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+        Some(OpenObject::InetUdp(_)) => Some(true),
+        Some(OpenObject::InetTcp(_)) => Some(false),
+        _ => None,
+    })
+    .flatten();
+    if let Some(udp) = internet {
+        return recvmsg_inet(fd, msg_addr, flags, &hdr, cap, udp);
+    }
     let rx = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Socket { rx, .. }) => Ok(Arc::clone(rx)),

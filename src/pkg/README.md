@@ -1,5 +1,16 @@
 # `src/pkg/` — apt-style пакетный менеджер
 
+Обычный `ppkg` исполняется в userspace (`rust-apps/ppkg`). Чистые файлы этой
+папки подключаются через `#[path]` в `crates/pagh-pkg-core` и host-tests.
+Ядро компилирует `src/pkg/mod.rs` только с явной фичей `kernel_pkg_reference`,
+которую включают исторические `lx_*`-харнессы. Описанный ниже kernel-фронтенд
+остаётся reference-реализацией; shell всегда запускает `/mnt/usr/bin/ppkg`.
+Состояние нового менеджера, доставка и проверочные команды описаны в
+[`docs/ppkg-userspace.md`](../../docs/ppkg-userspace.md).
+Служебная tar-запись корневого каталога (`./`, только `Directory`) игнорируется
+без изменения корня и не считается небезопасным членом. Пустой путь, корневой
+regular file и выход через `..` по-прежнему получают `skipped_unsafe`.
+
 Получение и установка Debian `.deb`-пакетов по HTTP/HTTPS: apt-фронтенд (update/install/show/
 list/setmirror), парсер индекса `Packages`, резолвер зависимостей, парсер `ar`/`.deb`
 с gzip/xz/zstd декомпрессией, tar reader/writer, эффектный ext2-инсталлятор.

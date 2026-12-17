@@ -3664,6 +3664,7 @@ fn check_links() {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const S_IFMT: u32 = 0o170000;
     const S_IFREG: u32 = 0o100000;
+    const S_IFDIR: u32 = 0o040000;
     const S_IFLNK: u32 = 0o120000;
 
     let mnt = match vfs::lookup_path("/mnt") {

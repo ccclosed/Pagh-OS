@@ -42,6 +42,9 @@
 - `fd`: `OpenObject::{Console, Stdin, InetTcp, InetUdp, File, PipeRead/PipeWrite, Eventfd, Socket, UnixListener, UnixSocketUnbound, Epoll, Dir}`,
   `FdTable::{alloc, alloc_with_flags, get, close, dup, dup_min, dup_to, pipe, socketpair, set_cloexec, fdinfo_flags}`,
   `PipeEndpoint` c `PipeReadResult`/`PipeWriteResult`.
+- `OpenObject::Dir` держит `Arc<VfsNode>` самого каталога вместе с путём и снимком
+  детей: `dup`/`fork` сохраняют узел для `*at`-операций установщика. Его одно-компонентные
+  обращения продолжают использовать открытый каталог после замены исходного имени.
 - `fpu`: `FxArea`, `area_for(pid)`, `save_if_user/restore_if_user`.
 - `stack`: auxv-теги `at::*`, `build_initial_stack(...)`, `StackImage`, `arg_gate` (≤256 аргументов, ≤4096 байт).
 

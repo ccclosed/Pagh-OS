@@ -1,0 +1,22 @@
+[package]
+name = "ppkg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+test-repo = ["pagh-pkg-core/test-repo"]
+
+[dependencies]
+pagh-pkg-core = { path = "../../crates/pagh-pkg-core" }
+pagh-http = { path = "../../crates/pagh-http" }
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
