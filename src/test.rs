@@ -96,6 +96,24 @@ macro_rules! assert_eq_kernel {
     };
 }
 
+/// Дождаться возврата стека и адресного пространства тестового потока reaper'ом.
+/// Вызывать после восстановления исходного CR3, чтобы пространство потока
+/// больше не было активно в задаче теста и могло быть освобождено.
+fn wait_for_test_thread_reap(pid: u64) -> bool {
+    use crate::memory::{layout, vmm};
+    use crate::task::scheduler;
+
+    let (_, stack_base, _) = layout::kernel_stack_for_pid(pid);
+    let started = scheduler::ticks();
+    while vmm::virt_to_phys(stack_base).is_some() {
+        if scheduler::ticks().wrapping_sub(started) >= crate::arch::x86_64::apic::TICK_HZ {
+            return false;
+        }
+        scheduler::sleep_ticks(1);
+    }
+    true
+}
+
 mod pmm_tests {
     use crate::memory::pmm;
     pub fn total_frames() {
@@ -12093,6 +12111,7 @@ mod ipc_call_tests {
 /// S5c: блокирующий клиентский путь `submit_and_wait` с сервером-потоком.
 mod ipc_call_block_tests {
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use x86_64::structures::paging::PageTableFlags;
 
@@ -12110,6 +12129,7 @@ mod ipc_call_block_tests {
     const CQE_VA: u64 = 0x4000_4000;
 
     static SERVER_SCHEME: Spinlock<Option<Arc<Scheme>>> = Spinlock::new(None);
+    static SERVER_CAN_EXIT: AtomicBool = AtomicBool::new(false);
 
     fn user_flags() -> PageTableFlags {
         PageTableFlags::PRESENT
@@ -12165,6 +12185,11 @@ mod ipc_call_block_tests {
                         extra: [0, 0],
                     };
                     let _ = scheme::respond(&scheme, &cqe);
+                    // Тест ещё заимствует CR3 сервера: reaper должен увидеть
+                    // выход только после возврата теста в исходное пространство.
+                    while !SERVER_CAN_EXIT.load(Ordering::Acquire) {
+                        scheduler::sleep_ticks(1);
+                    }
                     return;
                 }
                 Err(_) => scheduler::sleep_ticks(1),
@@ -12256,7 +12281,8 @@ mod ipc_call_block_tests {
 
             let window = compat::with_current_compat(|cs| Arc::clone(&cs.ipc_window))
                 .expect("S5c: server window");
-            with_cr3(server_pml4, || {
+            SERVER_CAN_EXIT.store(false, Ordering::Release);
+            let server_pid = with_cr3(server_pml4, || {
                 let server_pid = scheduler::kernel_thread_spawn(server_entry);
                 // Поток-сервер должен видеть то же IPC-окно, что и «процесс
                 // сервера»: capture_user берёт окно из CompatState текущего.
@@ -12298,7 +12324,15 @@ mod ipc_call_block_tests {
                     }
                     Err(_) => assert_kernel!(false, "S5c: submit_and_wait failed"),
                 }
+                server_pid
             });
+            // Ответ CQE ещё не означает завершение потока. Reap под исходным
+            // CR3 возвращает его кадры до замеров PMM в следующей рутине.
+            SERVER_CAN_EXIT.store(true, Ordering::Release);
+            assert_kernel!(
+                super::wait_for_test_thread_reap(server_pid),
+                "S5c: server thread is reaped before the next routine"
+            );
             *SERVER_SCHEME.lock() = None;
             for frame in &client_frames {
                 assert_eq_kernel!(
@@ -12309,13 +12343,16 @@ mod ipc_call_block_tests {
             }
             // fd закрываем: серверная схема и её очередь уходят вместе с ним.
             let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+        } else if server_pml4 != 0 {
+            // Поток не создан: владельцем пространства остаётся тест.
+            vmm::drop_user_space(server_pml4);
         }
 
         compat::remove_compat(CLIENT);
         if client_pml4 != 0 {
             vmm::drop_user_space(client_pml4);
         }
-        // server_pml4 принадлежит Tcb серверного потока: его освободит reaper.
+        // server_pml4 созданного потока уже освобождён reaper'ом.
         compat::remove_compat(me);
         if let Some(previous) = saved {
             compat::install_compat(me, previous);
@@ -12326,6 +12363,7 @@ mod ipc_call_block_tests {
 /// S5d: namespace-префикс и долгоживущий fmap-маппинг схемы.
 mod ipc_namespace_tests {
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use x86_64::structures::paging::PageTableFlags;
 
@@ -12346,6 +12384,7 @@ mod ipc_namespace_tests {
     const SERVER_BUF_VA: u64 = 0x4000_6000;
 
     static SERVER_SCHEME: Spinlock<Option<Arc<Scheme>>> = Spinlock::new(None);
+    static SERVER_CAN_EXIT: AtomicBool = AtomicBool::new(false);
 
     fn user_flags() -> PageTableFlags {
         PageTableFlags::PRESENT
@@ -12506,6 +12545,11 @@ mod ipc_namespace_tests {
                         extra: [SERVER_BUF_VA, 1],
                     };
                     let _ = scheme::respond(&scheme, &cqe);
+                    // Не завершаться, пока тест читает серверный буфер и
+                    // исполняется под тем же заимствованным CR3.
+                    while !SERVER_CAN_EXIT.load(Ordering::Acquire) {
+                        scheduler::sleep_ticks(1);
+                    }
                     return;
                 }
                 Err(_) => scheduler::sleep_ticks(1),
@@ -12608,7 +12652,8 @@ mod ipc_namespace_tests {
             };
             *SERVER_SCHEME.lock() = Some(Arc::clone(&scheme));
 
-            with_cr3(server_pml4, || {
+            SERVER_CAN_EXIT.store(false, Ordering::Release);
+            let server_pid = with_cr3(server_pml4, || {
                 let server_pid = scheduler::kernel_thread_spawn(server_entry);
                 // У сервера собственное окно IPC: захват CQE-слота клиента
                 // мапится в его адресное пространство.
@@ -12682,9 +12727,17 @@ mod ipc_namespace_tests {
                     }
                     Err(_) => assert_kernel!(false, "S5d: mmap_prep call failed"),
                 }
+                server_pid
             });
+            SERVER_CAN_EXIT.store(true, Ordering::Release);
+            assert_kernel!(
+                super::wait_for_test_thread_reap(server_pid),
+                "S5d: server thread is reaped before the next routine"
+            );
             *SERVER_SCHEME.lock() = None;
             let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+        } else if server_pml4 != 0 {
+            vmm::drop_user_space(server_pml4);
         }
 
         if client_pml4 != 0 {
