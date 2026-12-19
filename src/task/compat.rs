@@ -268,7 +268,11 @@ fn notify_parent_sigchld(parent: u64) {
 pub fn finish_compat_exit(pid: u64) {
     // Ребёнок больше не принадлежит консольной сессии: привязка pid → сессия
     crate::drivers::session::unbind(pid);
-    if let Some(state) = remove_compat(pid) {
+    // Один CPU: удаление живого ребёнка и публикация статуса — один переход
+    // без вытеснения. Иначе wait4 между ними вернёт ложный ECHILD, после
+    // которого EXITED_CHILDREN навсегда сохранит не собранный родителем статус.
+    let state = crate::arch::cpu::without_interrupts(|| {
+        let state = remove_compat(pid)?;
         if state.waitable && state.ppid != 0 {
             EXITED_CHILDREN
                 .lock()
@@ -277,6 +281,11 @@ pub fn finish_compat_exit(pid: u64) {
         // Выход ПЕРЕКРЫВАЕТ любой ожидающий отчёт о stop/continue для этого
         // ребёнка: следующий `wait4` родителя должен увидеть выход, а не
         clear_child_state_events(state.ppid, pid);
+        Some(state)
+    });
+    // Уведомление и Drop fd/VM могут делать существенно больше работы:
+    // ни лок реестра, ни дополнительная маскировка IF на них не распространяются.
+    if let Some(state) = state {
         notify_parent_sigchld(state.ppid);
     }
 }

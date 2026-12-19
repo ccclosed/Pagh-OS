@@ -24,6 +24,15 @@ rust /mnt/pagh-rust-hello one two
 
 Programs should remain single-threaded and use ordinary file/stdio/time/allocator APIs. Unsupported Linux syscalls return `ENOSYS` and are logged once per process.
 
+## Отдельный userspace shell: `pagh-sh`
+
+`rust-apps/pagh-sh` — первый этап переноса shell из ядра: один foreground-процесс,
+`PATH`, `std::process::Command::spawn()` + `Child::wait()`, встроенные `cd`/`pwd`/
+`exit`/`help`. Собирается обычным `tools/build-rust-app.sh rust-apps/pagh-sh`;
+запускается вручную через `lxrun`, **не заменяет загрузочную консоль**. Нет PTY,
+job control, истории, completion, пайпов или переноса встроенных утилит ядра.
+Контракт, host-тесты и QEMU-приёмка — в [`pagh-sh/README.md`](pagh-sh/README.md).
+
 ## Desktop B: `pagh-ui`, `pagh-files` and `pagh-desktop`
 
 `rust-apps/pagh-ui` is the client UI toolkit for the userspace desktop (variant B):
