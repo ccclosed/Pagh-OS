@@ -48,7 +48,7 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `sock_shutdown.rs` | Чистая политика `shutdown(2)` (nr 48): порядок отказов (`EBADF` → `ENOTSOCK` → `EINVAL` → `ENOTCONN`) и что значит каждый флаг направления для read/write/poll (хост-тестируемая, свойство `p60`) |
 | `rtc.rs` | Чтение CMOS RTC (порты 0x70/0x71) |
 | `timeconv.rs` | Чистый BCD-декод и civil-date → Unix-seconds (хост-тестируемый) |
-| `rand_clock.rs` | Чистое планирование `getrandom`/`ticks_to_timespec` |
+| `rand_clock.rs` | Чистое планирование `getrandom`/`ticks_to_timespec`, валидация `timespec`/`timeval` для файловых времён |
 | `diag.rs` | Чистая дедупликация nosys-логов per-process и нормализация exit-кодов (139 = 128+SIGSEGV) |
 | `signal.rs` | Доставка POSIX-сигналов: очередь pending, `deliver_one_pending_syscall` в эпилоге `linux_dispatch` (возврат из syscall) и `tick_action` на возврате тика (только текущей задаче, ring-3 проверка ДО выбора сигнала, `sys_exit_group` из IRQ не вызывается), `sys_kill` (nr 62: pid / своя группа / `-pgid` / `-1`, по одной копии на группу), `send_signal_to_pgid` (одна копия на группу — для `kill`) и `send_signal_to_pgid_all` (по одной копии на КАЖДУЮ thread-группу внутри pgid — для терминальных `SIGTTIN`/`SIGTTOU`/`SIGTSTP`/`SIGCONT` и `^C`/`^Z`: групповая остановка в планировщике per-thread-group, лидеру её недостаточно), `SIGSTOP`/`SIGCONT` (стоп — действие доставки, парковка фреймов; продолжение — генерация `SIGCONT` отправителем + сброс pending stop-битов), `rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`, `tgkill`, маски, guard'ы инварианта 2 (флаг int80-входа + проверка кадра) |
 | `signal_frame.rs` | Чистая сборка/разбор `rt_sigframe` на user-стеке (хост-тестируемая) |
@@ -56,6 +56,13 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 Чистые модули (`abi`, `cred`, `diag`, `dirent`, `errno`, `io`, `kill`, `mem`, `rand_clock`, `regs`,
 `signal_frame`, `sock_shutdown`, `sock_wait`, `stat`, `timeconv`, `trap_frame`, `tty`, `validate`) через `#[path]` включаются в
 хост-крейт `host-tests` — они обязаны быть только `core`+`alloc`.
+
+`utimensat` (280) и `futimesat` (261) обновляют времена по абсолютному или
+cwd-относительному пути либо по открытому fd. `utimensat` понимает `UTIME_NOW`,
+`UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW` и `AT_EMPTY_PATH`. Относительный путь с
+явным dirfd пока возвращает `EOPNOTSUPP`: текущий VFS начинает обход от корня.
+`tkill` (200) проверяет права на конкретный tid и ставит сигнал в очередь;
+musl `raise()` получит его после восстановления маски.
 
 ## Ключевые символы
 

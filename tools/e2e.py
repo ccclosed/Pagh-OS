@@ -157,6 +157,7 @@ MODE_DEFAULTS = {
     # uid 1000 (both with and without supplementary groups).
     "groups": {"timeout": 300.0, "serial": "serial_groups.log"},
     "pagh-sh": {"timeout": 240.0, "serial": "serial_pagh_sh.log"},
+    "coreutils": {"timeout": 900.0, "serial": "serial_coreutils.log"},
     # Stage-4 terminal window: UX (history/editing/wheel/selection/nano) and
     # lifecycle (exit/restart, 20 close+reopen cycles, two-window isolation).
     # Generous: every cycle boots a kernel shell session and runs one command.
@@ -208,6 +209,9 @@ MODE_EVIDENCE = {
     ),
     "pagh-sh": (
         r"SPROBE|pagh-sh|SH_E2E_|PANIC|\[EXC|pagh:/>",
+    ),
+    "coreutils": (
+        r"COREUTILS|panicked at|PANIC|\[EXC|pagh:/>",
     ),
     "rndis": (
         r"usb-rndis:|net: usb-rndis|net: DHCP lease|eth0  inet|ping: reply|pkg:|pagh:/>",
@@ -5680,6 +5684,74 @@ def mode_pagh_sh(h: "Harness") -> tuple[str, int]:
                 h.guest.stop()
 
 
+def mode_coreutils(h: "Harness") -> tuple[str, int]:
+    """Real musl utilities, launched through pagh-sh/PATH on private ext2."""
+    run_checked(["bash", TOOLS / "build-coreutils.sh"], "coreutils musl build", timeout=600)
+    run_checked(["bash", TOOLS / "build-rust-app.sh", ROOT / "rust-apps/pagh-sh"],
+                "pagh-sh musl build", timeout=600)
+    run_checked(["cargo", "build", "--manifest-path", ROOT / "rust-apps/pagh-coreutils/Cargo.toml",
+                 "--release", "--locked", "--target", "x86_64-unknown-linux-musl",
+                 "-Zbuild-std=std,panic_abort", "--example", "guest_probe"],
+                "coreutils probe build", timeout=600)
+    binary = ROOT / "rust-apps/out/pagh-coreutils"
+    probe = ROOT / "rust-apps/pagh-coreutils/target/x86_64-unknown-linux-musl/release/examples/guest_probe"
+    h.metrics["coreutils sha256"] = sha256_file(binary)
+    with tempfile.TemporaryDirectory(prefix="pagh-coreutils-") as temp_name:
+        image = pathlib.Path(temp_name) / "system-ext2.img"
+        try:
+            _prepare_probe_system_disk(h, image, probe, "coreutils_probe")
+            _inject_verified_exec(image, binary, "pagh-coreutils")
+            _inject_verified_exec(image, ROOT / "rust-apps/out/pagh-sh", "pagh-sh")
+            # symlink(2) is not implemented yet. Prepare real ext2 symlinks
+            # offline, rather than duplicating executables or changing the ABI.
+            for directory in ("/coreutils-fixtures", "/coreutils-fixtures/bin"):
+                run_checked(["debugfs", "-w", "-R", f"mkdir {directory}", image],
+                            "coreutils fixture directory")
+            links = {f"bin/{name}": "/mnt/pagh-coreutils" for name in
+                     ("ls", "cat", "echo", "mkdir", "touch", "rm", "cp", "mv")}
+            links["alias"] = "work/original"
+            links["alias-dir"] = "work/dir"
+            links["dangling"] = "work/absent"
+            for name, target in links.items():
+                path = f"coreutils-fixtures/{name}"
+                run_checked(["debugfs", "-w", "-R", f"symlink /{path} {target}", image],
+                            "coreutils fixture symlink")
+                stat = _debugfs_stat(image, path) or ""
+                if "Type: symlink" not in stat or f'"{target}"' not in stat:
+                    raise SetupError(f"coreutils: fixture /{path} is not a symlink to {target}")
+            h.boot(need_keyboard=True, disk=image, net=False)
+            assert h.guest is not None and h.kb is not None
+            guest, kb = h.guest, h.kb
+            if not wait_for_shell(guest, kb, h.a, h.a.boot_timeout):
+                raise HarnessError("coreutils: kernel shell did not appear")
+            kb.text("lxrun /mnt/coreutils_probe /mnt/pagh-coreutils")
+            kb.key("ret")
+            passed = r"(?m)^COREUTILS suite PASS\r?$"
+            failed = r"panicked at|PANIC|\[EXC #"
+            if wait_for(guest, [failed, passed], h.timeout, label="coreutils suite") != passed:
+                raise HarnessError("coreutils: suite failed or timed out; serial tail:\n"
+                                   + tail(guest.serial()))
+            ok = h.check("utilities through pagh-sh + PATH and real ext2", True,
+                         "argv0, stdin, output, file contents, errors, symlinks, same-file refusal")
+            text = guest.serial()
+            ok &= h.check("touch updates ext2 timestamps", "COREUTILS touch-existing times PASS" in text,
+                          "read the changed atime and mtime through stat/fstat")
+            ok &= h.check("musl abort delivers SIGABRT", "COREUTILS musl abort PASS" in text and
+                          re.search(r"\[signal\] pid=\d+ sig=6 default-terminate", text) is not None,
+                          "waited for the aborted child without a ring-3 exception")
+            offset = len(text)
+            kb.text("echo COREUTILS_RETURNED")
+            kb.key("ret")
+            ok &= h.check("kernel console remains usable",
+                          wait_for(guest, [r"(?m)^COREUTILS_RETURNED\r?$"], 30.0,
+                                   start=offset, label="kernel console") is not None,
+                          "returned to kernel shell")
+            return ("PASS", EXIT_PASS) if ok else ("FAIL", EXIT_FAIL)
+        finally:
+            if h.guest is not None:
+                h.guest.stop()
+
+
 def mode_usb_storage(h: "Harness") -> tuple[str, int]:
     """Exercise USB BOT/SCSI discovery and a real read-only FAT32 mount.
 
@@ -5809,6 +5881,7 @@ MODES = {
     "groups": mode_groups,
     "netperms": mode_netperms,
     "pagh-sh": mode_pagh_sh,
+    "coreutils": mode_coreutils,
     "usb-storage": mode_usb_storage,
     "smoke": mode_smoke,
     "boot-check": mode_boot_check,
@@ -6065,6 +6138,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pagh-sh", parents=[common],
                    help="static-musl userspace shell: Command spawn/wait, PATH, "
                         "exec failures, child stdin and return to the kernel console")
+    sub.add_parser("coreutils", parents=[common],
+                   help="static-musl ls/cat/echo/mkdir/touch/rm/cp/mv through pagh-sh "
+                        "and PATH on a private ext2 disk")
 
     rn = sub.add_parser("rndis", parents=[common],
                         help="USB RNDIS tethering acceptance: boot with no e1000, one "
@@ -6154,9 +6230,9 @@ def main(argv: list[str] | None = None) -> int:
         # trustworthy storage verdict, so do not allow the optional legacy
         # behaviour used by older modes here.
         args.require_boot_proof = True
-    if mode == "pagh-sh":
+    if mode in ("pagh-sh", "coreutils"):
         if args.disk or getattr(args, "nvme", False) or args.reuse_scratch_disk:
-            print("[e2e] pagh-sh: --disk/--nvme/--reuse-scratch-disk are not supported; "
+            print(f"[e2e] {mode}: --disk/--nvme/--reuse-scratch-disk are not supported; "
                   "this mode owns a private temporary system image.", file=sys.stderr)
             return EXIT_SETUP
         args.require_boot_proof = True

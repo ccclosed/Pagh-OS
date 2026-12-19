@@ -25,6 +25,35 @@ use alloc::vec::Vec;
 
 pub type VfsResult<T> = Result<T, VfsError>;
 
+/// Времена inode (Unix-секунды); `ctime` — время изменения метаданных.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileTimes {
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+}
+
+impl FileTimes {
+    pub fn now() -> Self {
+        let now = crate::arch::x86_64::linux::rtc::now_unix() as i64;
+        Self {
+            atime: now,
+            mtime: now,
+            ctime: now,
+        }
+    }
+
+    pub fn update(&mut self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) {
+        if let Some(atime) = atime {
+            self.atime = atime;
+        }
+        if let Some(mtime) = mtime {
+            self.mtime = mtime;
+        }
+        self.ctime = ctime;
+    }
+}
+
 /// Бит sticky (`S_ISVTX`) в `VfsNode::mode` — тот же бит, что у Linux.
 /// нет — инвариант `AGENTS.md` §11.
 pub const S_ISVTX: u32 = 0o1000;
@@ -122,6 +151,15 @@ pub trait VfsNode: Send + Sync {
 
     /// Сохраняет нового владельца. По умолчанию `NotSupported` (см.
     fn set_owner(&self, _uid: u32, _gid: u32) -> VfsResult<()> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn times(&self) -> Option<FileTimes> {
+        None
+    }
+
+    /// `None` оставляет соответствующее время неизменным внутри операции записи.
+    fn set_times(&self, _atime: Option<i64>, _mtime: Option<i64>, _ctime: i64) -> VfsResult<()> {
         Err(VfsError::NotSupported)
     }
 
@@ -461,6 +499,12 @@ impl VfsNode for MountNode {
     }
     fn set_owner(&self, uid: u32, gid: u32) -> VfsResult<()> {
         self.inner.set_owner(uid, gid)
+    }
+    fn times(&self) -> Option<FileTimes> {
+        self.inner.times()
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.inner.set_times(atime, mtime, ctime)
     }
     fn is_symlink(&self) -> bool {
         self.inner.is_symlink()

@@ -33,6 +33,14 @@ Programs should remain single-threaded and use ordinary file/stdio/time/allocato
 job control, истории, completion, пайпов или переноса встроенных утилит ядра.
 Контракт, host-тесты и QEMU-приёмка — в [`pagh-sh/README.md`](pagh-sh/README.md).
 
+## Обычные команды: `pagh-coreutils`
+
+`rust-apps/pagh-coreutils` — opt-in multicall-утилиты `ls`, `cat`, `echo`,
+`mkdir`, `touch`, `rm`, `cp`, `mv` в ring 3, запускаемые через `pagh-sh`/PATH.
+`bash tools/build-coreutils.sh` собирает ELF и ссылки в `rust-apps/out/coreutils`;
+диск и kernel shell не меняет. Контракт, ограничения и приёмка:
+[`pagh-coreutils/README.md`](pagh-coreutils/README.md).
+
 ## Desktop B: `pagh-ui`, `pagh-files` and `pagh-desktop`
 
 `rust-apps/pagh-ui` is the client UI toolkit for the userspace desktop (variant B):

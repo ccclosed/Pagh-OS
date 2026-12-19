@@ -225,6 +225,8 @@ pub mod nr {
     pub const MKDIRAT: u64 = 258;
     /// `fchownat` (260) — chown относительно AT_FDCWD/dirfd.
     pub const FCHOWNAT: u64 = 260;
+    pub const FUTIMESAT: u64 = 261;
+    pub const UTIMENSAT: u64 = 280;
     /// `unlinkat` (263) — unlink/rmdir относительно AT_FDCWD/dirfd.
     pub const UNLINKAT: u64 = 263;
     /// `chmod` (90) — git меняет режим `.git/config.lock` при init.
@@ -288,6 +290,7 @@ pub mod nr {
     pub const ARCH_PRCTL: u64 = 158;
     /// `gettid` — id потока.
     pub const GETTID: u64 = 186;
+    pub const TKILL: u64 = 200;
     /// `time` — стенные секунды.
     pub const TIME: u64 = 201;
     /// `futex` — примитив синхронизации userspace.
@@ -383,7 +386,7 @@ pub fn stream_send_len(count: u64) -> u64 {
 
 /// Полный `Supported_Syscall_Set` (R2.1) — единственный источник правды и для
 /// ## Контракт сопровождения (три правки в одном коммите)
-pub const SUPPORTED_SYSCALLS: [u64; 178] = [
+pub const SUPPORTED_SYSCALLS: [u64; 181] = [
     nr::READ,
     nr::WRITE,
     nr::OPEN,
@@ -499,6 +502,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::UMOUNT2,
     nr::GETTID,
     nr::READAHEAD,
+    nr::TKILL,
     nr::TIME,
     nr::FUTEX,
     nr::SCHED_SETAFFINITY,
@@ -518,6 +522,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::OPENAT,
     nr::MKDIRAT,
     nr::FCHOWNAT,
+    nr::FUTIMESAT,
     nr::NEWFSTATAT,
     nr::UNLINKAT,
     nr::RENAMEAT,
@@ -529,6 +534,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::SET_ROBUST_LIST,
     nr::GET_ROBUST_LIST,
     nr::SYNC_FILE_RANGE,
+    nr::UTIMENSAT,
     nr::EPOLL_PWAIT,
     nr::SIGNALFD,
     nr::TIMERFD_CREATE,
@@ -593,17 +599,17 @@ mod tests {
     #[test]
     fn supported_set_is_exact() {
         // Независимое перечисление: номера syscall'ов Linux x86_64 с реальной
-        const EXPECTED: [u64; 178] = [
+        const EXPECTED: [u64; 181] = [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 28, 32, 33, 35, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55,
             56, 59, 60, 61, 62, 63, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 87, 89, 90, 91,
             92, 93, 95, 96, 97, 98, 99, 100, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
             114, 115, 116, 117, 118, 119, 120, 121, 127, 131, 135, 137, 138, 140, 141, 143, 144,
-            145, 146, 147, 148, 158, 160, 162, 165, 166, 186, 187, 201, 202, 203, 204, 213, 217,
-            218, 221, 227, 228, 229, 230, 231, 232, 233, 234, 257, 258, 260, 262, 263, 264, 267,
-            268, 269, 270, 271, 273, 274, 277, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290,
-            291, 292, 293, 295, 296, 302, 306, 309, 316, 318, 319, 326, 332, 334, 439, 20480,
-            20481, 20482, 20483, 20484, 20485, 20486, 20487,
+            145, 146, 147, 148, 158, 160, 162, 165, 166, 186, 187, 200, 201, 202, 203, 204, 213,
+            217, 218, 221, 227, 228, 229, 230, 231, 232, 233, 234, 257, 258, 260, 261, 262, 263,
+            264, 267, 268, 269, 270, 271, 273, 274, 277, 280, 281, 282, 283, 284, 285, 286, 287,
+            288, 289, 290, 291, 292, 293, 295, 296, 302, 306, 309, 316, 318, 319, 326, 332, 334,
+            439, 20480, 20481, 20482, 20483, 20484, 20485, 20486, 20487,
         ];
 
         // 1. Два независимых перечисления совпадают поэлементно, и оба строго

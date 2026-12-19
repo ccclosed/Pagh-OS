@@ -164,6 +164,8 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::MKDIRAT => io_sys::sys_mkdirat(a[0], a[1], a[2]),
         sysno::UNLINKAT => io_sys::sys_unlinkat(a[0], a[1], a[2]),
         sysno::FCHOWNAT => io_sys::sys_fchownat(a[0], a[1], a[2], a[3], a[4]),
+        sysno::FUTIMESAT => io_sys::sys_futimesat(a[0], a[1], a[2]),
+        sysno::UTIMENSAT => io_sys::sys_utimensat(a[0], a[1], a[2], a[3]),
         sysno::CHMOD => io_sys::sys_chmod(a[0], a[1]),
         sysno::FCHMOD => io_sys::sys_fchmod(a[0], a[1]),
         sysno::FCHMODAT => io_sys::sys_fchmodat(a[0], a[1], a[2], a[3]),
@@ -467,6 +469,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::MPROTECT => mem_sys::sys_mprotect(a[0], a[1], a[2]),
         // `madvise` чисто рекомендателен: принять любую подсказку и ничего не
         sysno::TGKILL => misc::sys_tgkill(a[0], a[1], a[2]),
+        sysno::TKILL => misc::sys_tkill(a[0], a[1]),
         sysno::KILL => signal::sys_kill(a[0], a[1]),
         sysno::MADVISE => Ok(0),
         // ── прочее + процессы ──

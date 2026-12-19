@@ -19,6 +19,7 @@ use super::dirent::{d_type_for, dirent_reclen, encode_dirent64};
 use super::errno::Errno;
 use super::io::{plan_lseek, plan_read};
 use super::net_if_sys;
+use super::rand_clock::FileTimeUpdate;
 use super::{check_user_ptr, check_user_ptr_bounds, check_user_ptr_writable};
 // Два ioctl foreground-группы (`tcgetpgrp`/`tcsetpgrp`), как и бит `TOSTOP`,
 use super::stat::{encode_stat, LinuxStat, S_IFDIR, S_IFLNK, S_IFREG};
@@ -90,8 +91,7 @@ enum Resolved {
 /// отпустить лок `COMPAT_STATES` до I/O VFS. `None` — дескриптор отсутствует
 fn write_statx_sock(buf: u64) -> Result<u64, Errno> {
     const S_IFSOCK: u32 = 0o_140000;
-    write_statx(buf, 0, S_IFSOCK | 0o755, 0);
-    Ok(0)
+    write_statx(buf, 0, S_IFSOCK | 0o755, 0, None)
 }
 
 pub(crate) fn copy_in_pub(buf: u64, count: u64) -> alloc::vec::Vec<u8> {
@@ -1144,6 +1144,7 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
             }
         })?;
         OpenObject::Dir {
+            node: Arc::clone(&node),
             path: String::from(abs),
             children,
             index: 0,
@@ -1715,8 +1716,17 @@ fn write_stat(node: &Arc<dyn VfsNode>, statbuf: u64) -> Result<u64, Errno> {
     // Жёсткие ссылки: ext2 сообщает `i_links_count`, поэтому два имени одного
     stat.st_nlink = node.nlink();
     stat.st_blocks = (stat.st_size + 511) / 512;
+    apply_stat_times(&mut stat, node);
     write_stat_struct(&stat, statbuf)?;
     Ok(0)
+}
+
+fn apply_stat_times(stat: &mut LinuxStat, node: &Arc<dyn VfsNode>) {
+    if let Some(times) = node.times() {
+        stat.st_atime = times.atime;
+        stat.st_mtime = times.mtime;
+        stat.st_ctime = times.ctime;
+    }
 }
 
 /// Заполнить [`LinuxStat`], описывающий саму символическую ссылку (`lstat`).
@@ -1729,6 +1739,7 @@ fn write_link_stat(node: &Arc<dyn VfsNode>, statbuf: u64) -> Result<(), Errno> {
     stat.st_ino = node_ino(node);
     stat.st_nlink = node.nlink();
     stat.st_blocks = 0;
+    apply_stat_times(&mut stat, node);
     write_stat_struct(&stat, statbuf)
 }
 
@@ -1781,11 +1792,7 @@ pub fn sys_fstat(fd: u64, statbuf: u64) -> Result<u64, Errno> {
             write_stat_struct(&stat, statbuf)?;
             Ok(0)
         }
-        Some(Resolved::Dir) => {
-            let stat = encode_stat(0, S_IFDIR | 0o700, 0, 0);
-            write_stat_struct(&stat, statbuf)?;
-            Ok(0)
-        }
+        Some(Resolved::Dir) => write_stat(&open_vfs_node(fd)?, statbuf),
         Some(Resolved::File { node, .. }) => write_stat(&node, statbuf),
     }
 }
@@ -1807,6 +1814,111 @@ pub fn sys_newfstatat(_dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Resul
     // `stat`: разыменовать конечную ссылку (висячая — ENOENT, цикл — ELOOP).
     let node = walk(&abs, true)?;
     write_stat(&node, statbuf)
+}
+
+/// `utimensat` (280), включая `futimens`: Linux передаёт NULL вместо пути
+/// для обновления inode открытого fd.
+pub fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> Result<u64, Errno> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 || (path == 0 && flags != 0) {
+        return Err(Errno::EINVAL);
+    }
+    let [atime, mtime] = read_file_time_request(times, false)?;
+    if atime == FileTimeUpdate::Omit && mtime == FileTimeUpdate::Omit {
+        return Ok(0);
+    }
+    let node = file_time_node(dirfd, path, flags)?;
+    set_file_times(&node, atime, mtime)
+}
+
+/// `futimesat` (261): старый ABI, timeval вместо timespec.
+pub fn sys_futimesat(dirfd: u64, path: u64, times: u64) -> Result<u64, Errno> {
+    let [atime, mtime] = read_file_time_request(times, true)?;
+    let node = file_time_node(dirfd, path, 0)?;
+    set_file_times(&node, atime, mtime)
+}
+
+fn read_file_time_request(ptr: u64, legacy_timeval: bool) -> Result<[FileTimeUpdate; 2], Errno> {
+    if ptr == 0 {
+        return Ok([FileTimeUpdate::Now; 2]);
+    }
+    let [atime_sec, atime_subsec, mtime_sec, mtime_subsec] =
+        crate::arch::cpu::without_interrupts(|| -> Result<_, Errno> {
+            check_user_ptr(ptr, 32)?;
+            // SAFETY: четыре слова ABI проверены; общая таблица страниц не
+            // изменится между проверкой и чтением, выравнивание не требуется.
+            Ok(unsafe { core::ptr::read_unaligned(ptr as *const [i64; 4]) })
+        })?;
+    Ok([
+        FileTimeUpdate::decode(atime_sec, atime_subsec, legacy_timeval)?,
+        FileTimeUpdate::decode(mtime_sec, mtime_subsec, legacy_timeval)?,
+    ])
+}
+
+fn file_time_node(dirfd: u64, path: u64, flags: u64) -> Result<Arc<dyn VfsNode>, Errno> {
+    if path == 0 {
+        return open_vfs_node(dirfd);
+    }
+    let p = read_user_cstr(path)?;
+    let at_cwd = dirfd as i32 == AT_FDCWD as i32;
+    if p.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(Errno::ENOENT);
+        }
+        return if at_cwd {
+            walk(&resolve_path(""), true)
+        } else {
+            open_vfs_node(dirfd)
+        };
+    }
+    if !p.starts_with('/') && !at_cwd {
+        // Не подставлять сохранённый путь dirfd: после rename/unlink он может
+        // указывать на другой каталог. VFS пока начинает обход только от `/`.
+        return compat::with_current_compat(|cs| match cs.fds.get(dirfd as u32) {
+            Some(OpenObject::Dir { .. }) => Err(Errno::EOPNOTSUPP),
+            Some(_) => Err(Errno::ENOTDIR),
+            None => Err(Errno::EBADF),
+        })
+        .unwrap_or(Err(Errno::EBADF));
+    }
+    let trailing_slash = p.ends_with('/');
+    let node = walk(
+        &resolve_path(&p),
+        flags & AT_SYMLINK_NOFOLLOW == 0 || trailing_slash,
+    )?;
+    if trailing_slash && !node.is_directory() {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(node)
+}
+
+fn set_file_times(
+    node: &Arc<dyn VfsNode>,
+    atime: FileTimeUpdate,
+    mtime: FileTimeUpdate,
+) -> Result<u64, Errno> {
+    if node.is_read_only() {
+        return Err(Errno::EROFS);
+    }
+    let creds = current_creds();
+    let owner = node.owner();
+    if !creds.may_chmod(owner) {
+        if atime != FileTimeUpdate::Now || mtime != FileTimeUpdate::Now {
+            return Err(Errno::EPERM);
+        }
+        if !creds.may(node.mode(), owner, Access::Write) {
+            return Err(Errno::EACCES);
+        }
+    }
+    let now = vfs::FileTimes::now().ctime;
+    node.set_times(atime.resolve(now), mtime.resolve(now), now)
+        .map_err(|error| match error {
+            vfs::VfsError::NotSupported => Errno::EOPNOTSUPP,
+            vfs::VfsError::ReadOnly => Errno::EROFS,
+            vfs::VfsError::NotFound => Errno::ENOENT,
+            vfs::VfsError::InvalidArgument => Errno::EINVAL,
+            _ => Errno::EIO,
+        })?;
+    Ok(0)
 }
 
 /// `ioctl` (16): консоль/stdin отвечают на базовые tty-запросы (`TCGETS`,
@@ -2881,6 +2993,16 @@ fn fd_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
     }
 }
 
+/// Снимок узла, который действительно открыт, даже после смены имени каталога.
+fn open_vfs_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
+    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+        Some(OpenObject::File { node, .. } | OpenObject::Dir { node, .. }) => Ok(Arc::clone(node)),
+        Some(_) => Err(Errno::EINVAL),
+        None => Err(Errno::EBADF),
+    })
+    .ok_or(Errno::EBADF)?
+}
+
 // AT_FDCWD остаётся упомянутым, чтобы намерение (работа с dir-fd) было
 const _: u64 = AT_FDCWD;
 
@@ -3845,19 +3967,40 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 const STATX_SIZE_BYTES: u64 = 256;
 
 /// Заполнить обнулённый `struct statx` (256 байт) базовыми полями, которые
-fn write_statx(buf: u64, size: u64, mode: u32, ino: u64) {
-    // SAFETY: вызывающий проверил `buf` на STATX_SIZE_BYTES.
-    unsafe {
-        core::ptr::write_bytes(buf as *mut u8, 0, STATX_SIZE_BYTES as usize);
-        core::ptr::write_unaligned(buf as *mut u32, STATX_BASIC_STATS); // stx_mask
-        core::ptr::write_unaligned((buf + 0x04) as *mut u32, 4096); // stx_blksize
-        core::ptr::write_unaligned((buf + 0x10) as *mut u32, 1); // stx_nlink
-        core::ptr::write_unaligned((buf + 0x1c) as *mut u16, mode as u16); // stx_mode
-        core::ptr::write_unaligned((buf + 0x20) as *mut u64, ino); // stx_ino
-        core::ptr::write_unaligned((buf + 0x28) as *mut u64, size); // stx_size
-        core::ptr::write_unaligned((buf + 0x30) as *mut u64, (size + 511) / 512);
-        // stx_blocks
-    }
+fn write_statx(
+    buf: u64,
+    size: u64,
+    mode: u32,
+    ino: u64,
+    times: Option<vfs::FileTimes>,
+) -> Result<u64, Errno> {
+    const TIME_BITS: u32 = 0x20 | 0x80 | 0x40; // STATX_ATIME, STATX_MTIME, STATX_CTIME
+    let mask = if times.is_some() {
+        STATX_BASIC_STATS
+    } else {
+        STATX_BASIC_STATS & !TIME_BITS
+    };
+    crate::arch::cpu::without_interrupts(|| {
+        // node.times() может читать диск; перепроверить буфер после I/O.
+        check_user_ptr_writable(buf, STATX_SIZE_BYTES)?;
+        // SAFETY: проверены все 256 байт, смена отображения исключена до записи.
+        unsafe {
+            core::ptr::write_bytes(buf as *mut u8, 0, STATX_SIZE_BYTES as usize);
+            core::ptr::write_unaligned(buf as *mut u32, mask); // stx_mask
+            core::ptr::write_unaligned((buf + 0x04) as *mut u32, 4096); // stx_blksize
+            core::ptr::write_unaligned((buf + 0x10) as *mut u32, 1); // stx_nlink
+            core::ptr::write_unaligned((buf + 0x1c) as *mut u16, mode as u16); // stx_mode
+            core::ptr::write_unaligned((buf + 0x20) as *mut u64, ino); // stx_ino
+            core::ptr::write_unaligned((buf + 0x28) as *mut u64, size); // stx_size
+            core::ptr::write_unaligned((buf + 0x30) as *mut u64, (size + 511) / 512);
+            if let Some(times) = times {
+                core::ptr::write_unaligned((buf + 0x40) as *mut i64, times.atime);
+                core::ptr::write_unaligned((buf + 0x60) as *mut i64, times.ctime);
+                core::ptr::write_unaligned((buf + 0x70) as *mut i64, times.mtime);
+            }
+        }
+        Ok(0)
+    })
 }
 
 /// `statx` (332): переводится на существующую обвязку stat. Поддерживает
@@ -3867,28 +4010,22 @@ pub fn sys_statx(dirfd: u64, path: u64, flags: u64, _mask: u64, buf: u64) -> Res
     if p.is_empty() && flags & AT_EMPTY_PATH != 0 {
         return match resolve_fd(dirfd as u32) {
             None => Err(Errno::EBADF),
-            Some(Resolved::File { node, .. }) => {
-                write_statx(buf, node.size(), stat_mode_for(&node), node_ino(&node));
-                Ok(0)
-            }
-            Some(Resolved::Dir) => {
-                write_statx(buf, 0, S_IFDIR | 0o700, 1);
-                Ok(0)
-            }
-            Some(Resolved::Socket { .. }) => {
-                write_statx(buf, 0, S_IFSOCK | 0o666, 1);
-                Ok(0)
-            }
-            Some(_) => {
-                write_statx(buf, 0, S_IFCHR | 0o620, 1);
-                Ok(0)
-            }
+            Some(Resolved::File { node, .. }) => write_node_statx(buf, &node),
+            Some(Resolved::Dir) => write_node_statx(buf, &open_vfs_node(dirfd)?),
+            Some(Resolved::Socket { .. }) => write_statx(buf, 0, S_IFSOCK | 0o666, 1, None),
+            Some(_) => write_statx(buf, 0, S_IFCHR | 0o620, 1, None),
         };
     }
     let abs = resolve_path(&p);
-    let node = walk(&abs, true)?;
-    let mode = stat_mode_for(&node);
-    let ino = node_ino(&node);
-    write_statx(buf, node.size(), mode, ino);
-    Ok(0)
+    let node = walk(&abs, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    write_node_statx(buf, &node)
+}
+
+fn write_node_statx(buf: u64, node: &Arc<dyn VfsNode>) -> Result<u64, Errno> {
+    let size = if node.is_symlink() {
+        node.read_link().map_or(0, |target| target.len() as u64)
+    } else {
+        node.size()
+    };
+    write_statx(buf, size, stat_mode_for(node), node_ino(node), node.times())
 }
