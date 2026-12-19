@@ -42,14 +42,14 @@ struct RtcRaw {
 
 /// Прочитать один регистр CMOS по индексу. Отключать NMI здесь не нужно.
 fn read_cmos(reg: u8) -> u8 {
-    // SAFETY: порты CMOS index/data — фиксированные legacy-I/O порты; выбор
-    // регистра и чтение порта данных не влияют на память.
-    unsafe {
+    // Другая задача не должна выбрать свой регистр между out и in.
+    crate::arch::cpu::without_interrupts(|| unsafe {
+        // SAFETY: это фиксированные I/O-порты индекса и данных CMOS.
         let mut addr = Port::<u8>::new(CMOS_ADDR);
         let mut data = Port::<u8>::new(CMOS_DATA);
         addr.write(reg);
         data.read()
-    }
+    })
 }
 
 /// Идёт ли сейчас обновление RTC?

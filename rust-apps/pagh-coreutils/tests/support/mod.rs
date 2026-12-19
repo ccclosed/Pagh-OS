@@ -109,24 +109,23 @@ impl Suite {
         assert_eq!(fs::read(work.join("empty")).unwrap(), b"");
         fs::write(work.join(".hidden"), b"secret").unwrap();
         fs::write(work.join("original"), input).unwrap();
+        let original = work.join("original");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600);
+        let file = fs::File::open(&original).unwrap();
+        file.set_times(fs::FileTimes::new().set_accessed(old).set_modified(old))
+            .unwrap();
+        let older = old - std::time::Duration::from_secs(60);
+        file.set_times(fs::FileTimes::new().set_modified(older))
+            .unwrap();
+        let metadata = fs::metadata(&original).unwrap();
+        assert_eq!(metadata.accessed().unwrap(), old);
+        assert_eq!(metadata.modified().unwrap(), older);
+        self.expect("touch", &["original"], 0, Some(b""));
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.accessed().unwrap() > old);
+        assert!(metadata.modified().unwrap() > old);
         if self.shell.is_some() {
-            // Pagh пока не реализует utimensat/futimesat. Не ослабляем тест до
-            // произвольного отказа: именно ENOSYS, без ложного статуса успеха.
-            let result = self.run("touch", &["original"], None);
-            assert_eq!(result.status.code(), Some(1));
-            assert!(result.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("(os error 38)"));
-            println!("COREUTILS touch-existing ENOSYS PASS");
-        } else {
-            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600);
-            fs::File::open(work.join("original"))
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_accessed(old).set_modified(old))
-                .unwrap();
-            self.expect("touch", &["original"], 0, Some(b""));
-            let metadata = fs::metadata(work.join("original")).unwrap();
-            assert!(metadata.accessed().unwrap() > old);
-            assert!(metadata.modified().unwrap() > old);
+            println!("COREUTILS touch-existing times PASS");
         }
         assert_eq!(fs::read(work.join("original")).unwrap(), input);
         self.expect("cat", &["missing", "original"], 1, Some(input));

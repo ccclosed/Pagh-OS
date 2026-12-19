@@ -5733,7 +5733,13 @@ def mode_coreutils(h: "Harness") -> tuple[str, int]:
                                    + tail(guest.serial()))
             ok = h.check("utilities through pagh-sh + PATH and real ext2", True,
                          "argv0, stdin, output, file contents, errors, symlinks, same-file refusal")
-            offset = len(guest.serial())
+            text = guest.serial()
+            ok &= h.check("touch updates ext2 timestamps", "COREUTILS touch-existing times PASS" in text,
+                          "read the changed atime and mtime through stat/fstat")
+            ok &= h.check("musl abort delivers SIGABRT", "COREUTILS musl abort PASS" in text and
+                          re.search(r"\[signal\] pid=\d+ sig=6 default-terminate", text) is not None,
+                          "waited for the aborted child without a ring-3 exception")
+            offset = len(text)
             kb.text("echo COREUTILS_RETURNED")
             kb.key("ret")
             ok &= h.check("kernel console remains usable",

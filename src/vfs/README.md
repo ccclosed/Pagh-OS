@@ -45,6 +45,9 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   `is_symlink` → `false`, `read_link` → `None`, `nlink` → `1`, `is_read_only` → `false`,
   `fs_magic` → `None`, `sync` → no-op. Read-only узлы возвращают `VfsError::ReadOnly`
   на любой мутации; `MountNode` форвардит оба свойства.
+  `times`/`set_times` читают и обновляют `atime`/`mtime`/`ctime` в целых
+  Unix-секундах на ext2 и ramfs; `None` в двух полях запроса сохраняет их значения.
+  Проверка прав принадлежит syscall-слою; `MountNode` делегирует операции.
   Desktop-устройства добавляют `fb_info()`/`is_fbdev()`/`is_evdev()`/`shared_page()`/
   `is_memfd()`/`is_vtconsole()`/`vtconsole_info()`/`vtconsole_page()`/`is_vtinput()`/
   `is_vtfb1()`/`vtfb_info()`/`vtfb_page()`/`is_vtinput1()`

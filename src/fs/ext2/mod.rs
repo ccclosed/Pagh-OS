@@ -22,7 +22,7 @@ use crate::drivers::BlockDevice;
 use crate::fs::journal::{Journal, JournalArea};
 use crate::fs::FsError;
 use crate::sync::spinlock::Spinlock;
-use crate::vfs::{FsStat, VfsError, VfsNode, VfsResult};
+use crate::vfs::{FileTimes, FsStat, VfsError, VfsNode, VfsResult};
 use spin::{Mutex, MutexGuard};
 use structs::JNL_MAGIC;
 
@@ -409,6 +409,16 @@ impl<'a> Tx<'a> {
             self.gds[g].bg_free_inodes_count += 1;
         }
         Ok(())
+    }
+
+    fn fresh_inode(&mut self, ino: u32) -> Result<Ext2Inode, FsError> {
+        let mut inode = Ext2Inode::zeroed();
+        inode.i_generation = self.read_inode(ino)?.i_generation.wrapping_add(1);
+        let now = FileTimes::now().ctime.min(i32::MAX as i64) as u32;
+        inode.i_atime = now;
+        inode.i_mtime = now;
+        inode.i_ctime = now;
+        Ok(inode)
     }
 
     fn read_inode(&mut self, ino: u32) -> Result<Ext2Inode, FsError> {
@@ -1075,15 +1085,15 @@ impl Ext2Fs {
 
     /// Строит узел корневого каталога (inode 2).
     pub fn root_node(self: &Arc<Self>) -> Arc<dyn VfsNode> {
-        let cached_size = self
+        let inode = self
             .read_inode(EXT2_ROOT_INO)
-            .map(|i| i.i_size as u64)
-            .unwrap_or(0);
+            .unwrap_or_else(|_| Ext2Inode::zeroed());
         Arc::new(Ext2Dir {
             fs: self.clone(),
             ino: EXT2_ROOT_INO,
             name: String::from("/"),
-            cached_size,
+            cached_size: inode.i_size as u64,
+            generation: inode.i_generation,
         })
     }
 
@@ -1092,12 +1102,14 @@ impl Ext2Fs {
     fn node_for(fs: &Arc<Ext2Fs>, ino: u32, name: &str) -> Result<Arc<dyn VfsNode>, FsError> {
         let inode = fs.read_inode(ino)?;
         let cached_size = inode.i_size as u64;
+        let generation = inode.i_generation;
         if inode.is_dir() {
             Ok(Arc::new(Ext2Dir {
                 fs: fs.clone(),
                 ino,
                 name: String::from(name),
                 cached_size,
+                generation,
             }))
         } else if inode.is_symlink() {
             Ok(Arc::new(Ext2Symlink {
@@ -1105,6 +1117,7 @@ impl Ext2Fs {
                 ino,
                 name: String::from(name),
                 cached_size,
+                generation,
             }))
         } else if inode.is_reg() {
             Ok(Arc::new(Ext2File {
@@ -1112,6 +1125,7 @@ impl Ext2Fs {
                 ino,
                 name: String::from(name),
                 cached_size,
+                generation,
             }))
         } else {
             Ok(Arc::new(Ext2Opaque {
@@ -1119,6 +1133,7 @@ impl Ext2Fs {
                 ino,
                 name: String::from(name),
                 cached_size,
+                generation,
             }))
         }
     }
@@ -1140,6 +1155,45 @@ impl Ext2Fs {
             Ok(inode) => (inode.i_uid as u32, inode.i_gid as u32),
             Err(_) => (0, 0),
         }
+    }
+
+    fn node_times(&self, ino: u32, generation: u32) -> Option<FileTimes> {
+        let inode = self.read_inode(ino).ok()?;
+        if inode.i_generation != generation || inode.i_links_count == 0 {
+            return None;
+        }
+        Some(FileTimes {
+            atime: inode.i_atime as i32 as i64,
+            mtime: inode.i_mtime as i32 as i64,
+            ctime: inode.i_ctime as i32 as i64,
+        })
+    }
+
+    fn set_inode_times(
+        &self,
+        ino: u32,
+        generation: u32,
+        atime: Option<i64>,
+        mtime: Option<i64>,
+        ctime: i64,
+    ) -> VfsResult<()> {
+        let mut tx = Tx::new(self);
+        let mut inode = tx.read_inode(ino).map_err(fs_to_vfs)?;
+        // Этот ext2 освобождает inode при последнем unlink, даже если fd ещё
+        // открыт. Старый дескриптор не должен менять повторно выделенный inode.
+        if inode.i_generation != generation || inode.i_links_count == 0 {
+            return Err(VfsError::NotFound);
+        }
+        let disk_seconds = |sec: i64| sec.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32;
+        if let Some(atime) = atime {
+            inode.i_atime = disk_seconds(atime);
+        }
+        if let Some(mtime) = mtime {
+            inode.i_mtime = disk_seconds(mtime);
+        }
+        inode.i_ctime = disk_seconds(ctime);
+        tx.write_inode(ino, &inode).map_err(fs_to_vfs)?;
+        tx.commit().map_err(fs_to_vfs)
     }
 
     /// Пишет биты прав `ino` через журнал, сохраняя типовые биты inode. Одна
@@ -1283,7 +1337,7 @@ impl Ext2Fs {
         let mut tx = Tx::new(self);
         let new_ino = tx.alloc_new_inode()?;
 
-        let mut inode = Ext2Inode::zeroed();
+        let mut inode = tx.fresh_inode(new_ino)?;
         if is_dir {
             // Выделяем и инициализируем блок данных нового каталога.
             let dblock = tx.alloc_zeroed_block()?;
@@ -1338,7 +1392,7 @@ impl Ext2Fs {
         let mut tx = Tx::new(self);
         let new_ino = tx.alloc_new_inode()?;
 
-        let mut inode = Ext2Inode::zeroed();
+        let mut inode = tx.fresh_inode(new_ino)?;
         inode.i_mode = S_IFLNK | 0o777; // у симлинков ext2 всегда rwxrwxrwx
         inode.i_size = plan.size as u32;
         inode.i_links_count = 1;
@@ -1664,9 +1718,17 @@ struct Ext2Dir {
     name: String,
     /// Размер, снятый при создании узла (после успешного чтения inode). Фоллбэк
     cached_size: u64,
+    generation: u32,
 }
 
 impl VfsNode for Ext2Dir {
+    fn times(&self) -> Option<FileTimes> {
+        self.fs.node_times(self.ino, self.generation)
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.fs
+            .set_inode_times(self.ino, self.generation, atime, mtime, ctime)
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -1767,9 +1829,17 @@ struct Ext2File {
     name: String,
     /// См. `Ext2Dir::cached_size`.
     cached_size: u64,
+    generation: u32,
 }
 
 impl VfsNode for Ext2File {
+    fn times(&self) -> Option<FileTimes> {
+        self.fs.node_times(self.ino, self.generation)
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.fs
+            .set_inode_times(self.ino, self.generation, atime, mtime, ctime)
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -1833,6 +1903,7 @@ struct Ext2Symlink {
     name: String,
     /// См. `Ext2Dir::cached_size`.
     cached_size: u64,
+    generation: u32,
 }
 
 impl Ext2Symlink {
@@ -1843,6 +1914,13 @@ impl Ext2Symlink {
 }
 
 impl VfsNode for Ext2Symlink {
+    fn times(&self) -> Option<FileTimes> {
+        self.fs.node_times(self.ino, self.generation)
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.fs
+            .set_inode_times(self.ino, self.generation, atime, mtime, ctime)
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -1905,9 +1983,17 @@ struct Ext2Opaque {
     name: String,
     /// См. `Ext2Dir::cached_size`.
     cached_size: u64,
+    generation: u32,
 }
 
 impl VfsNode for Ext2Opaque {
+    fn times(&self) -> Option<FileTimes> {
+        self.fs.node_times(self.ino, self.generation)
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.fs
+            .set_inode_times(self.ino, self.generation, atime, mtime, ctime)
+    }
     fn name(&self) -> &str {
         &self.name
     }

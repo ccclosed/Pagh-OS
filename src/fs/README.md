@@ -81,6 +81,10 @@ write-ahead-log журналом для crash-consistency. Чистая логи
   `EXT2_IF_CHECK` снимает фактические IF/ticks, пока длинный lock ещё удерживается; потеря
   IF выводит `LXSELFTEST apt_e2e FAIL`, который валит local-mirror `ppkg update/install` E2E.
 - **Truncate**: рост — zero-fill через write-путь чанками 64 KiB; усадка — одна journal-транзакция.
+- **Времена inode**: `utimensat`/`futimesat` пишут `atime`/`mtime`/`ctime` одной
+  WAL-транзакцией (знаковые 32-битные Unix-секунды ext2). Новые inode получают
+  времена создания и новую `i_generation`; старый fd не может поменять времена
+  inode, уже переиспользованного после `unlink`.
 - **Create/unlink**: `create` — inode + dir-блок с `.`/`..` для каталогов; `unlink` требует
   пустой каталог. Сканы lookup'ов read-only — `map_or_alloc` на дырах не зовётся
   (аллокация «просто для поиска» текла на ранних ошибках).

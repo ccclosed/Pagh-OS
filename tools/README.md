@@ -117,7 +117,8 @@
 - `python3 tools/e2e.py coreutils` — static musl `pagh-coreutils` и `pagh-sh`
   на временном ext2: восемь внешних команд через PATH, байтовый stdin/stdout,
   exit status/stderr, содержимое файлов, ссылки и отказ копирования в себя.
-  Затем проверяет возврат в kernel shell. BOOTID обязателен; `disk.img` не
+  Проверяет времена существующего файла после `touch`, доставку `SIGABRT` при
+  musl `abort()` и возврат в kernel shell. BOOTID обязателен; `disk.img` не
   трогает, `--disk`/`--nvme`/`--reuse-scratch-disk` не принимает. Сборка и
   ограничения — `rust-apps/pagh-coreutils/README.md`, staging —
   `bash tools/build-coreutils.sh` (без установки на диск).
