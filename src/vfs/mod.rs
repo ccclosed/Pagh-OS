@@ -130,6 +130,12 @@ pub trait VfsNode: Send + Sync {
         0
     }
 
+    /// Идентичность обычного файла для advisory locks. Только метаданные;
+    /// метод вызывается под локом fd и не должен делать I/O.
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        None
+    }
+
     /// Здесь возвращаются не биты прав (`0o7777`) с типом, а только девять бит
     fn mode(&self) -> u32 {
         if self.is_directory() {
@@ -487,6 +493,9 @@ impl VfsNode for MountNode {
     }
     fn size(&self) -> u64 {
         self.inner.size()
+    }
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        self.inner.lock_identity()
     }
     fn mode(&self) -> u32 {
         self.inner.mode()

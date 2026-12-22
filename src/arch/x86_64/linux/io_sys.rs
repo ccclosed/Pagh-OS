@@ -3185,10 +3185,10 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 ///     (libuv помечает им свой fork-error pipe, и execve обязан его вычищать).
 ///     слушателям (libuv читает до EAGAIN, так что это обязано работать);
 pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
-    // Дочерняя инициализация libuv переставляет stdio-дескрипторы через F_DUPFD.
-    if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {}
+    use super::record_lock::{F_GETLK, F_SETLK, F_SETLKW};
     const FD_CLOEXEC: u64 = 1;
     match cmd {
+        F_GETLK | F_SETLK | F_SETLKW => super::lock_sys::fcntl(fd as u32, cmd, arg),
         F_DUPFD | F_DUPFD_CLOEXEC => {
             // `arg` — выбранный вызывающим минимальный номер дескриптора.
             if arg >= NOFILE_MAX {

@@ -1833,6 +1833,13 @@ struct Ext2File {
 }
 
 impl VfsNode for Ext2File {
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        Some((
+            Arc::as_ptr(&self.fs) as usize,
+            self.ino as u64,
+            self.generation,
+        ))
+    }
     fn times(&self) -> Option<FileTimes> {
         self.fs.node_times(self.ino, self.generation)
     }

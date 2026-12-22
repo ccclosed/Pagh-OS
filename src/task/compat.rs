@@ -201,7 +201,10 @@ pub fn compat_is_raw(pid: u64) -> bool {
 }
 
 pub fn remove_compat(pid: u64) -> Option<CompatState> {
-    COMPAT_STATES.lock().remove(&pid)
+    let state = COMPAT_STATES.lock().remove(&pid);
+    // exit_group может снять чужой поток прямо из ожидания F_SETLKW.
+    crate::arch::x86_64::linux::lock_sys::cancel_wait(pid);
+    state
 }
 
 /// Опубликованное адресное пространство compat-процесса `pid` (гибридный IPC, S3).

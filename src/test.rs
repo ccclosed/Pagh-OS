@@ -10809,6 +10809,76 @@ mod desktop_b_tests {
         );
     }
 
+    /// Две независимые таблицы fd открывают один inode. Подмена текущей таблицы
+    /// позволяет проверить настоящий F_GETLK/F_SETLK без смены CR3 или сна.
+    pub fn record_locks() {
+        use crate::arch::x86_64::linux::record_lock::*;
+        let frames = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| -> Result<(), Errno> {
+            put_cstr(0x80, b"record-lock");
+            let fd = io_sys::sys_memfd_create(SCRATCH_VA + 0x80, 0)?;
+            let alias = io_sys::sys_dup(fd)?;
+            let flock = SCRATCH_VA + 1;
+            let ask = |kind: i16| {
+                put(1, &[0u8; FLOCK_SIZE]);
+                put(1, &kind.to_ne_bytes());
+                put_u64(9, 0x4000_0001);
+                put_u64(17, 1);
+            };
+            ask(F_WRLCK);
+            io_sys::sys_fcntl(fd, F_SETLK, flock)?;
+            io_sys::sys_fcntl(alias, F_GETLK, flock)?;
+            assert_eq_kernel!(get_i16(1), F_UNLCK, "fcntl: alias has the same lock owner");
+            let parent = compat::with_current_compat(|cs| {
+                let child = cs.fds.lock().clone();
+                core::mem::replace(&mut cs.fds, Arc::new(Spinlock::new(child)))
+            })
+            .ok_or(Errno::EBADF)?;
+            ask(F_RDLCK);
+            io_sys::sys_fcntl(fd, F_GETLK, flock)?;
+            assert_eq_kernel!(
+                get_i16(1),
+                F_WRLCK,
+                "fcntl: fork sees exclusive parent lock"
+            );
+            assert_eq_kernel!(get_u32(25), me as u32, "fcntl: F_GETLK reports owner pid");
+            assert_eq_kernel!(
+                get_u64(9),
+                0x4000_0001,
+                "fcntl: F_GETLK returns byte offset"
+            );
+            ask(F_RDLCK);
+            assert_eq_kernel!(
+                io_sys::sys_fcntl(fd, F_SETLK, flock),
+                Err(Errno::EAGAIN),
+                "fcntl: overlapping read conflicts"
+            );
+            parent.lock().close(alias as u32)?;
+            io_sys::sys_fcntl(fd, F_SETLKW, flock)?;
+            assert_eq_kernel!(
+                io_sys::sys_fcntl(fd, F_GETLK, 0),
+                Err(Errno::EFAULT),
+                "fcntl: reject null flock"
+            );
+            let child = compat::with_current_compat(|cs| core::mem::replace(&mut cs.fds, parent))
+                .ok_or(Errno::EBADF)?;
+            ask(F_WRLCK);
+            assert_eq_kernel!(
+                io_sys::sys_fcntl(fd, F_SETLK, flock),
+                Err(Errno::EAGAIN),
+                "fcntl: other reader prevents writer"
+            );
+            drop(child);
+            io_sys::sys_fcntl(fd, F_SETLK, flock)?;
+            io_sys::sys_close(fd)?;
+            Ok(())
+        });
+        restore_synth(me, saved);
+        assert_eq_kernel!(ran, Some(Ok(())), "fcntl: record lock round trip");
+        assert_eq_kernel!(frames, pmm::free_frames(), "fcntl: returned scratch frames");
+    }
+
     /// `shutdown(2)` (nr 48) на AF_UNIX: полузакрытие, EOF/EPIPE у обеих
     pub fn shutdown_half_close() {
         let frames_before = pmm::free_frames();
@@ -13364,6 +13434,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "desktop-b::SCM_RIGHTS truncation, errors, plain-stream regression",
             desktop_b_tests::scm_rights_truncation_and_errors
+        ),
+        (
+            "linux::fcntl record locks, fork and close",
+            desktop_b_tests::record_locks
         ),
         (
             "desktop-b::shutdown(2) half-close EOF/EPIPE + errno order",

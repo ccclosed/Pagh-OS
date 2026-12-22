@@ -38,6 +38,9 @@ macro_rules! warn {
 #[path = "../../src/arch/x86_64/linux/errno.rs"]
 pub mod errno;
 
+#[path = "../../src/arch/x86_64/linux/record_lock.rs"]
+pub mod record_lock;
+
 #[path = "../../src/arch/x86_64/linux/stat.rs"]
 pub mod stat;
 
@@ -661,6 +664,7 @@ mod properties {
     // P47+ build synthetic certificates through this one implementation.
     mod chain_der;
     mod madvise;
+    mod record_locks;
     mod p01;
     mod p02;
     mod p03;
