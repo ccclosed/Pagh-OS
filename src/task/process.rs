@@ -282,10 +282,10 @@ fn read_file_all(path: &str) -> Result<Vec<u8>, RunError> {
         return Err(RunError::NotFound);
     }
 
-    // `i_size` контролируется образом: атакующий может смонтировать файл,
-    const MAX_EXEC_IMAGE: usize = 256 * 1024 * 1024;
+    // `i_size` контролируется образом. Тот же предел, что у ELF-загрузчика:
+    // иначе допустимый большой ELF отвергается ещё до классификации.
     let size = node.size() as usize;
-    if size > MAX_EXEC_IMAGE {
+    if size as u64 > ElfLoader::MAX_IMAGE_BYTES {
         return Err(RunError::LoadFailed("ELF: image too large"));
     }
     let mut data = Vec::new();

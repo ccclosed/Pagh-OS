@@ -1,6 +1,6 @@
 // Feature: linux-binary-compat, Property 15: ELF classification accepts static executables and rejects everything ineligible
 
-use crate::elf_classify::{classify_elf, ElfKind, ElfVerdict, USER_ADDR_MAX};
+use crate::elf_classify::{classify_elf, ElfKind, ElfVerdict, MAX_IMAGE_BYTES, USER_ADDR_MAX};
 use proptest::prelude::*;
 
 // ELF64 structure sizes / field offsets mirrored from the classifier.
@@ -120,6 +120,26 @@ fn seg() -> impl Strategy<Value = SegSpec> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
+    /// Бюджет относится ко всему образу, не к каждому сегменту отдельно;
+    /// отказ вычисляется чисто, до выделения кадров в Linux-загрузчике.
+    #[test]
+    fn aggregate_load_budget_is_bounded(
+        first in 0u64..=MAX_IMAGE_BYTES,
+        second in 0u64..=MAX_IMAGE_BYTES,
+        is_dyn in any::<bool>(),
+    ) {
+        let segs: Vec<_> = [first, second].into_iter().enumerate().map(|(i, size)| SegSpec {
+            p_type: PT_LOAD,
+            p_offset: 0,
+            p_vaddr: 0x400000 + i as u64 * 0x40000000,
+            p_filesz: 0,
+            p_memsz: size,
+        }).collect();
+        let bytes = build_elf(if is_dyn { ET_DYN } else { ET_EXEC }, &segs);
+        let loadable = matches!(classify_elf(&bytes), ElfVerdict::Load { .. });
+        prop_assert_eq!(loadable, first + second <= MAX_IMAGE_BYTES);
+    }
+
     /// `classify_elf` returns `Load` exactly for a 64-bit LE x86_64 `ET_EXEC`/`ET_DYN`
     /// with no `PT_INTERP` and all `PT_LOAD` valid; every reject-inducing mutation
     /// yields `Reject`.
@@ -205,4 +225,31 @@ proptest! {
         // `segs` produced the baseline image; mutations operate on raw bytes.
         let _ = &segs;
     }
+}
+
+#[test]
+fn opencode_sized_load_segments_fit_without_allocating_their_contents() {
+    // Реальные p_memsz Linux x64 baseline musl CLI 2.6.6. BSS-only фикстура
+    // проверяет бюджет без 258-МиБ Vec в каждом host-прогоне.
+    let segs: Vec<_> = [0x17f4c1c, 0x4817d90, 0xa1cb570]
+        .into_iter()
+        .enumerate()
+        .map(|(i, size)| SegSpec {
+            p_type: PT_LOAD,
+            p_offset: 0,
+            p_vaddr: 0x200000 + i as u64 * 0x40000000,
+            p_filesz: 0,
+            p_memsz: size,
+        })
+        .collect();
+    assert!(matches!(
+        classify_elf(&build_elf(ET_EXEC, &segs)),
+        ElfVerdict::Load { .. }
+    ));
+    let mut too_large = segs;
+    too_large[2].p_memsz = MAX_IMAGE_BYTES;
+    assert!(matches!(
+        classify_elf(&build_elf(ET_DYN, &too_large)),
+        ElfVerdict::Reject(_)
+    ));
 }
