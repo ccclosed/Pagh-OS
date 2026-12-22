@@ -471,7 +471,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::TGKILL => misc::sys_tgkill(a[0], a[1], a[2]),
         sysno::TKILL => misc::sys_tkill(a[0], a[1]),
         sysno::KILL => signal::sys_kill(a[0], a[1]),
-        sysno::MADVISE => Ok(0),
+        sysno::MADVISE => mem_sys::sys_madvise(a[0], a[1], a[2]),
         // ── прочее + процессы ──
         sysno::GETPID => misc::sys_getpid(),
         sysno::WAIT4 => process_sys::sys_wait4(a[0], a[1], a[2], a[3]),

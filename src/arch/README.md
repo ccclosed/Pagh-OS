@@ -97,6 +97,19 @@ musl `raise()` получит его после восстановления м�
 
 ## Как работает
 
+### `madvise(2)` и userspace-аллокаторы
+
+`MADV_DONTNEED` для private anonymous mmap и выросшей brk-кучи снимает PTE,
+но сохраняет регион и права: следующее касание получает новую нулевую страницу.
+Освобождение идёт через COW/pin-aware `release_user_leaf`; чужой fork/IPC-захват
+продолжает держать прежний кадр. Shared/MMIO/IPC-листья и файловые/ELF-диапазоны
+пока отвергаются с `EINVAL`: восстановления файловых страниц по fault нет.
+`NORMAL`/`RANDOM`/`SEQUENTIAL`/`WILLNEED`, `FREE`, huge-page hints могут
+оставаться подсказками. Неизвестные и не реализованные advice (например,
+`DONTFORK`, `WIPEONFORK`, `POPULATE_READ`) дают `EINVAL`, не ложный успех.
+Чистое планирование — `linux/mem.rs`, host-тесты — `properties/madvise.rs`,
+in-QEMU — `memory::madvise DONTNEED zero refault, COW and permissions`.
+
 ### GDT/TSS/IST
 - Статики в `SyncUnsafeCell` (init-once). Два IST-стека по 16 KiB: IST1 — double fault, IST2 — page fault.
 - Порядок селекторов важен: **user_data стоит непосредственно перед user_code**, потому что

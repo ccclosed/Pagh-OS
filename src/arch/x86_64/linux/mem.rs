@@ -21,6 +21,67 @@ pub const MAP_SHARED: u32 = 0x1;
 /// Флаг `mmap`: отображение не опирается на файл (заполняется нулями).
 pub const MAP_ANONYMOUS: u32 = 0x20;
 
+/// Поддерживаемая семантика `madvise`, без эффектов над PTE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MadviseAction {
+    /// Только подсказка; paging/readahead/huge pages могут её не применять.
+    Hint,
+    /// `MADV_DONTNEED`: последующий доступ к private anonymous памяти видит нули.
+    Discard,
+}
+
+/// Проверить выравнивание, округление длины и поддерживаемый advice до эффектов.
+/// `MADV_FREE` — лишь разрешение отбросить страницы: их можно оставить нетронутыми.
+pub fn plan_madvise(addr: u64, len: u64, advice: u64) -> Result<(u64, MadviseAction), Errno> {
+    let action = match advice {
+        0..=3 | 8 | 14 | 15 => MadviseAction::Hint,
+        4 => MadviseAction::Discard,
+        _ => return Err(Errno::EINVAL),
+    };
+    if addr & (PAGE_SIZE - 1) != 0 || addr >= USER_ADDR_MAX {
+        return Err(Errno::EINVAL);
+    }
+    let span = pages_for_len(len)
+        .and_then(|n| n.checked_mul(PAGE_SIZE))
+        .ok_or(Errno::EINVAL)?;
+    let end = addr.checked_add(span).ok_or(Errno::EINVAL)?;
+    if end > USER_ADDR_MAX {
+        return Err(Errno::EINVAL);
+    }
+    Ok((end, action))
+}
+
+/// Можно ли восстановить весь диапазон нулями через существующий lazy fault path.
+/// File-backed/ELF/stack не имеют такого refault-контракта и отвергаются.
+/// Шаг по регионам, а не по страницам: огромный ленивый резерв не заставляет
+/// чистый preflight обходить миллиарды страниц. SHARED/MMIO проверяет эффектный слой.
+pub fn anonymous_discard_covers(vm: &VmRegionSet, start: u64, end: u64) -> bool {
+    let mut cursor = start;
+    while cursor < end {
+        let heap_end = page_up(vm.current_brk);
+        let next = if vm.brk_lazy_from <= cursor && cursor < heap_end {
+            heap_end
+        } else if let Some(r) = vm
+            .mmaps
+            .iter()
+            .find(|r| r.anon && r.backing.is_none() && region_contains_page(r, cursor))
+        {
+            match r
+                .pages
+                .checked_mul(PAGE_SIZE)
+                .and_then(|n| r.base.checked_add(n))
+            {
+                Some(next) => next,
+                None => return false,
+            }
+        } else {
+            return false;
+        };
+        cursor = next.min(end);
+    }
+    true
+}
+
 /// Идентичность файла, лежащего за file-backed отображением, для
 /// про VFS, но файл maps должен печатать, чем отображение реально подпёрто: без
 #[derive(Clone, Debug, PartialEq, Eq)]

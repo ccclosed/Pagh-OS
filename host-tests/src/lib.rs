@@ -660,6 +660,7 @@ mod properties {
     // Shared DER chain-building helpers moved out of P47 (same reuse policy):
     // P47+ build synthetic certificates through this one implementation.
     mod chain_der;
+    mod madvise;
     mod p01;
     mod p02;
     mod p03;

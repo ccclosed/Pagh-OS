@@ -9616,6 +9616,120 @@ mod desktop_b_tests {
     }
 
     /// Регрессия ОБЩЕГО пути `read(2)`/`write(2)`: буфер, ни одна страница
+    pub fn madvise_dontneed_zero_refault() {
+        let frames_before = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| {
+            let base = match mem_sys::sys_mmap(
+                0,
+                4 * 4096,
+                3,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ) {
+                Ok(base) => base,
+                Err(_) => {
+                    assert_kernel!(false, "madvise: mmap");
+                    return;
+                }
+            };
+            if mem_sys::populate_user_out(base, 3 * 4096).is_err() {
+                assert_kernel!(false, "madvise: populate source");
+                return;
+            }
+            // SAFETY: три writable страницы подпёрты populate_user_out выше.
+            unsafe {
+                core::ptr::write_bytes(base as *mut u8, 0xA5, 3 * 4096);
+            }
+            let child = vmm::new_user_pml4().ok();
+            let cloned = child
+                .is_some_and(|p| vmm::fork_user_space_cow(vmm::current_pml4_phys(), p).is_ok());
+            assert_kernel!(cloned, "madvise: create COW sibling");
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base + 1, 4096, 4),
+                Err(Errno::EINVAL),
+                "madvise: bad alignment"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base + 4096, 1, 4),
+                Ok(0),
+                "madvise: discard partial-page length"
+            );
+            assert_kernel!(
+                vmm::virt_to_phys(base + 4096).is_none(),
+                "madvise: discarded page no longer resident"
+            );
+            assert_kernel!(
+                vmm::virt_to_phys(base + 3 * 4096).is_none(),
+                "madvise: untouched lazy page stays lazy"
+            );
+            assert_eq_kernel!(
+                mem_sys::populate_user_in(base + 4096, 4096),
+                Ok(()),
+                "madvise: zero refault"
+            );
+            // SAFETY: все три страницы снова резидентны; чтение не меняет COW.
+            let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, 3 * 4096) };
+            assert_kernel!(
+                bytes[..4096].iter().all(|b| *b == 0xA5)
+                    && bytes[4096..8192].iter().all(|b| *b == 0)
+                    && bytes[8192..].iter().all(|b| *b == 0xA5),
+                "madvise: zero only the rounded discarded range"
+            );
+            if let Some(child) = child {
+                if cloned {
+                    if let Some(phys) = vmm::virt_to_phys_in(child, base + 4096) {
+                        // SAFETY: sibling retains its COW reference to this RAM frame.
+                        let old = unsafe { core::ptr::read(vmm::phys_to_virt(phys) as *const u8) };
+                        assert_eq_kernel!(old, 0xA5, "madvise: COW sibling keeps original bytes");
+                    } else {
+                        assert_kernel!(false, "madvise: sibling translation");
+                    }
+                }
+                vmm::drop_user_space(child);
+            }
+            assert_eq_kernel!(
+                mem_sys::sys_mprotect(base + 4096, 4096, PROT_READ as u64),
+                Ok(0),
+                "madvise: make page readonly"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base + 4096, 4096, 4),
+                Ok(0),
+                "madvise: readonly discard"
+            );
+            assert_eq_kernel!(
+                mem_sys::populate_user_in(base + 4096, 1),
+                Ok(()),
+                "madvise: readonly zero refault"
+            );
+            assert_eq_kernel!(
+                crate::arch::x86_64::linux::check_user_ptr_writable(base + 4096, 1),
+                Err(Errno::EFAULT),
+                "madvise: discard does not grant write permission"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base, 4 * 4096, 4),
+                Ok(0),
+                "madvise: discard mixed resident/lazy pages"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base, 4 * 4096, 4),
+                Ok(0),
+                "madvise: repeated discard is idempotent"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_munmap(base, 4 * 4096),
+                Ok(0),
+                "madvise: munmap keeps its region contract"
+            );
+        });
+        restore_synth(me, saved);
+        assert_kernel!(ran.is_some(), "madvise: user address space created");
+        assert_eq_kernel!(pmm::free_frames(), frames_before, "madvise: no PMM leak");
+    }
+
     pub fn lazy_anon_user_buffers() {
         let frames_before = pmm::free_frames();
         // 3 страницы данных через pipe: ёмкость 64 КиБ, запись не блокируется.
@@ -13157,6 +13271,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "userbuf::lazy anon read/write through demand paging",
             desktop_b_tests::lazy_anon_user_buffers
+        ),
+        (
+            "memory::madvise DONTNEED zero refault, COW and permissions",
+            desktop_b_tests::madvise_dontneed_zero_refault
         ),
         // Терминальная kernel-сессия (desktop-вариант B) — В КОНЦЕ набора, и это
         (
