@@ -388,7 +388,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "lxrun",
         description: "Run a Linux ELF by path or by bare name searched in PATH",
-        usage: "lxrun [path|program] [args...]",
+        usage: "lxrun [NAME=value ...] [path|program] [args...]",
         handler: super::commands::cmd_lxrun,
     },
     CommandSpec {

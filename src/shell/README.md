@@ -174,9 +174,12 @@ x86_64 (`elf_classify::looks_like_linux_elf`); полный вердикт вс�
 `python`/`python3`, `pythonc`, `cargo`, `rust`,
 `pkg <host> <path> [port]` (HTTP GET .deb → ar → decompress → tar → install в /mnt),
 `ppkg <update|install|show|list|setmirror>` (`install` принимает `--quiet` и
-`--progress=ansi|cr|plain`, рисуя DNF-style прогресс), `lxrun [path|program] [args]`
-(Linux ELF в ring 3; голое имя без `/` ищется по PATH, полный путь — как раньше; fixed env
-`TERM=xterm`, `PATH=/mnt/usr/bin`; забирает терминал у shell'а на время работы — см.
+`--progress=ansi|cr|plain`, рисуя DNF-style прогресс), `lxrun [NAME=value ...] [path|program] [args]`
+(Linux ELF в ring 3; голое имя без `/` ищется по PATH, полный путь — как раньше;
+по умолчанию `TERM=xterm`, `PATH=/mnt/usr/bin`; присваивания до имени программы
+действуют на один запуск, последнее значение побеждает, пробелы разделяют слова;
+аргументы попадают в serial и историю, секреты так не передавать;
+забирает терминал у shell'а на время работы — см.
 «Job control»), `jobs`, `fg`, `bg`, `warn <on|off>` (тумблер fb-зеркала warn-логов), `usb`
 (состояние xHCI и PORTSC каждого порта), `disk`
 (`list`/`setup`/`mount <n>`/`format <n> [--force]`/`cancel` — блочные устройства и

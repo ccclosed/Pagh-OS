@@ -2054,20 +2054,13 @@ fn lxrun_env() -> [&'static [u8]; 13] {
 }
 
 /// Значение `PATH` из окружения запуска, если оно задано.
-fn env_path(env: &[&'static [u8]]) -> Option<&'static str> {
+fn env_path<'a>(env: &[&'a [u8]]) -> Option<&'a str> {
     for entry in env {
         if let Some(value) = entry.strip_prefix(b"PATH=") {
             return core::str::from_utf8(value).ok();
         }
     }
     None
-}
-
-/// Каталоги, по которым `lxrun` ищет голое имя программы.
-/// shell-fallback в диспетчере — обязаны считать список этой функцией, чтобы
-fn lxrun_search_dirs() -> Vec<&'static str> {
-    let env = lxrun_env();
-    super::lxpath::search_dirs(env_path(&env))
 }
 
 /// Проверить, что `path` — не каталог и начинается с ELF64-заголовка Linux
@@ -2108,10 +2101,11 @@ pub(super) fn find_path_program(name: &str, dirs: &[&str]) -> Option<String> {
     None
 }
 
-/// `lxrun [path|program] [args...]`: запустить Linux-бинарник как ring-3
+/// `lxrun [NAME=value ...] [path|program] [args...]`: запустить Linux-бинарник.
 pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
+    let (env, args) = super::lxpath::launch_env(&lxrun_env(), args);
     if args.is_empty() {
-        shell_println("usage: lxrun [path|program] [args...]");
+        shell_println("usage: lxrun [NAME=value ...] [path|program] [args...]");
         shell_println("  path     absolute/relative path to a Linux ELF, as before");
         shell_println(&alloc::format!(
             "  program  bare name searched in PATH (default {})",
@@ -2121,7 +2115,7 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
     }
     let name = args[0];
     let path = if super::lxpath::is_bare_name(name) {
-        let dirs = lxrun_search_dirs();
+        let dirs = super::lxpath::search_dirs(env_path(&env));
         match find_path_program(name, &dirs) {
             Some(path) => path,
             None => {
@@ -2137,17 +2131,20 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
         // Путь (абсолютный/относительный) — прежнее поведение, без PATH-поиска.
         resolve_arg(name)
     };
-    run_lxrun(&path, args);
+    run_lxrun_with_env(&path, args, &env);
 }
 
 /// Общий запуск Linux-программы для `lxrun` и shell-fallback'а диспетчера.
 pub(super) fn run_lxrun(path: &str, args: &[&str]) {
+    run_lxrun_with_env(path, args, &lxrun_env());
+}
+
+fn run_lxrun_with_env(path: &str, args: &[&str], env: &[&[u8]]) {
     // argv[0] — имя программы как набрано; остальные токены следуют.
     let argv: alloc::vec::Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
 
     // Убедиться, что VT-эмулятор существует, чтобы ANSI-вывод nvim рендерился
     crate::drivers::vt::ensure();
-    let env = lxrun_env();
     // Спавнить И опубликовать терминальное состояние ребёнка внутри ОДНОЙ
     // прерываниях: он берёт локи framebuffer/serial, ни один не берётся дважды и
     let session = crate::drivers::session::current();
@@ -2156,7 +2153,7 @@ pub(super) fn run_lxrun(path: &str, args: &[&str]) {
             crate::shell::identity::current(),
             &path,
             &argv,
-            &env,
+            env,
         );
         if let Ok(pid) = r {
             // Консоль ребёнка — консоль сессии, из которой его запустили:
