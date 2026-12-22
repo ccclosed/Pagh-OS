@@ -2221,6 +2221,7 @@ mod procfs_tests {
         let file_fd = compat::with_pid_compat(FAKE, |cs| {
             let fd = cs
                 .fds
+                .lock()
                 .alloc_with_flags(
                     OpenObject::File {
                         node: Arc::clone(&meminfo),
@@ -2230,7 +2231,7 @@ mod procfs_tests {
                     O_RDONLY,
                 )
                 .ok()?;
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
             Some(fd)
         })
         .flatten()
@@ -2289,6 +2290,7 @@ mod procfs_tests {
         // `f_flags`; fdinfo must show only the flags the descriptor keeps.
         let created_fd = compat::with_pid_compat(FAKE, |cs| {
             cs.fds
+                .lock()
                 .alloc_with_flags(
                     OpenObject::File {
                         node: Arc::clone(&meminfo),
@@ -2307,7 +2309,7 @@ mod procfs_tests {
             "flags:\t00",
             "procfs fdinfo: O_CREAT/O_TRUNC are cleared from f_flags"
         );
-        compat::with_pid_compat(FAKE, |cs| cs.fds.close(created_fd));
+        compat::with_pid_compat(FAKE, |cs| cs.fds.lock().close(created_fd));
 
         // Stdio has no VFS mount/inode; 0 is the documented sentinel, never a
         let stdio = text_of(&alloc::format!("/proc/{FAKE}/fdinfo/0"));
@@ -2323,7 +2325,7 @@ mod procfs_tests {
         );
 
         // ── dynamic lookup: closed fd and dead pid are ENOENT ───────────────
-        compat::with_pid_compat(FAKE, |cs| cs.fds.close(file_fd));
+        compat::with_pid_compat(FAKE, |cs| cs.fds.lock().close(file_fd));
         assert_kernel!(
             matches!(vfs::lookup_path(&file_path), Err(VfsError::NotFound)),
             "procfs fdinfo: a closed fd is ENOENT"
@@ -7667,6 +7669,106 @@ mod security_tests {
         }
     }
 
+    /// CLONE_FILES делит open/close/FD_CLOEXEC и время жизни одной таблицы.
+    pub fn fd_table_inheritance() {
+        use crate::task::fd::OpenObject;
+        const SHARED: u64 = 0x7E00_00E1;
+        const PRIVATE: u64 = 0x7E00_00E2;
+        const FORKED: u64 = 0x7E00_00E3;
+        const PML4: u64 = 0x7F00_5000;
+        let me = scheduler::current_pid();
+        let saved = compat::remove_compat(me);
+        let mut state = CompatState::new(
+            FdTable::with_standard_streams(),
+            Arc::new(crate::sync::spinlock::Spinlock::new(
+                crate::arch::x86_64::linux::mem::VmRegionSet::new(0, 0),
+            )),
+            me,
+        );
+        state.pml4 = PML4;
+        compat::install_compat(me, state);
+        let mut frame = crate::arch::x86_64::linux::regs::SavedRegs {
+            rax: crate::arch::x86_64::linux::abi::nr::VFORK,
+            ..Default::default()
+        };
+        assert_eq_kernel!(
+            crate::arch::x86_64::linux::linux_dispatch(&mut frame, 0),
+            crate::arch::x86_64::linux::errno::encode_errno(
+                crate::arch::x86_64::linux::errno::Errno::ENOSYS
+            ),
+            "vfork: direct dispatch without a user RSP slot is refused"
+        );
+        assert_kernel!(
+            compat::clone_current_compat_with_files(SHARED, None, 0, PML4, true),
+            "fds: clone shares table with CLONE_FILES"
+        );
+        assert_kernel!(
+            !compat::has_child(me, SHARED as i64),
+            "wait4: thread is not a child process"
+        );
+        assert_kernel!(
+            compat::clone_current_compat_with_files(PRIVATE, None, 0, PML4, false),
+            "fds: CLONE_VM alone copies fd table"
+        );
+        assert_kernel!(
+            compat::fork_current_compat(FORKED, 0, PML4 + 4096),
+            "fds: fork copies fd table"
+        );
+        let fd = compat::with_current_compat(|cs| cs.fds.lock().alloc(OpenObject::Console).ok())
+            .flatten();
+        assert_kernel!(fd.is_some(), "fds: parent opens after threads are created");
+        if let Some(fd) = fd {
+            assert_eq_kernel!(
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(true),
+                "fds: worker sees newly opened parent fd"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(PRIVATE, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(false),
+                "fds: private clone does not see later open"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(FORKED, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(false),
+                "fds: fork does not see later open"
+            );
+            compat::with_pid_compat(SHARED, |cs| cs.fds.lock().set_cloexec(fd, true));
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().is_cloexec(fd)),
+                Some(true),
+                "fds: FD_CLOEXEC shared with table"
+            );
+            let closed = compat::with_pid_compat(SHARED, |cs| cs.fds.lock().close(fd).is_ok());
+            assert_eq_kernel!(closed, Some(true), "fds: worker can close parent fd");
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().get(fd).is_none()),
+                Some(true),
+                "fds: close visible to parent"
+            );
+            let worker_fd =
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().alloc(OpenObject::Stdin).ok())
+                    .flatten();
+            assert_eq_kernel!(
+                worker_fd,
+                Some(fd),
+                "fds: shared table reuses one free slot"
+            );
+            compat::remove_compat(SHARED);
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().get(fd).is_some()),
+                Some(true),
+                "fds: worker exit does not close surviving table"
+            );
+        }
+        for pid in [SHARED, PRIVATE, FORKED, me] {
+            compat::remove_compat(pid);
+        }
+        if let Some(previous) = saved {
+            compat::install_compat(me, previous);
+        }
+    }
+
     /// Гибридный IPC, этап S3: `CompatState.pml4` — единственный способ найти
     pub fn compat_space_publication() {
         const ME_PML4: u64 = 0x7F00_3000;
@@ -10142,7 +10244,7 @@ mod desktop_b_tests {
             // execve вычищает ровно close_cloexec-множество (task/process.rs).
             assert_kernel!(
                 compat::with_current_compat(|cs| {
-                    cs.fds.close_cloexec();
+                    cs.fds.lock().close_cloexec();
                 })
                 .is_some(),
                 "scm: simulates exec close-on-exec sweep"
@@ -11832,7 +11934,7 @@ mod ipc_scheme_tests {
 
         match scheme::sys_scheme_create(0, 0, 0, 0) {
             Ok(fd) => {
-                let id = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+                let id = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
                     Some(OpenObject::Scheme(s)) => Some(s.id()),
                     _ => None,
                 })
@@ -11843,7 +11945,7 @@ mod ipc_scheme_tests {
                     scheme::lookup(id).is_some(),
                     "S5a: registry resolves the id"
                 );
-                let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
                 assert_kernel!(
                     scheme::lookup(id).is_none(),
                     "S5a: closing the last fd drops the scheme"
@@ -11858,7 +11960,7 @@ mod ipc_scheme_tests {
             "S5a: out pointer is validated"
         );
         assert_kernel!(
-            compat::with_current_compat(|cs| cs.fds.get(3).is_none()).unwrap_or(false),
+            compat::with_current_compat(|cs| cs.fds.lock().get(3).is_none()).unwrap_or(false),
             "S5a: a failed create rolls its fd back"
         );
 
@@ -11991,7 +12093,7 @@ mod ipc_call_tests {
         if ready {
             let scheme = scheme::create(me);
             let fd = match compat::with_current_compat(|cs| {
-                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+                cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
             }) {
                 Some(Ok(fd)) => fd,
                 _ => {
@@ -12358,7 +12460,7 @@ mod ipc_call_block_tests {
 
             let scheme = scheme::create(me);
             let fd = match compat::with_current_compat(|cs| {
-                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+                cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
             }) {
                 Some(Ok(fd)) => fd,
                 _ => {
@@ -12422,7 +12524,7 @@ mod ipc_call_block_tests {
                 );
             }
             // fd закрываем: серверная схема и её очередь уходят вместе с ним.
-            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd));
         }
 
         compat::remove_compat(CLIENT);
@@ -12563,16 +12665,17 @@ mod ipc_namespace_tests {
 
             match scheme::sys_ipc_openat(0, PATH_BUF, 0, 0) {
                 Ok(fd) => {
-                    let got = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
-                        Some(OpenObject::SchemeLocal { scheme, number }) => {
-                            Some((scheme.id(), *number))
-                        }
-                        _ => None,
-                    })
-                    .flatten();
+                    let got =
+                        compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+                            Some(OpenObject::SchemeLocal { scheme, number }) => {
+                                Some((scheme.id(), *number))
+                            }
+                            _ => None,
+                        })
+                        .flatten();
                     let want = scheme::lookup_name("testsch").map(|s| (s.id(), 42u64));
                     assert_eq_kernel!(got, want, "S5d: NAME:42 opens the scheme-local object");
-                    let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                    let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
                 }
                 Err(_) => assert_kernel!(false, "S5d: namespace open failed"),
             }
@@ -12585,7 +12688,7 @@ mod ipc_namespace_tests {
 
             scheme::unbind_name("testsch");
             if let Ok(fd) = created {
-                let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
             }
         });
 
@@ -12712,7 +12815,7 @@ mod ipc_namespace_tests {
         if ready {
             let scheme = scheme::create(me);
             let fd = match compat::with_current_compat(|cs| {
-                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+                cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
             }) {
                 Some(Ok(fd)) => fd,
                 _ => {
@@ -12798,7 +12901,7 @@ mod ipc_namespace_tests {
                 }
             });
             *SERVER_SCHEME.lock() = None;
-            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd));
         }
 
         if client_pml4 != 0 {
@@ -13148,6 +13251,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "ipc: CompatState publishes the client PML4 (S3)",
             security_tests::compat_space_publication
+        ),
+        (
+            "task::CLONE_FILES shared table and private fork lifetime",
+            security_tests::fd_table_inheritance
         ),
         (
             "ipc: capture_user pins, maps and releases a client range (S4)",

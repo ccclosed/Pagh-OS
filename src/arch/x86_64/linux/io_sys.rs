@@ -159,7 +159,7 @@ pub(crate) fn fd_kind(fd: u64) -> &'static str {
 
 fn resolve_fd(fd: u32) -> Option<Resolved> {
     compat::with_current_compat(|cs| {
-        cs.fds.get(fd).map(|obj| match obj {
+        cs.fds.lock().get(fd).map(|obj| match obj {
             OpenObject::Console => Resolved::Console,
             OpenObject::Stdin => Resolved::Stdin,
             OpenObject::PipeRead(e) => Resolved::PipeRead(Arc::clone(e)),
@@ -204,7 +204,7 @@ pub fn file_node_for_fd(fd: u32) -> Option<Arc<dyn VfsNode>> {
 
 /// Узел, стоящий за открытым дескриптором, **и путь VFS, с которым его
 pub fn file_backing_for_fd(fd: u32) -> Option<(Arc<dyn VfsNode>, String)> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd) {
         Some(OpenObject::File { node, path, .. }) => Some((Arc::clone(node), path.clone())),
         _ => None,
     })
@@ -213,13 +213,13 @@ pub fn file_backing_for_fd(fd: u32) -> Option<(Arc<dyn VfsNode>, String)> {
 
 /// `f_flags` открытого дескриптора (или `None`, если fd закрыт): нужен
 pub fn fd_open_flags(fd: u32) -> Option<u64> {
-    compat::with_current_compat(|cs| cs.fds.open_flags(fd)).flatten()
+    compat::with_current_compat(|cs| cs.fds.lock().open_flags(fd)).flatten()
 }
 
 /// Зафиксировать новое смещение открытого дескриптора (no-op, если это сейчас
 fn set_fd_offset(fd: u32, new_off: u64) {
     compat::with_current_compat(|cs| {
-        if let Some(OpenObject::File { offset, .. }) = cs.fds.get_mut(fd) {
+        if let Some(OpenObject::File { offset, .. }) = cs.fds.lock().get_mut(fd) {
             *offset = new_off;
         }
     });
@@ -1156,7 +1156,7 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
             offset: 0,
         }
     };
-    let fd = match compat::with_current_compat(|cs| cs.fds.alloc_with_flags(obj, flags)) {
+    let fd = match compat::with_current_compat(|cs| cs.fds.lock().alloc_with_flags(obj, flags)) {
         Some(Ok(fd)) => fd,
         other => {
             if claimed_uevent {
@@ -1180,11 +1180,11 @@ fn open_resolved(abs: &str, flags: u64) -> Result<u64, Errno> {
             crate::drivers::session::SessionOpen::Started
             | crate::drivers::session::SessionOpen::Attached => {}
             crate::drivers::session::SessionOpen::Busy => {
-                let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
                 return Err(Errno::EBUSY);
             }
             crate::drivers::session::SessionOpen::Unavailable => {
-                let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
                 return Err(Errno::ENODEV);
             }
         }
@@ -1309,7 +1309,7 @@ pub fn sys_open(path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
     let fd = open_path(&p, flags, mode as u32)?;
     // Учитывать O_CLOEXEC: execve вычищает помеченные дескрипторы.
     if flags & O_CLOEXEC != 0 {
-        compat::with_current_compat(|cs| cs.fds.set_cloexec(fd as u32, true));
+        compat::with_current_compat(|cs| cs.fds.lock().set_cloexec(fd as u32, true));
     }
     Ok(fd)
 }
@@ -1322,7 +1322,7 @@ pub fn sys_openat(dirfd: u64, path: u64, flags: u64, mode: u64) -> Result<u64, E
     let fd = open_path(&p, flags, mode as u32)?;
     // Учитывать O_CLOEXEC: execve вычищает помеченные дескрипторы.
     if flags & O_CLOEXEC != 0 {
-        compat::with_current_compat(|cs| cs.fds.set_cloexec(fd as u32, true));
+        compat::with_current_compat(|cs| cs.fds.lock().set_cloexec(fd as u32, true));
     }
     Ok(fd)
 }
@@ -1354,7 +1354,7 @@ pub fn sys_close(fd: u64) -> Result<u64, Errno> {
         resolve_fd(fd as u32),
         Some(Resolved::File { ref node, .. }) if node.is_uevent()
     );
-    let res = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+    let res = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
     match res {
         Some(Ok(())) => {
             if closing_vtconsole {
@@ -1392,7 +1392,7 @@ pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
                 return Err(Errno::EINVAL);
             }
             compat::with_current_compat(|cs| {
-                if let Some(OpenObject::Dir { index, .. }) = cs.fds.get_mut(fd as u32) {
+                if let Some(OpenObject::Dir { index, .. }) = cs.fds.lock().get_mut(fd as u32) {
                     *index = offset as usize;
                 }
             });
@@ -1873,7 +1873,7 @@ fn file_time_node(dirfd: u64, path: u64, flags: u64) -> Result<Arc<dyn VfsNode>,
     if !p.starts_with('/') && !at_cwd {
         // Не подставлять сохранённый путь dirfd: после rename/unlink он может
         // указывать на другой каталог. VFS пока начинает обход только от `/`.
-        return compat::with_current_compat(|cs| match cs.fds.get(dirfd as u32) {
+        return compat::with_current_compat(|cs| match cs.fds.lock().get(dirfd as u32) {
             Some(OpenObject::Dir { .. }) => Err(Errno::EOPNOTSUPP),
             Some(_) => Err(Errno::ENOTDIR),
             None => Err(Errno::EBADF),
@@ -1942,7 +1942,8 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
         let session = crate::drivers::session::current();
 
         return compat::with_current_compat(|cs| {
-            let obj = cs.fds.get_mut(fd as u32).ok_or(Errno::EBADF)?;
+            let mut fds = cs.fds.lock();
+            let obj = fds.get_mut(fd as u32).ok_or(Errno::EBADF)?;
             match obj {
                 OpenObject::PipeRead(e) => *e = e.with_nonblocking(on),
                 OpenObject::PipeWrite(e) => *e = e.with_nonblocking(on),
@@ -1960,7 +1961,7 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
                 }
                 _ => {}
             }
-            cs.fds.set_nonblocking_flag(fd as u32, on);
+            fds.set_nonblocking_flag(fd as u32, on);
             Ok(0)
         })
         .unwrap_or(Err(Errno::EBADF));
@@ -2592,9 +2593,12 @@ pub fn sys_memfd_create(name: u64, flags: u64) -> Result<u64, Errno> {
         offset: 0,
     };
     let fd = compat::with_current_compat(|cs| {
-        let fd = cs.fds.alloc_with_flags(obj, crate::task::fd::O_RDWR)?;
+        let fd = cs
+            .fds
+            .lock()
+            .alloc_with_flags(obj, crate::task::fd::O_RDWR)?;
         if flags & MFD_CLOEXEC != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         }
         Ok::<u64, Errno>(fd as u64)
     })
@@ -2979,7 +2983,7 @@ fn fd_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
         Other,
         Absent,
     }
-    let found = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let found = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Found::Absent,
         Some(OpenObject::File { node, .. }) => Found::File(Arc::clone(node)),
         Some(OpenObject::Dir { path, .. }) => Found::Dir(path.clone()),
@@ -2995,7 +2999,7 @@ fn fd_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
 
 /// Снимок узла, который действительно открыт, даже после смены имени каталога.
 fn open_vfs_node(fd: u64) -> Result<Arc<dyn VfsNode>, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::File { node, .. } | OpenObject::Dir { node, .. }) => Ok(Arc::clone(node)),
         Some(_) => Err(Errno::EINVAL),
         None => Err(Errno::EBADF),
@@ -3013,7 +3017,7 @@ const _: u64 = AT_FDCWD;
 pub fn sys_getdents64(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     check_user_ptr(buf, count)?;
 
-    let result = compat::with_current_compat(|cs| match cs.fds.get_mut(fd as u32) {
+    let result = compat::with_current_compat(|cs| match cs.fds.lock().get_mut(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Dir {
             children, index, ..
@@ -3092,7 +3096,7 @@ pub fn sys_chdir(path: u64) -> Result<u64, Errno> {
 
 /// `fchdir` (81): сделать cwd процесса путь, под которым открыли дескриптор
 pub fn sys_fchdir(fd: u64) -> Result<u64, Errno> {
-    let resolved = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let resolved = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Dir { path, .. }) => {
             let p = path.clone();
@@ -3110,7 +3114,7 @@ pub fn sys_fchdir(fd: u64) -> Result<u64, Errno> {
 
 /// `dup` (32): продублировать `oldfd` в наименьший свободный дескриптор и
 pub fn sys_dup(oldfd: u64) -> Result<u64, Errno> {
-    let r = compat::with_current_compat(|cs| cs.fds.dup(oldfd as u32))
+    let r = compat::with_current_compat(|cs| cs.fds.lock().dup(oldfd as u32))
         .unwrap_or(Err(Errno::EBADF))
         .map(|fd| fd as u64);
     // Nvim делает dup() своего stdio, прежде чем спрятать его за stderr;
@@ -3133,13 +3137,14 @@ pub fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, Errno> {
 
     compat::with_current_compat(|cs| {
         // `oldfd` должен быть валиден в любом случае.
-        if cs.fds.get(oldfd as u32).is_none() {
+        if cs.fds.lock().get(oldfd as u32).is_none() {
             return Err(Errno::EBADF);
         }
         if oldfd == newfd {
             return Ok(newfd);
         }
         cs.fds
+            .lock()
             .dup_to(oldfd as u32, newfd as u32)
             .map(|fd| fd as u64)
     })
@@ -3158,10 +3163,10 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     compat::with_current_compat(|cs| {
-        let fd = cs.fds.dup_to(oldfd as u32, newfd as u32)?;
+        let fd = cs.fds.lock().dup_to(oldfd as u32, newfd as u32)?;
         // Единственный флаг dup3 — пометить новый дескриптор close-on-exec.
         if flags & O_CLOEXEC != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         }
         Ok(fd as u64)
     })
@@ -3190,17 +3195,17 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
                 return Err(Errno::EINVAL);
             }
             compat::with_current_compat(|cs| {
-                let newfd = cs.fds.dup_min(fd as u32, arg as u32)?;
-                cs.fds.set_cloexec(newfd, cmd == F_DUPFD_CLOEXEC);
+                let newfd = cs.fds.lock().dup_min(fd as u32, arg as u32)?;
+                cs.fds.lock().set_cloexec(newfd, cmd == F_DUPFD_CLOEXEC);
                 Ok(newfd as u64)
             })
             .unwrap_or(Err(Errno::EBADF))
         }
         F_GETFD => compat::with_current_compat(|cs| {
-            if cs.fds.get(fd as u32).is_none() {
+            if cs.fds.lock().get(fd as u32).is_none() {
                 return Err(Errno::EBADF);
             }
-            Ok(if cs.fds.is_cloexec(fd as u32) {
+            Ok(if cs.fds.lock().is_cloexec(fd as u32) {
                 FD_CLOEXEC
             } else {
                 0
@@ -3208,10 +3213,10 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
         })
         .unwrap_or(Err(Errno::EBADF)),
         F_SETFD => compat::with_current_compat(|cs| {
-            if cs.fds.get(fd as u32).is_none() {
+            if cs.fds.lock().get(fd as u32).is_none() {
                 return Err(Errno::EBADF);
             }
-            cs.fds.set_cloexec(fd as u32, arg & FD_CLOEXEC != 0);
+            cs.fds.lock().set_cloexec(fd as u32, arg & FD_CLOEXEC != 0);
             Ok(0)
         })
         .unwrap_or(Err(Errno::EBADF)),
@@ -3221,7 +3226,8 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
             // stdin — терминал текущей консольной сессии (окно ≠ boot-shell).
             let session = crate::drivers::session::current();
             compat::with_current_compat(|cs| {
-                let obj = cs.fds.get_mut(fd as u32).ok_or(Errno::EBADF)?;
+                let mut fds = cs.fds.lock();
+                let obj = fds.get_mut(fd as u32).ok_or(Errno::EBADF)?;
                 if cmd == F_GETFL {
                     let nb = match &*obj {
                         OpenObject::PipeRead(e) | OpenObject::PipeWrite(e) => e.nonblocking(),
@@ -3258,7 +3264,7 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
                         }
                         _ => {}
                     }
-                    cs.fds.set_nonblocking_flag(fd as u32, on);
+                    fds.set_nonblocking_flag(fd as u32, on);
                     Ok(0)
                 }
             })
@@ -3562,10 +3568,10 @@ pub fn sys_pipe2(pipefd: u64, flags: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(pipefd, 8)?;
     let pair = compat::with_current_compat(|cs| {
         // F-r4-life-3: table full → EMFILE, а не рост за FD_TABLE_LIMIT.
-        let p = cs.fds.pipe(flags & O_NONBLOCK != 0)?;
+        let p = cs.fds.lock().pipe(flags & O_NONBLOCK != 0)?;
         if flags & O_CLOEXEC != 0 {
-            cs.fds.set_cloexec(p.0, true);
-            cs.fds.set_cloexec(p.1, true);
+            cs.fds.lock().set_cloexec(p.0, true);
+            cs.fds.lock().set_cloexec(p.1, true);
         }
         Ok::<(u32, u32), Errno>(p)
     })
@@ -3947,10 +3953,10 @@ pub fn sys_socketpair(domain: u64, sock_type: u64, protocol: u64, sv: u64) -> Re
     }
     check_user_ptr_writable(sv, 8)?;
     let pair = compat::with_current_compat(|cs| {
-        let p = cs.fds.socketpair(sock_type & SOCK_NONBLOCK != 0)?;
+        let p = cs.fds.lock().socketpair(sock_type & SOCK_NONBLOCK != 0)?;
         if sock_type & SOCK_CLOEXEC != 0 {
-            cs.fds.set_cloexec(p.0, true);
-            cs.fds.set_cloexec(p.1, true);
+            cs.fds.lock().set_cloexec(p.0, true);
+            cs.fds.lock().set_cloexec(p.1, true);
         }
         Ok::<(u32, u32), Errno>(p)
     })

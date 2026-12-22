@@ -138,12 +138,12 @@ pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
                 bound_port: AtomicU32::new(0),
                 listening: AtomicBool::new(false),
             });
-            let fd = cs.fds.alloc_with_flags(
+            let fd = cs.fds.lock().alloc_with_flags(
                 OpenObject::InetTcp(sock),
                 crate::task::fd::O_RDWR | (ty & SOCK_NONBLOCK),
             )?;
             if cloexec {
-                cs.fds.set_cloexec(fd, true);
+                cs.fds.lock().set_cloexec(fd, true);
             }
             Ok(fd as u64)
         }
@@ -155,12 +155,12 @@ pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
                 peer: crate::sync::spinlock::Spinlock::new(None),
                 bound: AtomicBool::new(false),
             });
-            let fd = cs.fds.alloc_with_flags(
+            let fd = cs.fds.lock().alloc_with_flags(
                 OpenObject::InetUdp(sock),
                 crate::task::fd::O_RDWR | (ty & SOCK_NONBLOCK),
             )?;
             if cloexec {
-                cs.fds.set_cloexec(fd, true);
+                cs.fds.lock().set_cloexec(fd, true);
             }
             Ok(fd as u64)
         }
@@ -178,7 +178,7 @@ fn bind_errno(e: net::BindError) -> Errno {
 
 /// Достать объект AF_INET-сокета по fd (ровно один из двух вариантов).
 fn inet_object(fd: u64) -> (Option<Arc<InetTcp>>, Option<Arc<InetUdp>>) {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetTcp(t)) => (Some(Arc::clone(t)), None),
         Some(OpenObject::InetUdp(u)) => (None, Some(Arc::clone(u))),
         _ => (None, None),
@@ -249,14 +249,15 @@ pub fn sys_listen_inet(fd: u64, _backlog: u64) -> Result<u64, Errno> {
 /// `connect` на AF_INET TCP fd.
 pub fn sys_connect_tcp(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
     let remote = parse_sockaddr_ep(addr, len)?;
-    let (sock, nonblocking) = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
-        Some(OpenObject::InetTcp(t)) => {
-            Some((Arc::clone(t), t.nonblocking.load(Ordering::Relaxed)))
-        }
-        _ => None,
-    })
-    .unwrap_or(None)
-    .ok_or(Errno::ENOTSOCK)?;
+    let (sock, nonblocking) =
+        compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+            Some(OpenObject::InetTcp(t)) => {
+                Some((Arc::clone(t), t.nonblocking.load(Ordering::Relaxed)))
+            }
+            _ => None,
+        })
+        .unwrap_or(None)
+        .ok_or(Errno::ENOTSOCK)?;
 
     let mut guard = sock.handle.lock();
     if guard.is_some() {
@@ -393,7 +394,7 @@ pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
 /// владение, закрытие последнего fd — потеря владения и повод разбудить
 fn tcp_socket_owned(sock: &Arc<InetTcp>) -> bool {
     let id = Arc::as_ptr(sock) as usize;
-    compat::with_current_compat(|cs| cs.fds.holds_inet_tcp(id)).unwrap_or(false)
+    compat::with_current_compat(|cs| cs.fds.lock().holds_inet_tcp(id)).unwrap_or(false)
 }
 
 /// `close` на AF_INET TCP fd.
@@ -420,7 +421,7 @@ pub fn tcp_apply_shutdown(sock: &Arc<InetTcp>, read: bool, write: bool) {
 }
 
 fn tcp_sock(fd: u64) -> Result<Arc<InetTcp>, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetTcp(t)) => Some(Arc::clone(t)),
         _ => None,
     })
@@ -449,7 +450,7 @@ pub fn udp_write_fd(fd: u64, data: &[u8]) -> Result<usize, Errno> {
 // ── UDP (путь резолвера glibc) ──────────────────────────────────────────────
 
 fn udp_sock(fd: u64) -> Result<Arc<InetUdp>, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetUdp(u)) => Some(Arc::clone(u)),
         _ => None,
     })

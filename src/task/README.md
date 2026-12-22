@@ -119,6 +119,19 @@
   `Arc`-ом сигнальной таблицы; `/proc/<pid>/task` (`src/vfs/procfs.rs`, срез 6) листает
   живые треды группы через `compat::thread_group_pids(tgid)`, а `task/<tid>` — это тот
   же VFS-объект, что `/proc/<tid>` (контракт `docs/procfs.md` §13).
+- `CompatState.fds` — `Arc<Spinlock<FdTable>>`: `clone(CLONE_FILES)` разделяет
+  таблицу, в том числе новые open/close и FD_CLOEXEC, а clone без этого бита и
+  обычный fork копируют её. Exec сначала отделяет таблицу, затем применяет
+  close-on-exec; выход одного потока не закрывает fd выживших. Порядок локов
+  `COMPAT_STATES -> fds`; guarded `OpenObject` не выходит из замыкания, I/O/yield
+  выполняются после отпускания обоих локов. Это не исправляет историческое
+  отклонение dup/fork: offset обычного файла в **разных** таблицах пока копируется,
+  а не разделяется через Linux open-file-description. In-QEMU регрессия —
+  `task::CLONE_FILES shared table and private fork lifetime`.
+- `vfork` (58) использует механизм `clone(CLONE_VM|CLONE_VFORK)` с сохранённым
+  RSP родителя. Родитель ждёт exec/exit ребёнка, память на этом пути пока COW:
+  изменения ребёнка до exec не видны родителю. `wait4` ищет детей по TGID,
+  поэтому отдельный поток может собирать статус процесса.
 - Адресное пространство (гибридный IPC S3): `CompatState.pml4` публикует физический
   PML4 процесса, `compat::compat_pml4(pid)` отдаёт его только для ненулевого
   выровненного неядерного адреса (иначе `None` — отказ, а не обход физического нуля).

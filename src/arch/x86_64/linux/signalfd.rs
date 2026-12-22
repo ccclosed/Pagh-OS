@@ -31,9 +31,10 @@ fn create(mask: u64, flags: u64) -> Result<u64, Errno> {
     let fd = compat::with_current_compat(|cs| {
         let fd = cs
             .fds
+            .lock()
             .alloc_with_flags(OpenObject::Signalfd { mask }, O_RDWR | (flags & O_NONBLOCK))?;
         if flags & SFD_CLOEXEC != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         }
         Ok::<u64, Errno>(fd as u64)
     })
@@ -63,7 +64,7 @@ pub fn sys_signalfd4(fd: u64, mask: u64, sizemask: u64, flags: u64) -> Result<u6
 }
 
 fn update(fd: u64, mask: u64) -> Result<u64, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::Signalfd { mask: state }) => {
             *state.lock() = mask;
             Some(fd)
