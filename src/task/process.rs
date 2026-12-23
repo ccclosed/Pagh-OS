@@ -264,8 +264,68 @@ pub enum RunError {
     AccessDenied,
 }
 
-/// Прочитать всё содержимое файла ext2, достижимого через VFS по `path`.
-fn read_file_all(path: &str) -> Result<Vec<u8>, RunError> {
+/// Временный буфер ELF — живёт только до окончания загрузки.
+enum ImageBytes {
+    Heap(Vec<u8>),
+    Frames { base: u64, pages: usize, len: usize },
+}
+
+impl ImageBytes {
+    // Большой ELF занимает больше половины фиксированной кучи; уже после
+    // первого запуска её крупнейшая свободная дыра может быть меньше образа.
+    // Оставляем кучу под метаданные и пробуем отдельно временный буфер PMM.
+    fn new(size: usize) -> Result<Self, RunError> {
+        if size >= 32 * 1024 * 1024 {
+            let pages = size.div_ceil(PAGE_SIZE as usize);
+            if let Some(base) = pmm::alloc_frames_contiguous(pages) {
+                // SAFETY: все pages кадров принадлежат новому буферу в HHDM.
+                unsafe { core::ptr::write_bytes(vmm::phys_to_virt(base) as *mut u8, 0, size) };
+                return Ok(Self::Frames {
+                    base,
+                    pages,
+                    len: size,
+                });
+            }
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| RunError::LoadFailed("ELF: out of memory"))?;
+        data.resize(size, 0);
+        Ok(Self::Heap(data))
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(data) => data,
+            // SAFETY: единственный владелец непрерывных, инициализированных кадров.
+            Self::Frames { base, len, .. } => unsafe {
+                core::slice::from_raw_parts_mut(vmm::phys_to_virt(*base) as *mut u8, *len)
+            },
+        }
+    }
+}
+
+impl core::ops::Deref for ImageBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Heap(data) => data,
+            // SAFETY: HHDM доступен во всех CR3, кадры живут до Drop.
+            Self::Frames { base, len, .. } => unsafe {
+                core::slice::from_raw_parts(vmm::phys_to_virt(*base) as *const u8, *len)
+            },
+        }
+    }
+}
+
+impl Drop for ImageBytes {
+    fn drop(&mut self) {
+        if let Self::Frames { base, pages, .. } = self {
+            pmm::free_frames_contiguous(*base, *pages);
+        }
+    }
+}
+
+fn read_file_all(path: &str) -> Result<ImageBytes, RunError> {
     // Разыменовывать символические ссылки: образ Debian обычно достижим через
     // Обход проверяет креденшелы: `execve(2)` не должен достигать образа через
     let may_search = |node: &Arc<dyn crate::vfs::VfsNode>| {
@@ -288,19 +348,15 @@ fn read_file_all(path: &str) -> Result<Vec<u8>, RunError> {
     if size as u64 > ElfLoader::MAX_IMAGE_BYTES {
         return Err(RunError::LoadFailed("ELF: image too large"));
     }
-    let mut data = Vec::new();
-    data.try_reserve_exact(size)
-        .map_err(|_| RunError::LoadFailed("ELF: image too large"))?;
-    data.resize(size, 0u8);
+    let mut data = ImageBytes::new(size)?;
     let mut off: usize = 0;
     while off < size {
-        match node.read(off as u64, &mut data[off..]) {
-            Ok(0) => break, // короткое чтение / EOF
+        match node.read(off as u64, &mut data.bytes_mut()[off..]) {
+            Ok(0) => return Err(RunError::LoadFailed("ELF: short read")),
             Ok(n) => off += n,
             Err(_) => return Err(RunError::NotFound),
         }
     }
-    data.truncate(off);
     Ok(data)
 }
 
@@ -355,7 +411,7 @@ fn elf_interpreter_path(data: &[u8]) -> Result<Option<String>, RunError> {
 }
 
 /// Разрешить ELF-интерпретатор: вернуть **гостевой** путь интерпретатора,
-fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, Vec<u8>)>, RunError> {
+fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, ImageBytes)>, RunError> {
     let Some(path) = elf_interpreter_path(data)? else {
         return Ok(None);
     };
@@ -487,7 +543,7 @@ fn run_linux_binary_inner(
     // ── 3–6. Запуск, чувствительный к CR3, с выключенными прерываниями ─────────
     crate::arch::cpu::without_interrupts(|| {
         // 3. Загрузить ELF в свежий пользовательский PML4 (сегменты USER_ACCESSIBLE, R7.6).
-        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| d.as_slice()))?;
+        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| &d[..]))?;
         let elf = loaded.elf;
 
         // 4. Построить начальный SysV-стек и отобразить его (USER_ACCESSIBLE, R7.6).
@@ -620,7 +676,7 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
         .map(|(_, disk_path, _)| path_ino(disk_path))
         .unwrap_or(0);
     crate::arch::cpu::without_interrupts(|| {
-        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| d.as_slice()))?;
+        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| &d[..]))?;
         let elf = loaded.elf;
         let aux = AuxInputs {
             phdr: elf.phdr_vaddr,
