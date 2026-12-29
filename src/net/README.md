@@ -51,6 +51,13 @@ net-поток или bounded locked-step помпы); из IRQ-контекст
 - TCP: `tcp_connect / tcp_connect_buffered / tcp_established / tcp_send_chunk / tcp_recv_chunk /
   tcp_rx_at_eof / tcp_close`.
 - UDP: `udp_open / udp_sendto / udp_recvfrom / udp_remove`; эфемерные порты 49152..=65535.
+  `udp_next_len` возвращает размер первой датаграммы без извлечения: `Some(0)`
+  означает пустую датаграмму, `None` — пустую очередь. `udp_recvfrom` отдаёт
+  целую датаграмму с адресом источника, поэтому Linux-слой знает исходную
+  длину даже при усечении до размера буфера пользователя (`MSG_TRUNC`).
+- `tcp_status` даёт снимок состояния соединения для `poll`/`epoll`,
+  `tcp_peek_chunk` читает без снятия байтов с очереди (`MSG_PEEK`). Локальные
+  соединения на `127.0.0.1` обслуживает [Linux-слой](../arch/README.md).
 - `resolve(hostname) -> Option<IpAddr>` — литералы сразу; затем **A первым, AAAA фоллбэк**
   (slirp отвечает AAAA, но не роутит v6 — регрессионный фикс); ретрансмит 100 мс, дедлайн ~700 мс.
 - `ping(addr) -> Option<u64>`, `nc_echo(remote, payload)`, `udp_echo_enable(port)`,

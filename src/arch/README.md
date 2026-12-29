@@ -42,9 +42,10 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `stat.rs` | Кодирование `struct stat` (`LinuxStat`) для `stat`/`fstat`/`newfstatat` |
 | `dirent.rs` | Чистая упаковка `linux_dirent64` для `getdents64` |
 | `epoll_sys.rs` | `clock_getres`, `eventfd2`, `epoll_create1/ctl/wait` |
-| `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, семейство futex |
+| `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, `fork` (nr 57 через `clone(SIGCHLD)` с COW), `vfork`, семейство futex. Для `fork`/`vfork` нужен кадр `syscall_entry` с сохранённым RSP. |
 | `unix_sock.rs` | AF_UNIX stream-сокеты: socket/connect/accept/bind/listen/socketpair; реестр слушателей по пути, байтовые очереди; `endpoint_wait_verdict` — пробуждение блокирующего ЧТЕНИЯ (`EBADF`/EOF), `endpoint_write_verdict` — блокирующей ЗАПИСИ (закрытый пишущий fd → `EBADF`); `sys_shutdown` (nr 48) — полузакрытие направления |
 | `inet_sock.rs` | AF_INET TCP/UDP поверх собственного стека (`net::`) — curl, glibc resolver/DNS; `tcp_apply_shutdown` — `shutdown(SHUT_WR)` шлёт FIN, оставляя сокет принимающим; `bind`/`listen` с порт-гейтом (`< 1024` — только root, `EACCES`) и raw-гейтом `SOCK_RAW` (`EPERM`); резервирование порта в таблице стека (`EADDRINUSE`) |
+| `inet_loopback.rs` | Локальные TCP-соединения на `127.0.0.1`: очередь `accept`, два однонаправленных канала и проверка готовности. Порт занят до закрытия последней копии fd. Этот путь работает и без сетевой карты. |
 | `sock_shutdown.rs` | Чистая политика `shutdown(2)` (nr 48): порядок отказов (`EBADF` → `ENOTSOCK` → `EINVAL` → `ENOTCONN`) и что значит каждый флаг направления для read/write/poll (хост-тестируемая, свойство `p60`) |
 | `rtc.rs` | Чтение CMOS RTC (порты 0x70/0x71) |
 | `timeconv.rs` | Чистый BCD-декод и civil-date → Unix-seconds (хост-тестируемый) |
@@ -96,6 +97,19 @@ musl `raise()` получит его после восстановления м�
 - `pat`: `init()` — PAT-детект и WC-записи `IA32_PAT`; `memory::pat::{wc_supported, wc_pte_flags, fallback_pte_flags}`.
 
 ## Как работает
+
+### Общие страницы файлов и уведомления
+
+Для `MAP_SHARED` обычного файла на ext2 `mem_sys.rs` получает у VFS ссылку
+на страницу до установки PTE. Обращения к диску идут вне блокировок таблицы
+fd и карты памяти. Связь с файлом сохраняется в отображении после `close`:
+`msync` может записать изменения и после закрытия исходного дескриптора.
+Блокировки диапазонов `fcntl` имеют отдельное время жизни (см. ниже).
+
+`inotify_init[1]` создаёт fd с очередью `vfs::notify`. `inotify_add_watch`
+привязывает наблюдение к inode. `poll` и `select` показывают готовность,
+когда очередь содержит события. Поддерживаемые события и пределы описаны
+в [VFS](../vfs/README.md).
 
 ### Блокировки диапазонов файлов
 

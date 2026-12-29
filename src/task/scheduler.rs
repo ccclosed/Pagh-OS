@@ -838,7 +838,24 @@ pub extern "C" fn scheduler_yield_switch(current_rsp: u64) -> u64 {
 /// планировщик продолжает другие, — он НЕ должен останавливать весь CPU. При
 /// Прерывания в цикле ОБЯЗАНЫ оставаться включёнными, иначе таймер не сработает и
 pub fn request_exit(pid: u64) {
+    crate::arch::cpu::without_interrupts(|| request_exit_locked(pid));
+}
+
+fn request_exit_locked(pid: u64) {
     crate::task::compat::remove_compat(pid);
+    // Задача, уже лежащая в очереди, не должна вернуться в ring 3 с очищенным
+    // TLS. В очередь reap передаём CR3 самой жертвы, как для STOPPED_TASKS.
+    let queued = {
+        let mut q = READY_QUEUE.lock();
+        q.iter()
+            .position(|t| t.pid == pid)
+            .and_then(|i| q.remove(i))
+    };
+    if let Some(t) = queued {
+        STOP_REQUESTED.lock().remove(&pid);
+        pend_reap_with(pid, t.cr3);
+        return;
+    }
     if let Some((_rsp, cr3)) = take_stopped_frame(pid) {
         STOP_REQUESTED.lock().remove(&pid);
         crate::trace!("[SCHED] parked task {} killed", pid);

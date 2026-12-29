@@ -23,7 +23,7 @@ fn action_strategy() -> impl Strategy<Value = SignalAction> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// encode → decode round-trips every saved GPR and the new mask, and the
+    /// encode → decode round-trips every saved GPR and the original mask, and the
     /// frame carries pretcode/siginfo at their ABI offsets.
     #[test]
     fn frame_roundtrip(
@@ -80,11 +80,20 @@ proptest! {
         let on_alt = action.flags & SA_ONSTACK != 0
             && alt.flags & SS_DISABLE == 0
             && alt.size >= MINSIGSTKSZ;
-        if on_alt {
+        if on_alt && !(rsp > alt.sp && rsp <= alt.sp+alt.size) {
             prop_assert!(f >= alt.sp && f + RT_SIGFRAME_SIZE <= alt.sp + alt.size);
         } else {
-            prop_assert!(f + RT_SIGFRAME_SIZE <= rsp);
+            prop_assert!(f + RT_SIGFRAME_SIZE + 128 <= rsp);
         }
+    }
+
+    #[test]
+    fn nodefer_only_removes_the_implicit_bit(sig in 1u64..=64, action in action_strategy()) {
+        let bit = 1u64 << (sig - 1);
+        let normal = SignalAction { flags: action.flags & !SA_NODEFER, ..action };
+        let nested = SignalAction { flags: action.flags | SA_NODEFER, ..action };
+        prop_assert_eq!(handler_mask(sig, &normal), action.mask | bit);
+        prop_assert_eq!(handler_mask(sig, &nested), action.mask);
     }
 
     /// The unblockable invariant: no `sigprocmask` operation can ever leave
@@ -96,4 +105,14 @@ proptest! {
             None => prop_assert!(how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK),
         }
     }
+}
+
+#[test]
+fn nested_onstack_frames_preserve_the_outer_handler_and_red_zone() {
+    let action = SignalAction { flags: SA_ONSTACK, ..Default::default() };
+    let alt = SigAltStack { sp: 0x20000, size: 0x4000, flags: 0 };
+    let outer = frame_location(0x40000, &action, &alt);
+    let inner = frame_location(outer - 64, &action, &alt);
+    assert!(inner >= alt.sp && inner + RT_SIGFRAME_SIZE + 128 <= outer - 64);
+    assert_eq!(inner % 16, 8);
 }

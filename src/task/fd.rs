@@ -99,8 +99,37 @@ pub enum ScmReadResult {
     Eof,
 }
 impl PipeEndpoint {
+    /// Ровно один читатель и писатель. Две такие пары образуют полнодуплексное
+    /// локальное соединение, `pipe2` кладёт одну пару в таблицу вызывающего.
+    pub(crate) fn pair(nonblocking: bool) -> (Arc<Self>, Arc<Self>) {
+        let state = Arc::new(Spinlock::new(PipeState::new()));
+        let end = |read_end| {
+            Arc::new(Self {
+                state: Arc::clone(&state),
+                read_end,
+                nonblocking,
+            })
+        };
+        (end(true), end(false))
+    }
+
     pub fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    /// MSG_PEEK для локального TCP: оставляет счётчик чтения и очередь целыми.
+    pub fn peek(&self, dst: &mut [u8]) -> PipeReadResult {
+        let s = self.state.lock();
+        if !s.bytes.is_empty() {
+            let n = dst.len().min(s.bytes.len());
+            for (slot, b) in dst.iter_mut().zip(&s.bytes) {
+                *slot = *b;
+            }
+            PipeReadResult::Data(n)
+        } else if sock_shutdown::read_at_eof(s.writers, s.read_shut, s.write_shut) {
+            PipeReadResult::Eof
+        } else {
+            PipeReadResult::WouldBlock
+        }
     }
     pub fn read(&self, dst: &mut [u8]) -> PipeReadResult {
         let mut s = self.state.lock();
@@ -662,17 +691,7 @@ impl FdTable {
     }
 
     pub fn pipe(&mut self, nonblocking: bool) -> Result<(u32, u32), Errno> {
-        let state = Arc::new(Spinlock::new(PipeState::new()));
-        let r = Arc::new(PipeEndpoint {
-            state: Arc::clone(&state),
-            read_end: true,
-            nonblocking,
-        });
-        let w = Arc::new(PipeEndpoint {
-            state,
-            read_end: false,
-            nonblocking,
-        });
+        let (r, w) = PipeEndpoint::pair(nonblocking);
         let extra = if nonblocking { O_NONBLOCK } else { 0 };
         let rfd = self.alloc_with_flags(OpenObject::PipeRead(r), O_RDONLY | extra)?;
         // F-r4-life-3: если второй конец не влез в предел, первый обязан быть

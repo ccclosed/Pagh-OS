@@ -78,22 +78,24 @@ impl UdpTable {
         false // no listener (an ICMP port-unreachable would go here)
     }
 
+    /// Снять пакет целиком: длина и источник относятся к одной датаграмме
+    /// даже при нескольких читателях одного сокета.
+    pub(crate) fn pop(&mut self, h: usize) -> Option<(Vec<u8>, IpEndpoint)> {
+        self.socks.get_mut(h)?.as_mut()?.rx.pop_front()
+    }
+
     /// Принять одну датаграмму, если есть. Возвращает `(len, sender_endpoint)`.
     pub fn recv(&mut self, h: usize, dst: &mut [u8]) -> Option<(usize, IpEndpoint)> {
-        let sock = self.socks.get_mut(h)?.as_mut()?;
-        let (data, ep) = sock.rx.pop_front()?;
+        let (data, ep) = self.pop(h)?;
         let n = core::cmp::min(data.len(), dst.len());
         dst[..n].copy_from_slice(&data[..n]);
         Some((n, ep))
     }
 
-    #[allow(dead_code)]
-    pub fn has_pending(&self, h: usize) -> bool {
-        self.socks
-            .get(h)
-            .and_then(|s| s.as_ref())
-            .map(|s| !s.rx.is_empty())
-            .unwrap_or(false)
+    /// `Some(0)` — готовая пустая датаграмма, `None` — пустая очередь.
+    pub fn next_len(&self, h: usize) -> Option<usize> {
+        let (data, _) = self.socks.get(h)?.as_ref()?.rx.front()?;
+        Some(data.len())
     }
 
     #[allow(dead_code)]
@@ -479,7 +481,7 @@ mod tests {
         t.close(a);
         let c = t.open(1002);
         assert_eq!(c, a, "slot reuse");
-        assert!(t.has_pending(b) == false);
+        assert_eq!(t.next_len(b), None);
     }
 
     #[test]
@@ -492,7 +494,7 @@ mod tests {
         let (n, ep) = t.recv(h, &mut buf).unwrap();
         assert_eq!(n, 3);
         assert_eq!(ep, src);
-        assert!(!t.has_pending(h));
+        assert_eq!(t.next_len(h), None);
     }
 
     #[test]

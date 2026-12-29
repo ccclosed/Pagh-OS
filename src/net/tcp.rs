@@ -281,6 +281,14 @@ impl TcpSock {
         n
     }
 
+    /// Не двигает окно при MSG_PEEK.
+    pub fn peek_slice(&self, dst: &mut [u8]) -> usize {
+        for (slot, b) in dst.iter_mut().zip(&self.rx) {
+            *slot = *b;
+        }
+        dst.len().min(self.rx.len())
+    }
+
     /// Drain received bytes into `dst`. Returns bytes copied. Flags a
     pub fn recv_slice(&mut self, dst: &mut [u8]) -> usize {
         let n = core::cmp::min(dst.len(), self.rx.len());
@@ -1574,6 +1582,9 @@ mod tests {
             s.rx.push_back(*b);
         }
         let mut buf = [0u8; 4];
+        assert_eq!(s.peek_slice(&mut buf), 4);
+        assert_eq!(&buf, b"abcd");
+        assert_eq!(s.peek_slice(&mut buf[..2]), 2);
         assert_eq!(s.recv_slice(&mut buf), 4);
         assert_eq!(&buf, b"abcd");
         assert_eq!(s.recv_slice(&mut buf), 2);

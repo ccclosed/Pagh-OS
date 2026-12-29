@@ -26,6 +26,8 @@ pub const INT_MAX: u64 = 0x7fff_ffff;
 
 /// `MSG_CTRUNC`: на приёме часть ancillary data не поместилась в буфер.
 pub const MSG_CTRUNC: u32 = 0x8;
+/// Датаграмма не поместилась; как входной флаг запрашивает полную длину.
+pub const MSG_TRUNC: u32 = 0x20;
 /// `MSG_DONTWAIT`: разовая неблокирующая операция.
 pub const MSG_DONTWAIT: u32 = 0x40;
 /// `MSG_EOR`: на SOCK_STREAM семантика конца записи, принимается как no-op.

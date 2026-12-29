@@ -8,8 +8,15 @@ use crate::net::{self, IpEndpoint};
 use crate::task::compat;
 use crate::task::fd::OpenObject;
 
+#[path = "inet_loopback.rs"]
+mod loopback;
+
 pub const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
+
+pub(super) fn is_inet_family(domain: u64) -> bool {
+    matches!(domain, AF_INET | AF_INET6)
+}
 
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
@@ -21,8 +28,6 @@ const SOCK_CLOEXEC: u64 = 0o_2000000;
 const SOL_SOCKET: u64 = 1;
 const SO_ERROR: u64 = 4;
 const SO_TYPE: u64 = 3;
-
-const EINPROGRESS_ERR: u32 = 115; // используется через отображение Errno ниже
 
 /// Один AF_INET stream-сокет. `handle` равен `None` до connect(2).
 pub struct InetTcp {
@@ -39,10 +44,31 @@ pub struct InetTcp {
     pub bound_port: AtomicU32,
     /// `listen(2)` был вызван: сокет принимает соединения.
     pub listening: AtomicBool,
+    /// Локальный TCP-транспорт не занимает слот сетевого устройства.
+    local: crate::sync::spinlock::Spinlock<Option<loopback::Endpoint>>,
+}
+
+impl InetTcp {
+    fn new(nonblocking: bool) -> Self {
+        Self {
+            handle: crate::sync::spinlock::Spinlock::new(None),
+            nonblocking: AtomicBool::new(nonblocking),
+            so_error: AtomicU32::new(0),
+            connected: AtomicBool::new(false),
+            eof: AtomicBool::new(false),
+            read_shut: AtomicBool::new(false),
+            write_shut: AtomicBool::new(false),
+            bound_port: AtomicU32::new(0),
+            listening: AtomicBool::new(false),
+            local: crate::sync::spinlock::Spinlock::new(None),
+        }
+    }
 }
 
 /// Один AF_INET datagram-сокет, привязанный к эфемерному локальному порту.
 pub struct InetUdp {
+    /// Семейство fd сохраняется, даже когда ::ffff:a.b.c.d ушёл в стек как IPv4.
+    ipv6: bool,
     /// Текущий UDP-хэндл: `bind(2)` перепривязывает сокет на другой порт,
     pub handle: AtomicUsize,
     pub nonblocking: AtomicBool,
@@ -50,6 +76,42 @@ pub struct InetUdp {
     pub peer: crate::sync::spinlock::Spinlock<Option<IpEndpoint>>,
     /// `bind(2)` уже вызван; повторный — `EINVAL`, как в Linux.
     pub bound: AtomicBool,
+}
+
+/// На проводе IPv4, но recvfrom/getpeername на dual-stack fd должны вернуть
+/// sockaddr_in6. В частности, musl сверяет семейство и адрес с nameserver.
+fn socket_endpoint(ep: IpEndpoint, ipv6: bool) -> IpEndpoint {
+    if let (true, net::IpAddr::V4(v4)) = (ipv6, ep.addr) {
+        let mut octets = [0; 16];
+        octets[10..12].fill(0xff);
+        octets[12..].copy_from_slice(&v4.octets());
+        return IpEndpoint::new(net::IpAddr::V6(net::Ipv6Addr(octets)), ep.port);
+    }
+    ep
+}
+
+impl InetUdp {
+    pub(super) fn next_len(&self) -> Option<usize> {
+        net::udp_next_len(self.handle.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn readiness(&self, events: u32) -> u32 {
+        const IN: u32 = 1;
+        const OUT: u32 = 4;
+        events
+            & if self.next_len().is_some() {
+                IN | OUT
+            } else {
+                OUT
+            }
+    }
+}
+
+impl Drop for InetUdp {
+    fn drop(&mut self) {
+        // Последняя ссылка (включая dup/CLONE_FILES и выполняющийся recv).
+        net::udp_remove(*self.handle.get_mut());
+    }
 }
 
 /// Разобрать `sockaddr_in` ИЛИ `sockaddr_in6` в [`IpEndpoint`].
@@ -106,9 +168,9 @@ fn parse_sockaddr_in(addr: u64, len: u64) -> Result<(u16, [u8; 4]), Errno> {
     Ok((port, octets))
 }
 
-/// `socket(AF_INET, ...)`: STREAM → ленивый TCP-слот, DGRAM → привязанный UDP-сокет.
+/// `socket(AF_INET[6], ...)`: STREAM → ленивый TCP-слот, DGRAM → привязанный UDP-сокет.
 pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
-    if domain != AF_INET && domain != AF_INET6 {
+    if !is_inet_family(domain) {
         return Err(Errno::EAFNOSUPPORT);
     }
     let base = ty & SOCK_TYPE_MASK;
@@ -127,17 +189,7 @@ pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
     let cloexec = ty & SOCK_CLOEXEC != 0;
     compat::with_current_compat(|cs| match base {
         SOCK_STREAM => {
-            let sock = Arc::new(InetTcp {
-                handle: crate::sync::spinlock::Spinlock::new(None),
-                nonblocking: AtomicBool::new(nonblocking),
-                so_error: AtomicU32::new(0),
-                connected: AtomicBool::new(false),
-                eof: AtomicBool::new(false),
-                read_shut: AtomicBool::new(false),
-                write_shut: AtomicBool::new(false),
-                bound_port: AtomicU32::new(0),
-                listening: AtomicBool::new(false),
-            });
+            let sock = Arc::new(InetTcp::new(nonblocking));
             let fd = cs.fds.lock().alloc_with_flags(
                 OpenObject::InetTcp(sock),
                 crate::task::fd::O_RDWR | (ty & SOCK_NONBLOCK),
@@ -150,6 +202,7 @@ pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
         _ => {
             let handle = net::udp_open().map_err(|_| Errno::ENOMEM)?;
             let sock = Arc::new(InetUdp {
+                ipv6: domain == AF_INET6,
                 handle: AtomicUsize::new(handle),
                 nonblocking: AtomicBool::new(nonblocking),
                 peer: crate::sync::spinlock::Spinlock::new(None),
@@ -187,11 +240,15 @@ fn inet_object(fd: u64) -> (Option<Arc<InetTcp>>, Option<Arc<InetUdp>>) {
 }
 
 /// `bind` (49) на AF_INET/INET6-сокете.
-/// Локальный адрес: у стека один интерфейс, поэтому принимается только
+/// Для TCP 127.0.0.1 всегда остаётся внутри машины. Wildcard обслуживает NET.
 pub fn sys_bind_inet(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
     let ep = parse_sockaddr_ep(addr, len)?;
     if !compat::current_creds().may_bind_port(ep.port) {
         return Err(Errno::EACCES);
+    }
+    if ep.addr == loopback::LOCALHOST {
+        let sock = tcp_sock(fd).map_err(|_| Errno::EADDRNOTAVAIL)?;
+        return loopback::bind(&sock, ep.port);
     }
     let wildcard = match ep.addr {
         net::IpAddr::V4(a) => a == net::Ipv4Addr::UNSPECIFIED,
@@ -225,7 +282,7 @@ pub fn sys_bind_inet(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
 }
 
 /// `listen` (50) на AF_INET TCP-сокете.
-pub fn sys_listen_inet(fd: u64, _backlog: u64) -> Result<u64, Errno> {
+pub fn sys_listen_inet(fd: u64, backlog: u64) -> Result<u64, Errno> {
     let (tcp, udp) = inet_object(fd);
     let Some(sock) = tcp else {
         return if udp.is_some() {
@@ -234,6 +291,9 @@ pub fn sys_listen_inet(fd: u64, _backlog: u64) -> Result<u64, Errno> {
             Err(Errno::ENOTSOCK)
         };
     };
+    if let Some(result) = loopback::listen(&sock, backlog) {
+        return result;
+    }
     if sock.listening.load(Ordering::Relaxed) {
         return Ok(0);
     }
@@ -259,12 +319,23 @@ pub fn sys_connect_tcp(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
         .unwrap_or(None)
         .ok_or(Errno::ENOTSOCK)?;
 
+    if let net::IpAddr::V4(ip) = remote.addr {
+        if ip.octets()[0] == 127 {
+            if remote.addr != loopback::LOCALHOST {
+                return Err(Errno::ECONNREFUSED);
+            }
+            return loopback::connect(&sock, remote.port);
+        }
+    }
+    if sock.local.lock().is_some() {
+        return Err(Errno::EISCONN);
+    }
     let mut guard = sock.handle.lock();
     if guard.is_some() {
         return Err(Errno::EISCONN);
     }
     let handle = net::tcp_connect_buffered(remote, 16 * 1024, 16 * 1024).map_err(|_| {
-        sock.so_error.store(EINPROGRESS_ERR, Ordering::Relaxed);
+        sock.so_error.store(0, Ordering::Relaxed);
         Errno::ENETUNREACH
     })?;
     *guard = Some(handle);
@@ -272,7 +343,7 @@ pub fn sys_connect_tcp(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
 
     if nonblocking {
         // POSIX неблокирующий connect: завершение всплывает через SO_ERROR.
-        sock.so_error.store(EINPROGRESS_ERR, Ordering::Relaxed);
+        sock.so_error.store(0, Ordering::Relaxed);
         return Err(Errno::EINPROGRESS);
     }
 
@@ -304,11 +375,21 @@ pub fn sys_connect_tcp(fd: u64, addr: u64, len: u64) -> Result<u64, Errno> {
 /// `send`/`sendto`/`write` на AF_INET TCP fd.
 /// пробуждает ожидание `EBADF` (та же проверка владения, что у [`tcp_read`]).
 pub fn tcp_write(fd: u64, data: &[u8]) -> Result<usize, Errno> {
+    tcp_send(fd, data, false)
+}
+
+pub(super) fn tcp_send(fd: u64, data: &[u8], dontwait: bool) -> Result<usize, Errno> {
     let sock = tcp_sock(fd)?;
     if !sock.connected.load(Ordering::Relaxed) {
-        return Err(Errno::ENOTCONN);
+        sock.readiness(0);
+        if !sock.connected.load(Ordering::Relaxed) {
+            return Err(Errno::ENOTCONN);
+        }
     }
-    let nb = sock.nonblocking.load(Ordering::Relaxed);
+    let nb = dontwait || sock.nonblocking.load(Ordering::Relaxed);
+    if let Some(channel) = loopback::channel(&sock) {
+        return channel.write(&sock, data, nb);
+    }
     let mut sent_all: usize = 0;
     loop {
         // Половина, закрытая `shutdown(SHUT_WR)`, больше не принимает байты.
@@ -350,9 +431,21 @@ pub fn tcp_write(fd: u64, data: &[u8]) -> Result<usize, Errno> {
 
 /// `recv`/`read` на AF_INET TCP fd.
 pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+    tcp_recv(fd, dst, false, false)
+}
+
+pub(super) fn tcp_recv(
+    fd: u64,
+    dst: &mut [u8],
+    dontwait: bool,
+    peek: bool,
+) -> Result<usize, Errno> {
     let sock = tcp_sock(fd)?;
+    let nb = dontwait || sock.nonblocking.load(Ordering::Relaxed);
+    if let Some(channel) = loopback::channel(&sock) {
+        return channel.read(&sock, dst, nb, peek);
+    }
     let mut handle = sock.handle.lock().ok_or(Errno::ENOTCONN)?;
-    let nb = sock.nonblocking.load(Ordering::Relaxed);
     loop {
         // `shutdown(SHUT_RD)` закрывает приём: `recv` отвечает `0`, как после
         if sock.read_shut.load(Ordering::Relaxed) {
@@ -366,7 +459,11 @@ pub fn tcp_read(fd: u64, dst: &mut [u8]) -> Result<usize, Errno> {
         if sock.eof.load(Ordering::Relaxed) {
             return Ok(0);
         }
-        let n = net::tcp_recv_chunk(handle, dst);
+        let n = if peek {
+            net::tcp_peek_chunk(handle, dst)
+        } else {
+            net::tcp_recv_chunk(handle, dst)
+        };
         if n > 0 {
             return Ok(n);
         }
@@ -410,6 +507,15 @@ pub fn tcp_close_fd(fd: u64) {
 /// `sock.handle.lock()` берётся на один оператор (копия [`net::SocketHandle`])
 /// и отпускается до `NET`-лока внутри `tcp_shutdown_wr` — порядок «handle →
 pub fn tcp_apply_shutdown(sock: &Arc<InetTcp>, read: bool, write: bool) {
+    if let Some(channel) = loopback::channel(sock) {
+        if read {
+            channel.rx.shutdown_read();
+        }
+        if write {
+            channel.tx.shutdown_write();
+        }
+        return;
+    }
     if read {
         sock.read_shut.store(true, Ordering::Relaxed);
     }
@@ -420,7 +526,7 @@ pub fn tcp_apply_shutdown(sock: &Arc<InetTcp>, read: bool, write: bool) {
     }
 }
 
-fn tcp_sock(fd: u64) -> Result<Arc<InetTcp>, Errno> {
+pub(super) fn tcp_sock(fd: u64) -> Result<Arc<InetTcp>, Errno> {
     compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetTcp(t)) => Some(Arc::clone(t)),
         _ => None,
@@ -469,21 +575,74 @@ pub fn udp_sendto_fd(fd: u64, data: &[u8], addr: u64, len: u64) -> Result<usize,
         .map_err(|_| Errno::EIO)
 }
 
-/// `recvfrom` на AF_INET/INET6 UDP fd; возвращает (байты, эндпоинт-источник).
-pub fn udp_recvfrom_fd(fd: u64, dst: &mut [u8]) -> Result<(usize, IpEndpoint), Errno> {
-    let sock = udp_sock(fd)?;
-    // `bind(2)` может заменить хэндл между вызовами; читаем его один раз за
-    let handle = sock.handle.load(Ordering::Relaxed);
-    static RECV_LOGGED: AtomicU32 = AtomicU32::new(0);
-    if RECV_LOGGED.fetch_or(1 << (fd.min(31)), Ordering::Relaxed) & (1 << (fd.min(31))) == 0 {}
+/// socklen_t — входной предел копии. При NULL-адресе Linux игнорирует длину.
+pub(super) fn addr_capacity(addr: u64, len: u64) -> Result<Option<usize>, Errno> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    super::mem_sys::populate_user_out(len, 4)?;
+    super::check_user_ptr_writable(len, 4)?;
+    // SAFETY: проверены все четыре байта socklen_t, выравнивание не требуется.
+    let want = unsafe { core::ptr::read_unaligned(len as *const i32) };
+    usize::try_from(want).map(Some).map_err(|_| Errno::EINVAL)
+}
+
+/// Копируем не более входной ёмкости, возвращаем полную длину адреса.
+pub(super) fn publish_addr(
+    addr: u64,
+    len: u64,
+    want: usize,
+    src: Option<IpEndpoint>,
+) -> Result<(), Errno> {
+    let size = copy_sockaddr(addr, want, src)?;
+    super::io_sys::copy_out_checked(len, &size.to_ne_bytes())
+}
+
+/// `recvmsg` возвращает длину в самом msghdr, `recvfrom` — через socklen_t*.
+pub(super) fn copy_sockaddr(addr: u64, want: usize, src: Option<IpEndpoint>) -> Result<u32, Errno> {
+    let mut sa = [0u8; 28];
+    let size = if let Some(ep) = src {
+        sa[2..4].copy_from_slice(&ep.port.to_be_bytes());
+        match ep.addr {
+            net::IpAddr::V4(v4) => {
+                sa[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+                sa[4..8].copy_from_slice(&v4.octets());
+                16
+            }
+            net::IpAddr::V6(v6) => {
+                sa[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+                sa[8..24].copy_from_slice(&v6.octets());
+                28
+            }
+        }
+    } else {
+        0
+    };
+    let n = want.min(size);
+    if n > 0 {
+        super::mem_sys::populate_user_out(addr, n as u64)?;
+        super::io_sys::copy_out_checked(addr, &sa[..n])?;
+    }
+    Ok(size as u32)
+}
+
+/// `recvfrom`/`recvmsg` на AF_INET/INET6 UDP fd. Усечение до размера
+/// приёмного буфера делает вызывающий после выхода из-под лока стека.
+pub(super) fn udp_recv(
+    sock: &InetUdp,
+    dontwait: bool,
+) -> Result<(alloc::vec::Vec<u8>, IpEndpoint), Errno> {
     let deadline_spins: u32 = 5000;
     let mut spins = 0u32;
     loop {
-        if let Some((n, ep)) = net::udp_recvfrom(handle, dst) {
-            return Ok((n, ep));
+        if let Some((data, ep)) = net::udp_recvfrom(sock.handle.load(Ordering::Relaxed)) {
+            return Ok((data, socket_endpoint(ep, sock.ipv6)));
         }
-        if sock.nonblocking.load(Ordering::Relaxed) || spins >= deadline_spins {
+        if dontwait || sock.nonblocking.load(Ordering::Relaxed) || spins >= deadline_spins {
             return Err(Errno::EAGAIN);
+        }
+        if super::signal::has_deliverable_current() {
+            return Err(Errno::EINTR);
         }
         crate::task::scheduler::yield_current();
         spins += 1;
@@ -492,7 +651,7 @@ pub fn udp_recvfrom_fd(fd: u64, dst: &mut [u8]) -> Result<(usize, IpEndpoint), E
 
 /// `getsockopt` для AF_INET fd: настоящий `SO_ERROR`, честный `SO_TYPE`.
 pub fn getsockopt_in(
-    tcp: Option<&Arc<InetTcp>>,
+    tcp: &InetTcp,
     level: u64,
     optname: u64,
     optval: u64,
@@ -501,10 +660,12 @@ pub fn getsockopt_in(
     if level != SOL_SOCKET {
         return Err(Errno::EINVAL);
     }
-    let value: u32 = match (optname, tcp) {
-        (SO_ERROR, Some(t)) => t.so_error.load(Ordering::Relaxed),
-        (SO_ERROR, None) => 0,
-        (SO_TYPE, _) => SOCK_STREAM as u32,
+    let value: u32 = match optname {
+        SO_ERROR => {
+            tcp.readiness(0);
+            tcp.so_error.swap(0, Ordering::Relaxed)
+        }
+        SO_TYPE => SOCK_STREAM as u32,
         _ => return Err(Errno::EINVAL),
     };
     write_opt(optval, optlen, value)

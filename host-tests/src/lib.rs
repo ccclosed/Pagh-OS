@@ -497,6 +497,10 @@ pub mod ext2_symlink;
 #[path = "../../src/fs/ext2/bounds.rs"]
 pub mod ext2_bounds;
 
+#[cfg(test)]
+#[path = "../../src/fs/ext2/runs.rs"]
+mod ext2_runs;
+
 // Round-3 F-r3-lead-1: pure address-space (CR3) reference accounting for the
 // execve/exit teardown decision. `core`-only and self-contained, so the host
 // tests drive the exact policy the kernel's `scheduler` applies over its three

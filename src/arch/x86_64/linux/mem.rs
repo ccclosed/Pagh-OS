@@ -82,10 +82,27 @@ pub fn anonymous_discard_covers(vm: &VmRegionSet, start: u64, end: u64) -> bool 
     true
 }
 
+/// Общая память переживает close(fd). Сохранённая ссылка разрешает writeback
+/// без повторного открытия пути (он мог быть переименован или заменён).
+pub trait MappingFile: Send + Sync + core::fmt::Debug {
+    fn sync(&self) -> Result<(), Errno>;
+    fn may_write(&self) -> bool;
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedFile(pub alloc::sync::Arc<dyn MappingFile>);
+impl PartialEq for SharedFile {
+    fn eq(&self, other: &Self) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for SharedFile {}
+
 /// Идентичность файла, лежащего за file-backed отображением, для
 /// про VFS, но файл maps должен печатать, чем отображение реально подпёрто: без
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmapBacking {
+    pub shared: Option<SharedFile>,
     /// Путь VFS, с которым открывали дескриптор, отображающий регион; тот же
     pub path: alloc::string::String,
     /// `st_ino`, который VFS сообщает для этого пути (`io_sys::node_ino`), чтобы
@@ -311,6 +328,7 @@ fn region_contains_page(region: &MmapRegion, page: u64) -> bool {
 /// Per-`Compat_Process` учёт виртуальной памяти: program break плюс набор
 #[derive(Clone, Debug)]
 pub struct VmRegionSet {
+    pub private_barrier: bool,
     /// Program break на старте процесса (нижняя граница, ниже которой `brk` не
     pub initial_brk: u64,
     /// Текущий program break (верх региона кучи).
@@ -329,6 +347,7 @@ impl VmRegionSet {
     /// Создать пустой набор регионов для процесса, чей начальный (и текущий)
     pub fn new(initial_brk: u64, mmap_hint_base: u64) -> Self {
         Self {
+            private_barrier: false,
             initial_brk,
             current_brk: initial_brk,
             mmaps: alloc::vec::Vec::new(),

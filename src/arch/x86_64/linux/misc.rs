@@ -173,15 +173,15 @@ pub fn sys_exit(code: u64) -> ! {
 }
 
 pub fn sys_exit_group(code: u64) -> ! {
+    let _ = super::mem_sys::sync_mappings();
     let byte = exit_code_byte(code);
     let current = scheduler::current_pid();
     let tgid = compat::current_tgid();
     let others = compat::group_member_pids(tgid, current);
     for pid in others.iter().copied() {
         super::process_sys::cleanup_thread_exit(pid);
-        compat::remove_compat(pid);
+        scheduler::request_exit(pid);
     }
-    scheduler::remove_ready_pids(&others);
     compat::with_current_compat(|cs| cs.exit_code = Some(byte));
     super::process_sys::cleanup_current_thread_exit();
     crate::debug!("[linux] thread-group {} exited with code {}", tgid, byte);
@@ -479,6 +479,32 @@ pub fn sys_gettid() -> Result<u64, Errno> {
     Ok(tid)
 }
 
+/// На единственном CPU все остальные потоки уже остановлены. Флаг регистрации
+/// хранится на адресное пространство, как и у Linux PRIVATE_EXPEDITED.
+pub fn sys_membarrier(cmd: u64, flags: u64) -> Result<u64, Errno> {
+    const PRIVATE: u64 = 8;
+    const REGISTER: u64 = 16;
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    match cmd {
+        0 => Ok(PRIVATE | REGISTER),
+        PRIVATE | REGISTER => compat::with_current_compat(|cs| {
+            let mut vm = cs.vm.lock();
+            if cmd == REGISTER {
+                vm.private_barrier = true;
+            }
+            if !vm.private_barrier {
+                return Err(Errno::EPERM);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            Ok(0)
+        })
+        .unwrap_or(Err(Errno::EINVAL)),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
 /// `gettimeofday` (96): заполнить пользовательский `struct timeval` стенным
 pub fn sys_gettimeofday(tvptr: u64, _tzptr: u64) -> Result<u64, Errno> {
     if tvptr == 0 {
@@ -662,7 +688,7 @@ pub fn sys_sched_yield() -> Result<u64, Errno> {
 
 /// `rt_sigaction` (13): установить или прочитать диспозицию для `sig`.
 pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Result<u64, Errno> {
-    if sig == 0 || sig > super::signal_frame::SIGNAL_COUNT as u64 {
+    if sigsetsize != 8 || sig == 0 || sig > super::signal_frame::SIGNAL_COUNT as u64 {
         return Err(Errno::EINVAL);
     }
     if (sig == crate::arch::x86_64::linux::signal_frame::SIGKILL
@@ -671,7 +697,11 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
     {
         return Err(Errno::EINVAL);
     }
-    if act != 0 {
+    if oldact != 0 {
+        super::mem_sys::populate_user_out(oldact, 32)?;
+        check_user_ptr_writable(oldact, 32)?;
+    }
+    let next = if act != 0 {
         check_user_ptr(act, 32)?;
         let mut b = [0u8; 32];
         // SAFETY: диапазон проверен выше.
@@ -691,29 +721,34 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
                 sig
             );
         }
-        compat::with_current_compat(|cs| {
-            cs.sig.lock().handlers[(sig - 1) as usize] =
-                crate::arch::x86_64::linux::signal_frame::SignalAction {
-                    handler,
-                    flags,
-                    restorer,
-                    mask,
-                };
+        Some(super::signal_frame::SignalAction {
+            handler,
+            flags,
+            restorer,
+            mask: mask & !super::signal_frame::UNBLOCKABLE_MASK,
         })
-        .ok_or(Errno::EINVAL)?;
-    }
+    } else {
+        None
+    };
+    // Снятие старой диспозиции и установка новой — один переход даже при
+    // CLONE_SIGHAND. act и oldact могут указывать на одну и ту же структуру.
+    let cur = compat::with_current_compat(|cs| {
+        let mut table = cs.sig.lock();
+        let slot = &mut table.handlers[(sig - 1) as usize];
+        let old = *slot;
+        if let Some(action) = next {
+            *slot = action;
+        }
+        old
+    })
+    .ok_or(Errno::EINVAL)?;
     if oldact != 0 {
-        let cur = compat::current_action(sig).ok_or(Errno::EINVAL)?;
-        check_user_ptr_writable(oldact, 32)?;
         let mut b = [0u8; 32];
         b[0..8].copy_from_slice(&cur.handler.to_le_bytes());
         b[8..16].copy_from_slice(&cur.flags.to_le_bytes());
         b[16..24].copy_from_slice(&cur.restorer.to_le_bytes());
         b[24..32].copy_from_slice(&cur.mask.to_le_bytes());
-        // SAFETY: диапазон проверен выше.
-        unsafe {
-            core::ptr::copy_nonoverlapping(b.as_ptr(), oldact as *mut u8, 32);
-        }
+        super::io_sys::copy_out_checked(oldact, &b)?;
     }
     Ok(0)
 }

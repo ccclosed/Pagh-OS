@@ -121,7 +121,7 @@ pub(crate) fn copy_out_checked(ptr: u64, src: &[u8]) -> Result<(), Errno> {
 /// Опубликовать `src` в пользовательский приёмник `read(2)`/`readv(2)`/
 /// ПОЧЕМУ не `copy_out_checked` напрямую: приёмник `read(2)` у реальных
 /// TOCTOU-контракт сохраняется: страница, ставшая read-only или исчезнувшая,
-fn publish_read(ptr: u64, src: &[u8]) -> Result<(), Errno> {
+pub(super) fn publish_read(ptr: u64, src: &[u8]) -> Result<(), Errno> {
     super::mem_sys::populate_user_out(ptr, src.len() as u64)?;
     copy_out_checked(ptr, src)
 }
@@ -203,10 +203,15 @@ pub fn file_node_for_fd(fd: u32) -> Option<Arc<dyn VfsNode>> {
 }
 
 /// Узел, стоящий за открытым дескриптором, **и путь VFS, с которым его
-pub fn file_backing_for_fd(fd: u32) -> Option<(Arc<dyn VfsNode>, String)> {
-    compat::with_current_compat(|cs| match cs.fds.lock().get(fd) {
-        Some(OpenObject::File { node, path, .. }) => Some((Arc::clone(node), path.clone())),
-        _ => None,
+pub fn file_backing_for_fd(fd: u32) -> Option<(Arc<dyn VfsNode>, String, u64)> {
+    compat::with_current_compat(|cs| {
+        let fds = cs.fds.lock();
+        match fds.get(fd) {
+            Some(OpenObject::File { node, path, .. }) => {
+                Some((Arc::clone(node), path.clone(), fds.open_flags(fd)?))
+            }
+            _ => None,
+        }
     })
     .flatten()
 }
@@ -259,7 +264,7 @@ fn console_write(slice: &[u8]) {
 /// ПОЧЕМУ не `vec![0u8; len]`: `len` выводится из пользовательского `count`
 /// аллокация в `no_std` паникует, `panic = "abort"` останавливает машину —
 /// больше не требует резидентности всех страниц заранее). Отказ обязан быть
-fn try_user_buf(len: u64) -> Result<Vec<u8>, Errno> {
+pub(super) fn try_user_buf(len: u64) -> Result<Vec<u8>, Errno> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len as usize)
         .map_err(|_| Errno::ENOMEM)?;
@@ -466,6 +471,61 @@ fn read_snapshot_dev(fd: u32, buf: u64, count: u64) -> Result<u64, Errno> {
     Ok(n as u64)
 }
 
+pub fn sys_inotify_init1(flags: u64) -> Result<u64, Errno> {
+    const CLOEXEC: u64 = 0x80000;
+    if flags & !(CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let instance = crate::vfs::notify::Instance::new();
+    let obj = OpenObject::File {
+        node: instance,
+        path: String::from("anon_inode:inotify"),
+        offset: 0,
+    };
+    compat::with_current_compat(|cs| {
+        let mut fds = cs.fds.lock();
+        let fd = fds.alloc_with_flags(obj, flags & O_NONBLOCK)?;
+        fds.set_cloexec(fd, flags & CLOEXEC != 0);
+        Ok(fd as u64)
+    })
+    .ok_or(Errno::EBADF)?
+}
+
+pub fn sys_inotify_add_watch(fd: u64, ptr: u64, mask: u32) -> Result<u64, Errno> {
+    use crate::vfs::notify::AddError;
+    let node = open_vfs_node(fd)?;
+    let instance = node.notifications().ok_or(Errno::EINVAL)?;
+    if mask & 0xfff == 0 || mask & !0xb700_0fff != 0 || mask & 0x3000_0000 == 0x3000_0000 {
+        return Err(Errno::EINVAL);
+    }
+    let name = read_user_cstr(ptr)?;
+    if name.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let target = walk(&resolve_path(&name), mask & 0x0200_0000 == 0)?;
+    if mask & 0x0100_0000 != 0 && !target.is_directory() {
+        return Err(Errno::ENOTDIR);
+    }
+    check_node_access(&target, Access::Read)?;
+    let key = target.watch_key().ok_or(Errno::EOPNOTSUPP)?;
+    instance
+        .add(key, target, mask)
+        .map(|wd| wd as u64)
+        .map_err(|e| match e {
+            AddError::Exists => Errno::EEXIST,
+            AddError::Full => Errno::ENOSPC,
+        })
+}
+
+pub fn sys_inotify_rm_watch(fd: u64, wd: i32) -> Result<u64, Errno> {
+    let node = open_vfs_node(fd)?;
+    if node.notifications().is_some_and(|q| q.remove_watch(wd)) {
+        Ok(0)
+    } else {
+        Err(Errno::EINVAL)
+    }
+}
+
 /// `read` (0): скопировать до `count` байт файла с текущего смещения в буфер
 pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     if count > COUNT_MAX {
@@ -474,6 +534,26 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
     // evdev читает одно событие (24 байта), поэтому полный `count` ему не
     // обязан быть отображён: Linux проверяет только `sizeof(input_event)`.
     if let Some(Resolved::File { node, .. }) = resolve_fd(fd as u32) {
+        if let Some(queue) = node.notifications() {
+            let nb = fd_open_flags(fd as u32).ok_or(Errno::EBADF)? & O_NONBLOCK != 0;
+            check_user_ptr_bounds(buf, count)?;
+            loop {
+                if let Some(bytes) = queue.take(count as usize) {
+                    if bytes.is_empty() {
+                        return Err(Errno::EINVAL);
+                    }
+                    copy_out_checked(buf, &bytes)?;
+                    return Ok(bytes.len() as u64);
+                }
+                if nb {
+                    return Err(Errno::EAGAIN);
+                }
+                if super::signal::has_deliverable_current() {
+                    return Err(Errno::EINTR);
+                }
+                crate::task::scheduler::yield_current();
+            }
+        }
         if node.is_vtinput() {
             return Err(Errno::EBADF);
         }
@@ -536,6 +616,7 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
                 return Err(Errno::EINVAL);
             }
             super::mem_sys::populate_user_out(buf, 8)?;
+            check_user_ptr_writable(buf, 8)?;
             loop {
                 let mut v = val.lock();
                 if *v > 0 {
@@ -553,6 +634,12 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> Result<u64, Errno> {
                     return Ok(8);
                 }
                 drop(v);
+                if fd_open_flags(fd as u32).ok_or(Errno::EBADF)? & O_NONBLOCK != 0 {
+                    return Err(Errno::EAGAIN);
+                }
+                if super::signal::has_deliverable_current() {
+                    return Err(Errno::EINTR);
+                }
                 crate::task::scheduler::yield_current();
             }
         }
@@ -1033,6 +1120,7 @@ pub fn sys_pwritev(fd: u64, iov: u64, iovcnt: u64, offset: u64) -> Result<u64, E
 pub fn sys_fsync(fd: u64) -> Result<u64, Errno> {
     match resolve_fd(fd as u32) {
         None => Err(Errno::EBADF),
+        Some(Resolved::File { node, .. }) => node.sync_file().map(|_| 0).map_err(|_| Errno::EIO),
         Some(_) => Ok(0),
     }
 }
@@ -1314,11 +1402,40 @@ pub fn sys_open(path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
     Ok(fd)
 }
 
-/// `openat` (257): как `open`. `AT_FDCWD` (и любой dirfd в этом минимальном
+/// Относительные имена внутри открытого каталога. Проверяем, что сохранённое
+/// имя dirfd всё ещё указывает на тот же каталог; переименованный каталог
+/// без обратного поиска от inode пока не поддерживается.
+fn at_path(dirfd: u64, ptr: u64) -> Result<String, Errno> {
+    relative_to_fd(dirfd, read_user_cstr(ptr)?)
+}
+
+/// Коллерам с AT_EMPTY_PATH нужно сначала разобрать пустую строку; имя
+/// читается из пользовательской памяти ровно один раз.
+fn relative_to_fd(dirfd: u64, p: String) -> Result<String, Errno> {
+    if p.starts_with('/') || dirfd as i32 == AT_FDCWD as i32 {
+        return Ok(p);
+    }
+    if p.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let (base, dir) = compat::with_current_compat(|cs| match cs.fds.lock().get(dirfd as u32) {
+        Some(OpenObject::Dir { path, node, .. }) => Ok((path.clone(), Arc::clone(node))),
+        None => Err(Errno::EBADF),
+        _ => Err(Errno::ENOTDIR),
+    })
+    .ok_or(Errno::EBADF)??;
+    let live = walk(&base, true)?;
+    if !Arc::ptr_eq(&live, &dir)
+        && (live.fs_ino() == 0 || live.fs_ino() != dir.fs_ino() || !live.is_directory())
+    {
+        return Err(Errno::ENOENT);
+    }
+    Ok(alloc::format!("{}/{}", base.trim_end_matches('/'), p))
+}
+
+/// `openat` (257): абсолютные пути игнорируют dirfd.
 pub fn sys_openat(dirfd: u64, path: u64, flags: u64, mode: u64) -> Result<u64, Errno> {
-    let p = read_user_cstr(path)?;
-    // Абсолютные пути игнорируют dirfd; относительные разрешаются относительно
-    let _ = dirfd;
+    let p = at_path(dirfd, path)?;
     let fd = open_path(&p, flags, mode as u32)?;
     // Учитывать O_CLOEXEC: execve вычищает помеченные дескрипторы.
     if flags & O_CLOEXEC != 0 {
@@ -1797,11 +1914,14 @@ pub fn sys_fstat(fd: u64, statbuf: u64) -> Result<u64, Errno> {
     }
 }
 
-/// `newfstatat` (262): stat пути (абсолютного или относительного `AT_FDCWD`) в
-pub fn sys_newfstatat(_dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Result<u64, Errno> {
+/// `newfstatat` (262): stat пути относительно dirfd или самого fd.
+pub fn sys_newfstatat(dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(statbuf, core::mem::size_of::<LinuxStat>() as u64)?;
     let p = read_user_cstr(path)?;
-    let abs = resolve_path(&p);
+    if p.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd as i32 != AT_FDCWD as i32 {
+        return sys_fstat(dirfd, statbuf);
+    }
+    let abs = resolve_path(&relative_to_fd(dirfd, p)?);
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
         // `lstat`: описать саму ссылку, а не то, куда она указывает
         let node = walk(&abs, false)?;
@@ -1870,16 +1990,7 @@ fn file_time_node(dirfd: u64, path: u64, flags: u64) -> Result<Arc<dyn VfsNode>,
             open_vfs_node(dirfd)
         };
     }
-    if !p.starts_with('/') && !at_cwd {
-        // Не подставлять сохранённый путь dirfd: после rename/unlink он может
-        // указывать на другой каталог. VFS пока начинает обход только от `/`.
-        return compat::with_current_compat(|cs| match cs.fds.lock().get(dirfd as u32) {
-            Some(OpenObject::Dir { .. }) => Err(Errno::EOPNOTSUPP),
-            Some(_) => Err(Errno::ENOTDIR),
-            None => Err(Errno::EBADF),
-        })
-        .unwrap_or(Err(Errno::EBADF));
-    }
+    let p = relative_to_fd(dirfd, p)?;
     let trailing_slash = p.ends_with('/');
     let node = walk(
         &resolve_path(&p),
@@ -1923,6 +2034,16 @@ fn set_file_times(
 
 /// `ioctl` (16): консоль/stdin отвечают на базовые tty-запросы (`TCGETS`,
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
+    const FIONREAD: u64 = 0x541b;
+    if request == FIONREAD {
+        let n = match resolve_fd(fd as u32) {
+            Some(Resolved::InetUdp(u)) => u.next_len().unwrap_or(0),
+            None => return Err(Errno::EBADF),
+            _ => return Err(Errno::ENOTTY),
+        };
+        publish_read(arg, &(n as i32).to_ne_bytes())?;
+        return Ok(0);
+    }
     // FIOCLEX/FIONCLEX ставят/снимают у fd флаг close-on-exec. Здесь ioctl
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
@@ -1954,6 +2075,9 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, Errno> {
                     *tx = ntx;
                 }
                 OpenObject::UnixListener(l) => l.inner.lock().nonblocking = on,
+                OpenObject::InetTcp(t) => t
+                    .nonblocking
+                    .store(on, core::sync::atomic::Ordering::Relaxed),
                 OpenObject::UnixSocketUnbound { nonblocking } => *nonblocking = on,
                 OpenObject::Stdin => {
                     STDIN_NONBLOCK[pending_slot(session)]
@@ -2733,33 +2857,37 @@ pub fn sys_rename(oldpath: u64, newpath: u64) -> Result<u64, Errno> {
     rename_paths(&o, &n, 0)
 }
 
-/// `renameat` (264): dirfd игнорируются (пути разрешаются относительно cwd,
+/// `renameat` (264): обе стороны разрешаются относительно своих dirfd.
 pub fn sys_renameat(
-    _olddirfd: u64,
+    olddirfd: u64,
     oldpath: u64,
-    _newdirfd: u64,
+    newdirfd: u64,
     newpath: u64,
 ) -> Result<u64, Errno> {
-    let o = read_user_cstr(oldpath)?;
-    let n = read_user_cstr(newpath)?;
-    rename_paths(&o, &n, 0)
+    sys_renameat2(olddirfd, oldpath, newdirfd, newpath, 0)
 }
 
 /// `renameat2` (316): как renameat; учитывается только RENAME_NOREPLACE.
 pub fn sys_renameat2(
-    _olddirfd: u64,
+    olddirfd: u64,
     oldpath: u64,
-    _newdirfd: u64,
+    newdirfd: u64,
     newpath: u64,
     flags: u64,
 ) -> Result<u64, Errno> {
-    let o = read_user_cstr(oldpath)?;
-    let n = read_user_cstr(newpath)?;
+    let o = at_path(olddirfd, oldpath)?;
+    let n = at_path(newdirfd, newpath)?;
     rename_paths(&o, &n, flags)
 }
 
 pub fn sys_mkdir(path: u64, mode: u64) -> Result<u64, Errno> {
-    let p = read_user_cstr(path)?;
+    sys_mkdirat(AT_FDCWD, path, mode)
+}
+
+/// `tar -C` открывает каталог назначения один раз и создаёт родителей
+/// через mkdirat на том же dirfd, на котором затем вызывает openat.
+pub fn sys_mkdirat(dirfd: u64, path: u64, mode: u64) -> Result<u64, Errno> {
+    let p = at_path(dirfd, path)?;
     let abs = resolve_path(&p);
     let trimmed = abs.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -2779,14 +2907,13 @@ pub fn sys_mkdir(path: u64, mode: u64) -> Result<u64, Errno> {
     }
     let dir = walk(parent, true)?;
     check_dir_mutation(&dir)?;
-    let created = dir.create_dir(name).map_err(|e| {
-        crate::error!(
-            "[linux] mkdir failed: {:?} parent={} name={}",
-            e,
-            parent,
-            name
-        );
-        Errno::EIO
+    // Another thread can create the entry between lookup and create_dir.
+    // Return the filesystem's result to the caller, including mkdir -p races.
+    let created = dir.create_dir(name).map_err(|e| match e {
+        crate::vfs::VfsError::AlreadyExists => Errno::EEXIST,
+        crate::vfs::VfsError::NotFound => Errno::ENOENT,
+        crate::vfs::VfsError::IoError => Errno::EIO,
+        other => write_errno(other),
     })?;
     // Применить аргумент mode из `mkdir(2)` (урезанный umask) к inode, чтобы
     stamp_creation_owner(&created);
@@ -2802,14 +2929,24 @@ pub fn sys_mkdir(path: u64, mode: u64) -> Result<u64, Errno> {
 /// `unlink` (87): удалить файл, не являющийся каталогом (git удаляет свои
 /// `*.lock` вокруг каждой записи конфига). Каталоги отклоняются с `EISDIR`, как
 pub fn sys_unlink(path: u64) -> Result<u64, Errno> {
-    let p = read_user_cstr(path)?;
-    let abs = resolve_path(&p);
+    sys_unlinkat(AT_FDCWD, path, 0)
+}
+
+/// `unlinkat` (263): разрешить имя по той же базе, что `openat` и `mkdirat`.
+pub fn sys_unlinkat(dirfd: u64, path: u64, flags: u64) -> Result<u64, Errno> {
+    if flags & !AT_REMOVEDIR != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let abs = resolve_path(&at_path(dirfd, path)?);
     let trimmed = abs.trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(Errno::EISDIR); // нельзя удалить "/"
     }
     let node = walk(trimmed, false)?;
-    if node.is_directory() {
+    if flags & AT_REMOVEDIR != 0 && !node.is_directory() {
+        return Err(Errno::ENOTDIR);
+    }
+    if flags & AT_REMOVEDIR == 0 && node.is_directory() {
         return Err(Errno::EISDIR);
     }
     let (parent, name) = match trimmed.rfind('/') {
@@ -2828,28 +2965,7 @@ pub fn sys_unlink(path: u64) -> Result<u64, Errno> {
 
 /// `rmdir` (84): удалить пустой каталог. Не-каталоги отклоняются с `ENOTDIR`;
 pub fn sys_rmdir(path: u64) -> Result<u64, Errno> {
-    let p = read_user_cstr(path)?;
-    let abs = resolve_path(&p);
-    let trimmed = abs.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(Errno::EINVAL); // нельзя удалить "/"
-    }
-    let node = walk(trimmed, false)?;
-    if !node.is_directory() {
-        return Err(Errno::ENOTDIR);
-    }
-    let (parent, name) = match trimmed.rfind('/') {
-        Some(0) => ("/", &trimmed[1..]),
-        Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
-        None => return Err(Errno::ENOENT),
-    };
-    let dir = walk(parent, true)?;
-    check_dir_mutation_of(&dir, Some(node.owner()))?;
-    dir.remove(name).map_err(|e| {
-        crate::warn!("[linux] rmdir failed: {:?} path={}", e, trimmed);
-        Errno::EIO
-    })?;
-    Ok(0)
+    sys_unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
 }
 
 /// `chmod` (90): сменить биты прав файла.
@@ -2876,11 +2992,10 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> Result<u64, Errno> {
 /// `fchmodat` (268): `chmod` относительно базы fd, с флагами.
 /// оставляет сам узел ссылки вместо разыменования. Остальные флаги — `EINVAL`.
 pub fn sys_fchmodat(dirfd: u64, path: u64, mode: u64, flags: u64) -> Result<u64, Errno> {
-    let _ = dirfd; // эквивалент AT_FDCWD в этом минимальном compat-слое.
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Err(Errno::EINVAL);
     }
-    let p = read_user_cstr(path)?;
+    let p = at_path(dirfd, path)?;
     let abs = resolve_path(&p);
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let node = walk(&abs, follow)?;
@@ -2921,32 +3036,12 @@ pub fn sys_faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> Result<u64
     Ok(0)
 }
 
-/// `mkdirat` (258): `mkdir` с базой AT_FDCWD/dirfd.
-pub fn sys_mkdirat(dirfd: u64, path: u64, mode: u64) -> Result<u64, Errno> {
-    let _ = dirfd;
-    sys_mkdir(path, mode)
-}
-
-/// `unlinkat` (263): удалить файл или каталог (rmdir) с `AT_REMOVEDIR`.
-pub fn sys_unlinkat(dirfd: u64, path: u64, flags: u64) -> Result<u64, Errno> {
-    let _ = dirfd;
-    if flags & !AT_REMOVEDIR != 0 {
-        return Err(Errno::EINVAL);
-    }
-    if flags & AT_REMOVEDIR != 0 {
-        sys_rmdir(path)
-    } else {
-        sys_unlink(path)
-    }
-}
-
 /// `fchownat` (260): `chown` относительно AT_FDCWD/dirfd с учётом
 pub fn sys_fchownat(dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> Result<u64, Errno> {
-    let _ = dirfd;
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Err(Errno::EINVAL);
     }
-    let p = read_user_cstr(path)?;
+    let p = at_path(dirfd, path)?;
     let abs = resolve_path(&p);
     let node = walk(&abs, flags & AT_SYMLINK_NOFOLLOW == 0)?;
     check_chown_allowed()?;
@@ -3229,11 +3324,20 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
                 let mut fds = cs.fds.lock();
                 let obj = fds.get_mut(fd as u32).ok_or(Errno::EBADF)?;
                 if cmd == F_GETFL {
+                    if matches!(obj, OpenObject::File { .. }) {
+                        return fds.open_flags(fd as u32).ok_or(Errno::EBADF);
+                    }
                     let nb = match &*obj {
                         OpenObject::PipeRead(e) | OpenObject::PipeWrite(e) => e.nonblocking(),
                         OpenObject::Socket { rx, .. } => rx.nonblocking(),
                         OpenObject::UnixListener(l) => l.inner.lock().nonblocking,
+                        OpenObject::InetTcp(t) => {
+                            t.nonblocking.load(core::sync::atomic::Ordering::Relaxed)
+                        }
                         OpenObject::UnixSocketUnbound { nonblocking } => *nonblocking,
+                        OpenObject::Eventfd { .. } => {
+                            fds.open_flags(fd as u32).unwrap_or(0) & O_NONBLOCK != 0
+                        }
                         // Stdin сообщает своё реальное состояние nonblocking.
                         OpenObject::Stdin => STDIN_NONBLOCK[pending_slot(session)]
                             .load(core::sync::atomic::Ordering::Relaxed),
@@ -3256,6 +3360,9 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, Errno> {
                             *tx = ntx;
                         }
                         OpenObject::UnixListener(l) => l.inner.lock().nonblocking = on,
+                        OpenObject::InetTcp(t) => t
+                            .nonblocking
+                            .store(on, core::sync::atomic::Ordering::Relaxed),
                         OpenObject::UnixSocketUnbound { nonblocking } => *nonblocking = on,
                         // Libuv переключает O_NONBLOCK на сыром tty.
                         OpenObject::Stdin => {
@@ -3588,11 +3695,8 @@ fn poll_revents(fd: i32, events: i16) -> i16 {
     }
     match resolve_fd(fd as u32) {
         None => POLLNVAL,
-        Some(Resolved::InetTcp(_)) => {
-            // Консервативно: подключённый сокет всегда считается доступным для
-            events & (POLLIN | POLLOUT)
-        }
-        Some(Resolved::InetUdp(_)) => events & (POLLIN | POLLOUT),
+        Some(Resolved::InetTcp(t)) => t.readiness(events as u32) as i16,
+        Some(Resolved::InetUdp(u)) => u.readiness(events as u32) as i16,
         Some(Resolved::PipeRead(e)) => {
             let mut o = if e.read_ready() { events & POLLIN } else { 0 };
             if e.peer_closed() {
@@ -3652,6 +3756,9 @@ fn poll_revents(fd: i32, events: i16) -> i16 {
         }
         Some(Resolved::Epoll) => 0,
         Some(Resolved::File { node, .. }) => {
+            if let Some(q) = node.notifications() {
+                return if q.ready() { events & POLLIN } else { 0 };
+            }
             if node.is_evdev() {
                 // evdev: POLLIN ровно когда в очереди есть событие.
                 if crate::drivers::evdev::has_events() {
@@ -3739,8 +3846,11 @@ const FDSET_WORDS: usize = 16; // 1024 fd, как FD_SETSIZE
 fn select_ready(fd: u64, want_write: bool) -> bool {
     match resolve_fd(fd as u32) {
         None => true, // сообщить готовность; следующая операция вернёт EBADF
-        Some(Resolved::InetTcp(_)) | Some(Resolved::InetUdp(_)) => true,
-        Some(Resolved::Stdin) => !want_write,
+        Some(Resolved::InetTcp(t)) => {
+            t.readiness(if want_write { POLLOUT } else { POLLIN } as u32) != 0
+        }
+        Some(Resolved::InetUdp(u)) => want_write || u.next_len().is_some(),
+        Some(Resolved::Stdin) => !want_write && stdin_input_available(),
         Some(Resolved::Console) => true,
         Some(Resolved::PipeRead(e)) => !want_write && (e.read_ready() || e.peer_closed()),
         Some(Resolved::PipeWrite(e)) => want_write && (e.write_ready() || e.peer_closed()),
@@ -3765,6 +3875,9 @@ fn select_ready(fd: u64, want_write: bool) -> bool {
         }
         Some(Resolved::Epoll) => false,
         Some(Resolved::File { node, .. }) => {
+            if let Some(q) = node.notifications() {
+                return !want_write && q.ready();
+            }
             if node.is_evdev() {
                 !want_write && crate::drivers::evdev::has_events()
             } else if node.is_uevent() {
@@ -4022,7 +4135,7 @@ pub fn sys_statx(dirfd: u64, path: u64, flags: u64, _mask: u64, buf: u64) -> Res
             Some(_) => write_statx(buf, 0, S_IFCHR | 0o620, 1, None),
         };
     }
-    let abs = resolve_path(&p);
+    let abs = resolve_path(&relative_to_fd(dirfd, p)?);
     let node = walk(&abs, flags & AT_SYMLINK_NOFOLLOW == 0)?;
     write_node_statx(buf, &node)
 }

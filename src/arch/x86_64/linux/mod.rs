@@ -11,12 +11,12 @@ pub mod cred;
 pub mod diag;
 pub mod dirent;
 pub mod io;
-pub mod record_lock;
 pub mod kill;
 pub mod mem;
 pub mod misc;
 pub mod net_if_abi;
 pub mod rand_clock;
+pub mod record_lock;
 pub mod sock_shutdown;
 pub mod sock_wait;
 pub mod stat;
@@ -182,6 +182,10 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         // Стенное время здесь только читается (производное от тиков); его
         sysno::CLOCK_SETTIME => Err(crate::arch::x86_64::linux::errno::Errno::EPERM),
         sysno::EVENTFD2 => epoll_sys::sys_eventfd2(a[0], a[1]),
+        sysno::INOTIFY_INIT => io_sys::sys_inotify_init1(0),
+        sysno::INOTIFY_INIT1 => io_sys::sys_inotify_init1(a[0]),
+        sysno::INOTIFY_ADD_WATCH => io_sys::sys_inotify_add_watch(a[0], a[1], a[2] as u32),
+        sysno::INOTIFY_RM_WATCH => io_sys::sys_inotify_rm_watch(a[0], a[1] as i32),
         sysno::EVENTFD => epoll_sys::sys_eventfd2(a[0], 0),
         sysno::TIMERFD_CREATE => timerfd::sys_timerfd_create(a[0], a[1]),
         sysno::TIMERFD_SETTIME => timerfd::sys_timerfd_settime(a[0], a[1], a[2], a[3]),
@@ -203,8 +207,8 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::STATX => io_sys::sys_statx(a[0], a[1], a[2], a[3], a[4]),
         sysno::EPOLL_PWAIT => epoll_sys::sys_epoll_pwait(a[0], a[1], a[2], a[3], a[4]),
         sysno::SOCKET => {
-            if a[0] == crate::arch::x86_64::linux::inet_sock::AF_INET {
-                crate::arch::x86_64::linux::inet_sock::sys_socket_in(a[0], a[1])
+            if inet_sock::is_inet_family(a[0]) {
+                inet_sock::sys_socket_in(a[0], a[1])
             } else {
                 unix_sock::sys_socket(a[0], a[1], a[2])
             }
@@ -222,7 +226,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
             } else {
                 1
             };
-            if fam == crate::arch::x86_64::linux::inet_sock::AF_INET {
+            if inet_sock::is_inet_family(fam) {
                 let is_udp = crate::task::compat::with_current_compat(|cs| {
                     matches!(
                         cs.fds.lock().get(a[0] as u32),
@@ -277,7 +281,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                 let len = crate::arch::x86_64::linux::abi::stream_send_len(a[2]);
                 check_user_ptr(a[1], len)?;
                 let data = crate::arch::x86_64::linux::io_sys::copy_in_pub(a[1], len);
-                let n = crate::arch::x86_64::linux::inet_sock::tcp_write(a[0], &data)?;
+                let n = inet_sock::tcp_send(a[0], &data, a[3] & cmsg::MSG_DONTWAIT as u64 != 0)?;
                 return Ok(n as u64);
             }
             // Класс аллокационного переполнения: обход указателя ниже ограничен,
@@ -295,14 +299,16 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::RECVFROM => {
             // Маршрутизировать по типу fd: UDP-сокеты резолвера glibc,
             enum RecvTarget {
-                Udp,
+                Udp(alloc::sync::Arc<inet_sock::InetUdp>),
                 Tcp,
                 Unix,
             }
             let target = crate::task::compat::with_current_compat(|cs| {
                 match cs.fds.lock().get(a[0] as u32) {
                     None => Err(Errno::EBADF),
-                    Some(crate::task::fd::OpenObject::InetUdp(_)) => Ok(RecvTarget::Udp),
+                    Some(crate::task::fd::OpenObject::InetUdp(sock)) => {
+                        Ok(RecvTarget::Udp(sock.clone()))
+                    }
                     Some(crate::task::fd::OpenObject::InetTcp(_)) => Ok(RecvTarget::Tcp),
                     Some(crate::task::fd::OpenObject::Socket { .. }) => Ok(RecvTarget::Unix),
                     Some(crate::task::fd::OpenObject::UnixListener(_))
@@ -318,73 +324,33 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                     a[0], a[1], a[2], a[3], a[4], a[5],
                 );
             }
-            if matches!(target, RecvTarget::Tcp) {
-                const STREAM_RECV_FLAGS: u64 =
-                    crate::arch::x86_64::linux::cmsg::MSG_DONTWAIT as u64;
-                if a[3] & !STREAM_RECV_FLAGS != 0 {
-                    return Err(Errno::EINVAL);
-                }
-                let cap = crate::arch::x86_64::linux::abi::socket_payload_len(a[2], false)?;
-                check_user_ptr_writable(a[1], cap)?;
-                let mut data = alloc::vec![0u8; cap as usize];
-                let n = crate::arch::x86_64::linux::inet_sock::tcp_read(a[0], &mut data)?;
-                crate::arch::x86_64::linux::io_sys::copy_out_pub(a[1], &data[..n])?;
-                if a[4] != 0 && a[5] != 0 {
-                    check_user_ptr_writable(a[5], 4)?;
-                    // SAFETY: 4-байтный socklen_t проверен выше; подключённый
-                    // stream-сокет адреса отправителя не имеет.
-                    unsafe { core::ptr::write_unaligned(a[5] as *mut u32, 0) };
-                }
-                return Ok(n as u64);
+            const MSG_PEEK: u64 = 2;
+            let peek = a[3] & MSG_PEEK != 0;
+            if a[3] & !(cmsg::MSG_DONTWAIT as u64 | MSG_PEEK) != 0
+                || peek && !matches!(target, RecvTarget::Tcp)
+            {
+                return Err(Errno::EINVAL);
             }
-            // Та же ошибка границы аллокации, что в sendto: счётчик — это только
-            let len = crate::arch::x86_64::linux::abi::socket_payload_len(a[2], false)?;
-            check_user_ptr_writable(a[1], len)?;
-            // Буфер полезной нагрузки проверен, но эта ветка — единственный
-            if a[4] != 0 && a[5] != 0 {
-                // `addrlen` — socklen_t (4 байта); sockaddr — 16 байт
-                check_user_ptr_writable(a[5], 4)?;
+            // Буфер резолвера glibc может занимать 64 КиБ ленивого mmap.
+            // Проверяем до снятия датаграммы и ещё раз после ожидания (CLONE_VM).
+            let cap = abi::socket_payload_len(a[2], false)?;
+            mem_sys::populate_user_out(a[1], cap)?;
+            check_user_ptr_writable(a[1], cap)?;
+            let want = inet_sock::addr_capacity(a[4], a[5])?;
+            let dontwait = a[3] & cmsg::MSG_DONTWAIT as u64 != 0;
+            let (n, src) = if let RecvTarget::Udp(sock) = target {
+                let (data, ep) = inet_sock::udp_recv(&sock, dontwait)?;
+                let n = data.len().min(cap as usize);
+                io_sys::copy_out_checked(a[1], &data[..n])?;
+                (n, Some(ep))
             } else {
-                // Один указатель без другого — бессмысленный запрос; Linux в этом
-            }
-            let mut buf = alloc::vec![0u8; len as usize];
-            let (n, src) = crate::arch::x86_64::linux::inet_sock::udp_recvfrom_fd(a[0], &mut buf)?;
-            crate::arch::x86_64::linux::io_sys::copy_out_pub(a[1], &buf[..n])?;
-            if a[4] != 0 && a[5] != 0 {
-                match src.addr {
-                    crate::net::IpAddr::V4(v4) => {
-                        check_user_ptr_writable(a[4], 16)?;
-                        // struct sockaddr_in { family=2, port(be16), addr, zero }
-                        let mut sa = [0u8; 16];
-                        sa[0..2].copy_from_slice(&2u16.to_ne_bytes());
-                        sa[2..4].copy_from_slice(&src.port.to_be_bytes());
-                        sa[4..8].copy_from_slice(&v4.octets());
-                        // SAFETY: addrlen (a[5]) != 0 проверен выше; фиксированная
-                        // 16-байтная структура + 4-байтный socklen_t пишутся в память
-                        // пользователя по указателям из syscall, оба допускают
-                        // невыровненность.
-                        unsafe {
-                            core::ptr::write_unaligned(a[4] as *mut [u8; 16], sa);
-                            core::ptr::write_unaligned(a[5] as *mut u32, 16);
-                        }
-                    }
-                    crate::net::IpAddr::V6(v6) => {
-                        check_user_ptr_writable(a[4], 28)?;
-                        // struct sockaddr_in6 { family=10, port(be16), flowinfo,
-                        let mut sa = [0u8; 28];
-                        sa[0..2].copy_from_slice(&10u16.to_ne_bytes());
-                        sa[2..4].copy_from_slice(&src.port.to_be_bytes());
-                        sa[8..24].copy_from_slice(&v6.octets());
-                        // SAFETY: addrlen (a[5]) != 0 проверен выше; фиксированная
-                        // 28-байтная структура + 4-байтный socklen_t пишутся в память
-                        // пользователя по указателям из syscall, оба допускают
-                        // невыровненность.
-                        unsafe {
-                            core::ptr::write_unaligned(a[4] as *mut [u8; 28], sa);
-                            core::ptr::write_unaligned(a[5] as *mut u32, 28);
-                        }
-                    }
-                }
+                let mut buf = io_sys::try_user_buf(cap)?;
+                let n = inet_sock::tcp_recv(a[0], &mut buf, dontwait, peek)?;
+                io_sys::copy_out_checked(a[1], &buf[..n])?;
+                (n, None)
+            };
+            if let Some(want) = want {
+                inet_sock::publish_addr(a[4], a[5], want, src)?;
             }
             Ok(n as u64)
         }
@@ -393,7 +359,13 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::RECVMSG => unix_sock::sys_recvmsg(a[0], a[1], a[2]),
         // ── shutdown: половинное закрытие направления (48) ──
         sysno::SHUTDOWN => unix_sock::sys_shutdown(a[0], a[1]),
-        sysno::ACCEPT => unix_sock::sys_accept(a[0], a[1], a[2]),
+        sysno::ACCEPT | sysno::ACCEPT4 => {
+            let flags = if nr == sysno::ACCEPT { 0 } else { a[3] };
+            match inet_sock::tcp_sock(a[0]) {
+                Ok(sock) => sock.accept(a[1], a[2], flags),
+                Err(_) => unix_sock::sys_accept4(a[0], a[1], a[2], flags),
+            }
+        }
         sysno::BIND => {
             // Маршрутизировать по типу fd, как у connect/sendto: у AF_INET-сокета
             let is_inet = crate::task::compat::with_current_compat(|cs| {
@@ -425,23 +397,16 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                 unix_sock::sys_listen(a[0], a[1])
             }
         }
-        sysno::GETSOCKNAME => unix_sock::sys_getsockname(a[0], a[1], a[2]),
-        sysno::ACCEPT4 => unix_sock::sys_accept4(a[0], a[1], a[2], a[3]),
+        sysno::GETSOCKNAME => match inet_sock::tcp_sock(a[0]) {
+            Ok(sock) => sock.sockname(a[1], a[2], false),
+            Err(_) => unix_sock::sys_getsockname(a[0], a[1], a[2]),
+        },
+        sysno::GETPEERNAME => inet_sock::tcp_sock(a[0])?.sockname(a[1], a[2], true),
         sysno::SETSOCKOPT => unix_sock::sys_setsockopt(a[0], a[1], a[2], a[3], a[4]),
-        sysno::GETSOCKOPT => {
-            let is_inet = crate::task::compat::with_current_compat(|cs| {
-                matches!(
-                    cs.fds.lock().get(a[0] as u32),
-                    Some(crate::task::fd::OpenObject::InetTcp(_))
-                )
-            })
-            .unwrap_or(false);
-            if is_inet {
-                crate::arch::x86_64::linux::inet_sock::getsockopt_in(None, a[1], a[2], a[3], a[4])
-            } else {
-                unix_sock::sys_getsockopt(a[0], a[1], a[2], a[3], a[4])
-            }
-        }
+        sysno::GETSOCKOPT => match inet_sock::tcp_sock(a[0]) {
+            Ok(sock) => inet_sock::getsockopt_in(&sock, a[1], a[2], a[3], a[4]),
+            Err(_) => unix_sock::sys_getsockopt(a[0], a[1], a[2], a[3], a[4]),
+        },
         sysno::SETSID => misc::sys_setsid(),
         sysno::SETPGID => misc::sys_setpgid(a[0], a[1]),
         sysno::GETPGRP => misc::sys_getpgrp(),
@@ -470,6 +435,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::MMAP => mem_sys::sys_mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
         sysno::MUNMAP => mem_sys::sys_munmap(a[0], a[1]),
         sysno::MREMAP => mem_sys::sys_mremap(a[0], a[1], a[2], a[3], a[4]),
+        sysno::MSYNC => mem_sys::sys_msync(a[0], a[1], a[2]),
         sysno::MPROTECT => mem_sys::sys_mprotect(a[0], a[1], a[2]),
         // `madvise` чисто рекомендателен: принять любую подсказку и ничего не
         sysno::TGKILL => misc::sys_tgkill(a[0], a[1], a[2]),
@@ -509,6 +475,8 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::SYSINFO => misc::sys_sysinfo(a[0]),
         sysno::SCHED_YIELD => misc::sys_sched_yield(),
         sysno::RT_SIGACTION => misc::sys_rt_sigaction(a[0], a[1], a[2], a[3]),
+        sysno::RT_SIGSUSPEND => signal::sys_rt_sigsuspend(a[0], a[1]),
+        sysno::MEMBARRIER => misc::sys_membarrier(a[0], a[1]),
         sysno::RT_SIGPROCMASK => misc::sys_rt_sigprocmask(a[0], a[1], a[2], a[3]),
         sysno::SIGALTSTACK => misc::sys_sigaltstack(a[0], a[1]),
         sysno::SET_ROBUST_LIST => misc::sys_set_robust_list(a[0], a[1]),
@@ -616,10 +584,14 @@ pub extern "C" fn linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64) -> 
         process_sys::sys_execve(r, args[0], args[1], args[2])
     } else if nr == sysno::CLONE {
         process_sys::sys_clone(r, args[0], args[1], args[2], args[3], args[4])
-    } else if nr == sysno::VFORK {
+    } else if matches!(nr, sysno::FORK | sysno::VFORK) {
         // Только syscall_entry сохраняет user RIP и RSP в нужных слотах.
         if reentry_allowed & (INT80_ENTRY | REENTRY_ALLOWED) != REENTRY_ALLOWED {
             Err(Errno::ENOSYS)
+        } else if nr == sysno::FORK {
+            // fork(2) не принимает аргументов. Нулевой child_stack наследует
+            // RSP; без CLONE_VM clone создаёт процесс с COW и своей таблицей fd.
+            process_sys::sys_clone(r, signal_frame::SIGCHLD, 0, 0, 0, 0)
         } else {
             process_sys::sys_vfork(r)
         }
@@ -692,6 +664,7 @@ fn wd_sys_name(nr: u64) -> &'static str {
         46 => "sendmsg",
         47 => "recvmsg",
         48 => "shutdown",
+        sysno::FORK => "fork",
         sysno::VFORK => "vfork",
         sysno::EXECVE => "execve",
         61 => "wait4",

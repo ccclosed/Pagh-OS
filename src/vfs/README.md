@@ -20,6 +20,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 |---|---|
 | `mod.rs` | Ядро VFS: трейт `VfsNode`, `VfsError`, `FsStat`, резолв путей (`lookup_path`), монтирование (`mount_at`/`MountNode`), синтетический `/dev` (`NullDevice`, `SerialDevice`, `DevDirectory`), корень (`RootDirectory`), `init()` |
 | `ramfs.rs` | In-memory ФС для `/tmp`; единственная in-memory-ФС с настоящими `create_dir`/`create_file`/`remove` (на диске то же умеет ext2-каталог под `/mnt`) |
+| `notify.rs` | Очередь inotify на экземпляр (до 2048 наблюдений, 256 событий). ФС сообщает о создании, изменении и удалении после успешного завершения операции. Реестр хранит слабые ссылки на очереди. |
 | `memfd.rs` | `memfd_create`-узел: анонимный файл, чьи страницы — кадры PMM в карте `page_index -> phys`. `read`/`write`/`truncate` и `mmap(MAP_SHARED)` видят одни байты; файл держит pin-ссылку кэша, отображения — свои (`SHARED_BIT`), поэтому `munmap`/exit/fork не вырывают страницы из-под живого отображения. Kernel-only |
 | `desktop_dev.rs` | Символьные устройства desktop-варианта B: `/dev/fb0` (`FramebufferDevice`, `root:video 0660`), `/dev/input/event0` (`EventDevice`, `root:input 0660`), `/dev/vtconsole0` (read-only shared VT surface, `root:tty 0660`), `/dev/vtinput` (write-only, `root:input 0660`), `/dev/vtfb1` (read-only пиксельная поверхность терминальной сессии, `root:tty 0660`) и `/dev/vtinput1` (write-only VT-байты сессии, `root:input 0660`) + `DeviceDirectory` для `/dev/input`. Реальная работа (ioctl/mmap/read/poll) — в syscall-слое; групповые права — `docs/security/groups.md` |
 | `procfs.rs` | Синтетический `/proc`: узлы `ProcDir`/`ProcFile`, ленивый рендер текста на `size()`/`read()`, источники — PMM/heap/тики/счётчики планировщика/`CompatState`/CPUID. `DirKind::TaskDir(tgid)` листает живые треды группы из `compat::thread_group_pids`, узел `task/<tid>` — это `pid_dir(tid)`. Kernel-only |
@@ -74,6 +75,14 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 - `elf_classify`: `USER_ADDR_MAX = 0x0000_8000_0000_0000`, `PIE_BASE = 0x1_0000`.
 
 ## Как работает
+
+- `VfsNode::pin_file_page` возвращает `SharedPage` с собственной ссылкой на кадр.
+  Это позволяет подготовить `MAP_SHARED` до захвата блокировки VM. Реализация
+  обычных файлов на [ext2](../fs/README.md) поддерживает и `sync_file` для
+  записи изменений из общих отображений.
+- `watch_key` задаёт идентичность наблюдаемого inode. События `CREATE`,
+  `MODIFY`, `DELETE` и `DELETE_SELF` передаются через `notify::emit`;
+  для каталога используется флаг `ISDIR`. Это подмножество Linux inotify.
 
 ### Абстракция
 - Один плоский трейт нод; каталоги — ноды с `readdir`/`lookup`. Никакого dcache;

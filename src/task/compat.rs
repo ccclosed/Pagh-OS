@@ -92,6 +92,8 @@ pub struct CompatState {
     pub sig_pending: u64,
     /// Маска заблокированных сигналов потока (`rt_sigprocmask`). Биты
     pub sig_blocked: u64,
+    /// Исходная маска для rt_sigreturn после sigsuspend.
+    pub suspend_mask: Option<u64>,
     /// Альтернативный стек сигналов, зарегистрированный `sigaltstack(2)`.
     pub sig_altstack: SigAltStack,
     /// Ставится, когда процесс замечен входящим в syscall через гейт `int 0x80`
@@ -159,6 +161,7 @@ impl CompatState {
             })),
             sig_pending: 0,
             sig_blocked: 0,
+            suspend_mask: None,
             sig_altstack: SigAltStack::default(),
             int80_entry: false,
             int80_refused_logged: false,
@@ -289,7 +292,7 @@ pub fn finish_compat_exit(pid: u64) {
     });
     // Уведомление и Drop fd/VM могут делать существенно больше работы:
     // ни лок реестра, ни дополнительная маскировка IF на них не распространяются.
-    if let Some(state) = state {
+    if let Some(state) = state.filter(|s| s.waitable) {
         notify_parent_sigchld(state.ppid);
     }
 }
@@ -471,6 +474,9 @@ pub fn clone_current_compat_with_files(
     };
     // Общий PML4 потока: тот же адрес, что у родителя, и (когда родитель
     child_state.pml4 = child_space;
+    // Linux clone(CLONE_VM) без CLONE_VFORK отключает altstack: иначе
+    // одновременно доставленные сигналы пишут один и тот же rt_sigframe.
+    child_state.sig_altstack = SigAltStack::default();
     if !share_files {
         let copied = child_state.fds.lock().clone();
         child_state.fds = Arc::new(Spinlock::new(copied));

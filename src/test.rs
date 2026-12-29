@@ -2463,6 +2463,7 @@ mod procfs_tests {
                 prot: crate::arch::x86_64::linux::mem::PROT_READ,
                 anon: false,
                 backing: Some(MmapBacking {
+                    shared: None,
                     path: String::from("/mnt/lxselftest.data"),
                     ino: MMAP_INO,
                     file_offset: MMAP_OFF,
@@ -4063,6 +4064,76 @@ mod fs_prop_tests {
         // Round-trip through the VFS node API too.
         let root = fs.root_node();
         let node = root.lookup("hello.txt").expect("vfs lookup");
+        // MAP_SHARED: независимые lookup одного inode возвращают один кадр.
+        // Запись через отображение видна read, запись VFS видна отображению.
+        if let (Ok(left), Ok(right)) = (
+            node.pin_file_page(0),
+            root.lookup("hello.txt").and_then(|n| n.pin_file_page(0)),
+        ) {
+            assert_eq_kernel!(left.0, right.0, "P18: shared ext2 aliases");
+            let p = crate::memory::vmm::phys_to_virt(left.0) as *mut u8;
+            // SAFETY: обе ссылки держат выделенный кадр, тест владеет mock-ФС.
+            unsafe {
+                core::ptr::write_volatile(p, b'H');
+            }
+            let mut first = [0u8];
+            assert_kernel!(
+                node.read(0, &mut first) == Ok(1) && first[0] == b'H',
+                "P18: shared to read"
+            );
+            assert_kernel!(node.sync_file().is_ok(), "P18: shared writeback");
+            let mut stored = [0u8];
+            assert_kernel!(
+                Ext2Fs::mount_fs(dev.clone()).and_then(|m| m.read_file(ino, 0, &mut stored))
+                    == Ok(1)
+                    && stored == [b'H'],
+                "P18: shared remount"
+            );
+            assert_kernel!(
+                node.write(0, &content[..1]) == Ok(1),
+                "P18: write to shared"
+            );
+            // SAFETY: ссылка right ещё жива, чтение из начала кадра.
+            assert_eq_kernel!(
+                unsafe { core::ptr::read_volatile(p) },
+                content[0],
+                "P18: write to shared visible"
+            );
+        } else {
+            assert_kernel!(false, "P18: cannot pin shared file");
+        }
+        assert_kernel!(node.sync_file().is_ok(), "P18: unpinned writeback");
+
+        if let Some(key) = root.watch_key() {
+            let queue = crate::vfs::notify::Instance::new();
+            assert_kernel!(
+                queue.add(key, root.clone(), 0x302).is_ok(),
+                "P18: add directory watch"
+            );
+            if let Ok(file) = root.create_file("notify") {
+                let _ = file.write(0, b"x");
+                let _ = root.remove("notify");
+                assert_kernel!(
+                    queue.take(16).is_some_and(|v| v.is_empty()) && queue.ready(),
+                    "P18: short read keeps event"
+                );
+                let events = queue.take(256).unwrap_or_default();
+                assert_kernel!(
+                    events.len() == 96
+                        && events[4] == 0
+                        && events[5] == 1
+                        && events[36] == 2
+                        && events[69] == 2
+                        && &events[16..23] == b"notify\0"
+                        && !queue.ready(),
+                    "P18: inotify create/modify/delete"
+                );
+            } else {
+                assert_kernel!(false, "P18: create watched file");
+            }
+        } else {
+            assert_kernel!(false, "P18: missing directory watch identity");
+        }
         let mut vbuf = vec![0u8; content.len()];
         let vn = node.read(0, &mut vbuf).expect("vfs read");
         assert_kernel!(
@@ -7698,6 +7769,14 @@ mod security_tests {
             ),
             "vfork: direct dispatch without a user RSP slot is refused"
         );
+        frame.rax = crate::arch::x86_64::linux::abi::nr::FORK;
+        assert_eq_kernel!(
+            crate::arch::x86_64::linux::linux_dispatch(&mut frame, 0),
+            crate::arch::x86_64::linux::errno::encode_errno(
+                crate::arch::x86_64::linux::errno::Errno::ENOSYS
+            ),
+            "fork: direct dispatch without a user RSP slot is refused"
+        );
         assert_kernel!(
             compat::clone_current_compat_with_files(SHARED, None, 0, PML4, true),
             "fds: clone shares table with CLONE_FILES"
@@ -9830,6 +9909,259 @@ mod desktop_b_tests {
         restore_synth(me, saved);
         assert_kernel!(ran.is_some(), "madvise: user address space created");
         assert_eq_kernel!(pmm::free_frames(), frames_before, "madvise: no PMM leak");
+    }
+
+    /// Резолвер glibc передаёт в recvfrom до 64 КиБ ранее не тронутой
+    /// памяти. Проверяем и этот путь, и оптимизацию через FIONREAD.
+    pub fn lazy_udp_recvfrom() {
+        use crate::arch::x86_64::linux::{
+            abi::nr, errno::encode_errno, inet_sock, linux_dispatch, regs::SavedRegs,
+        };
+        use crate::net::{self, IpAddr, IpEndpoint, Ipv4Addr};
+        use crate::task::fd::OpenObject;
+        use core::sync::atomic::Ordering;
+
+        const LEN: u64 = 65536;
+        const FIONREAD: u64 = 0x541b;
+        if net::iface_name().is_none() {
+            crate::skip_kernel!("network", "recvfrom: no network stack");
+            return;
+        }
+        let frames = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| {
+            let Ok(fd) = inet_sock::sys_socket_in(2, 2) else {
+                assert_kernel!(false, "recvfrom: socket(AF_INET, SOCK_DGRAM)");
+                return;
+            };
+            let handle = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+                Some(OpenObject::InetUdp(sock)) => Some(sock.handle.load(Ordering::Relaxed)),
+                _ => None,
+            })
+            .flatten();
+            let Some(handle) = handle else {
+                assert_kernel!(false, "recvfrom: UDP fd installed");
+                return;
+            };
+            let Ok(base) = mem_sys::sys_mmap(
+                0,
+                LEN + 8192,
+                (PROT_READ | PROT_WRITE) as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ) else {
+                assert_kernel!(false, "recvfrom: lazy mmap");
+                return;
+            };
+            // Пересечь 17 страниц, sockaddr разместить отдельно в ленивом хвосте.
+            let buf = base + 0xee0;
+            let addr = base + LEN + 4096;
+            let src = IpEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)), 53);
+            let recv = |dst, peer, len| {
+                let mut regs = SavedRegs {
+                    rax: nr::RECVFROM,
+                    rdi: fd,
+                    rsi: dst,
+                    rdx: LEN,
+                    r10: 0x40, // MSG_DONTWAIT: никогда не спим внутри selftest
+                    r8: peer,
+                    r9: len,
+                    ..SavedRegs::default()
+                };
+                linux_dispatch(&mut regs, 0)
+            };
+            put_u32(0x200, 16);
+            put_i32(0x300, fd as i32);
+            put(0x304, &1i16.to_ne_bytes()); // POLLIN
+            let poll = || io_sys::sys_poll(SCRATCH_VA + 0x300, 1, 0);
+            assert_eq_kernel!(poll(), Ok(0), "recvfrom: initially empty");
+            assert_kernel!(
+                net::selftest_udp_input(handle, src, &[0x5a; 61]),
+                "recvfrom: enqueue response"
+            );
+            assert_kernel!(
+                net::selftest_udp_input(handle, src, &[]),
+                "recvfrom: enqueue empty datagram"
+            );
+            assert_eq_kernel!(poll(), Ok(1), "recvfrom: POLLIN");
+            assert_eq_kernel!(
+                recv(0, 0, 0),
+                encode_errno(Errno::EFAULT),
+                "recvfrom: bad buffer"
+            );
+            for _ in 0..2 {
+                assert_eq_kernel!(
+                    io_sys::sys_ioctl(fd, FIONREAD, SCRATCH_VA + 0x204),
+                    Ok(0),
+                    "recvfrom: ioctl"
+                );
+                assert_eq_kernel!(
+                    get_u32(0x204),
+                    61,
+                    "recvfrom: FIONREAD preserves first packet"
+                );
+            }
+            assert_kernel!(
+                vmm::virt_to_phys(buf).is_none(),
+                "recvfrom: buffer starts lazy"
+            );
+            let n = recv(buf, addr, SCRATCH_VA + 0x200);
+            assert_eq_kernel!(n, 61, "recvfrom: demand-paged 64 KiB");
+            assert_eq_kernel!(get_u32(0x200), 16, "recvfrom: sockaddr_in length");
+            if n == 61 && vmm::virt_to_phys(buf).is_some() && vmm::virt_to_phys(addr).is_some() {
+                // SAFETY: успешная копия в две резидентные страницы свежего PML4;
+                // оба диапазона лежат целиком внутри своих страниц.
+                let payload = unsafe { core::slice::from_raw_parts(buf as *const u8, 61) };
+                let peer = unsafe { core::slice::from_raw_parts(addr as *const u8, 8) };
+                assert_eq_kernel!(payload, &[0x5a; 61], "recvfrom: payload");
+                assert_eq_kernel!(
+                    peer,
+                    &[2, 0, 0, 53, 10, 0, 2, 3],
+                    "recvfrom: family, port and address"
+                );
+            } else {
+                assert_kernel!(false, "recvfrom: both output pages backed");
+            }
+            assert_eq_kernel!(
+                io_sys::sys_ioctl(fd, FIONREAD, SCRATCH_VA + 0x204),
+                Ok(0),
+                "recvfrom: empty packet ioctl"
+            );
+            assert_eq_kernel!(get_u32(0x204), 0, "recvfrom: empty datagram length");
+            assert_eq_kernel!(poll(), Ok(1), "recvfrom: empty datagram still readable");
+            assert_eq_kernel!(
+                recv(buf, 0, u64::MAX),
+                0,
+                "recvfrom: NULL address ignores length"
+            );
+            assert_eq_kernel!(poll(), Ok(0), "recvfrom: queue drained");
+            assert_eq_kernel!(
+                recv(buf, 0, 0),
+                encode_errno(Errno::EAGAIN),
+                "recvfrom: DONTWAIT on empty queue"
+            );
+            assert_eq_kernel!(io_sys::sys_close(fd), Ok(0), "recvfrom: close");
+            // Вызов через диспетчер: прямой sys_socket_in не поймает ошибку
+            // выбора AF_UNIX для AF_INET6. На проводе ответ от IPv4-сервера.
+            let mut socket = SavedRegs {
+                rax: nr::SOCKET,
+                rdi: 10,          // AF_INET6
+                rsi: 2 | 0x80000, // SOCK_DGRAM | SOCK_CLOEXEC
+                rdx: 17,          // IPPROTO_UDP
+                ..SavedRegs::default()
+            };
+            let fd6 = linux_dispatch(&mut socket, 0);
+            let handle6 = compat::with_current_compat(|cs| match cs.fds.lock().get(fd6 as u32) {
+                Some(OpenObject::InetUdp(sock)) => Some(sock.handle.load(Ordering::Relaxed)),
+                _ => None,
+            })
+            .flatten();
+            if let Some(h) = handle6 {
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, &[1]),
+                    "recvfrom: dual-stack input"
+                );
+                put(0x400, &[0xaa; 28]);
+                put_u32(0x200, 28);
+                let mut rx = SavedRegs {
+                    rax: nr::RECVFROM,
+                    rdi: fd6,
+                    rsi: buf,
+                    rdx: 1,
+                    r10: 0x40,
+                    r8: SCRATCH_VA + 0x400,
+                    r9: SCRATCH_VA + 0x200,
+                    ..SavedRegs::default()
+                };
+                assert_eq_kernel!(linux_dispatch(&mut rx, 0), 1, "recvfrom: dual-stack reply");
+                assert_eq_kernel!(get_u32(0x200), 28, "recvfrom: sockaddr_in6 length");
+                let mut want = [0u8; 28];
+                want[..4].copy_from_slice(&[10, 0, 0, 53]);
+                want[18..24].copy_from_slice(&[0xff, 0xff, 10, 0, 2, 3]);
+                let got: [u8; 28] = core::array::from_fn(|i| get_u8(0x400 + i as u64));
+                assert_eq_kernel!(got, want, "recvfrom: IPv4-mapped DNS peer");
+
+                // musl принимает ответы резолвера через recvmsg и проверяет
+                // адрес nameserver. Короткий iovec должен выставить MSG_TRUNC,
+                // а следующий вызов уже не должен видеть хвост той же посылки.
+                let recvmsg = |flags| {
+                    let mut msg = SavedRegs {
+                        rax: nr::RECVMSG,
+                        rdi: fd6,
+                        rsi: SCRATCH_VA + 0x500,
+                        rdx: flags,
+                        ..SavedRegs::default()
+                    };
+                    linux_dispatch(&mut msg, 0)
+                };
+                put(0x400, &[0xaa; 28]);
+                put_iovec(0x600, SCRATCH_VA + 0x700, 1);
+                put_iovec(0x610, SCRATCH_VA + 0x710, 2);
+                put_msghdr(0x500, SCRATCH_VA + 0x600, 2, SCRATCH_VA + 0x800, 32);
+                put_u64(0x500, SCRATCH_VA + 0x400);
+                put_u32(0x508, 28);
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, b"abcd"),
+                    "recvmsg: UDP input"
+                );
+                assert_eq_kernel!(recvmsg(0x40), 3, "recvmsg: bytes copied");
+                assert_eq_kernel!(get_u8(0x700), b'a', "recvmsg: first iovec");
+                assert_eq_kernel!(
+                    [get_u8(0x710), get_u8(0x711)],
+                    *b"bc",
+                    "recvmsg: second iovec"
+                );
+                assert_eq_kernel!(get_u32(0x508), 28, "recvmsg: sockaddr_in6 length");
+                let got: [u8; 28] = core::array::from_fn(|i| get_u8(0x400 + i as u64));
+                assert_eq_kernel!(got, want, "recvmsg: IPv4-mapped DNS peer");
+                assert_eq_kernel!(get_u64(0x528), 0, "recvmsg: no ancillary data");
+                assert_eq_kernel!(get_u32(0x530), 0x20, "recvmsg: output MSG_TRUNC only");
+                assert_eq_kernel!(
+                    recvmsg(0x40),
+                    encode_errno(Errno::EAGAIN),
+                    "recvmsg: discarded tail"
+                );
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, b"xy"),
+                    "recvmsg: next packet"
+                );
+                assert_eq_kernel!(recvmsg(0x40), 2, "recvmsg: complete packet");
+                assert_eq_kernel!(get_u32(0x530), 0, "recvmsg: clears MSG_TRUNC");
+                put_msghdr(0x500, 0, 0, 0, 0);
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, b"xyz"),
+                    "recvmsg: length probe"
+                );
+                assert_eq_kernel!(
+                    recvmsg(0x60),
+                    3,
+                    "recvmsg: input MSG_TRUNC returns full length"
+                );
+                assert_eq_kernel!(
+                    recvmsg(0x40),
+                    encode_errno(Errno::EAGAIN),
+                    "recvmsg: zero capacity consumed packet"
+                );
+            } else {
+                assert_kernel!(false, "socket: AF_INET6 dispatched to UDP");
+            }
+            if (fd6 as i64) >= 0 {
+                assert_eq_kernel!(
+                    io_sys::sys_close(fd6),
+                    Ok(0),
+                    "recvfrom: close dual-stack fd"
+                );
+            }
+            assert_eq_kernel!(
+                mem_sys::sys_munmap(base, LEN + 8192),
+                Ok(0),
+                "recvfrom: munmap"
+            );
+        });
+        restore_synth(me, saved);
+        assert_kernel!(ran.is_some(), "recvfrom: scratch user space");
+        assert_eq_kernel!(pmm::free_frames(), frames, "recvfrom: no PMM leak");
     }
 
     pub fn lazy_anon_user_buffers() {
@@ -12750,8 +13082,10 @@ mod ipc_namespace_tests {
                 Err(_) => assert_kernel!(false, "S5d: namespace open failed"),
             }
 
+            // При возврате в VFS относительное имя требует AT_FDCWD:
+            // fd 0 — stdin, от него openat закономерно получает ENOTDIR.
             assert_eq_kernel!(
-                scheme::sys_ipc_openat(0, BAD_PATH_BUF, 0, 0),
+                scheme::sys_ipc_openat((-100i64) as u64, BAD_PATH_BUF, 0, 0),
                 Err(crate::arch::x86_64::linux::errno::Errno::ENOENT),
                 "S5d: an unknown prefix falls through to the VFS"
             );
@@ -13452,6 +13786,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "userbuf::lazy anon read/write through demand paging",
             desktop_b_tests::lazy_anon_user_buffers
+        ),
+        (
+            "userbuf::UDP recvfrom/recvmsg, lazy 64 KiB, dual-stack, MSG_TRUNC, FIONREAD and poll",
+            desktop_b_tests::lazy_udp_recvfrom
         ),
         (
             "memory::madvise DONTNEED zero refault, COW and permissions",

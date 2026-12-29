@@ -16,18 +16,16 @@ proptest! {
     }
 }
 
-/// Explicitly out-of-scope syscalls must never be supported (R11.4, R11.5).
-///
-/// `clone` и `vfork` имеют обработчики, отдельный `fork` (57) ещё нет.
+/// Check representative supported and out-of-scope syscalls (R11.4, R11.5).
 #[test]
-fn out_of_scope_syscalls_are_unsupported() {
+fn representative_syscalls_match_the_supported_set() {
     assert!(is_supported(56), "clone must be supported");
     assert!(is_supported(202), "futex must be supported");
     assert!(
         is_supported(4),
         "stat must be supported (musl std calls it)"
     );
-    assert!(!is_supported(57), "fork must be unsupported");
+    assert!(is_supported(57), "fork must be supported");
     assert!(is_supported(58), "vfork must be supported");
 
     // A random number not in the set.

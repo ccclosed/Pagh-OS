@@ -434,8 +434,8 @@ fn scatter_iovecs(iov: u64, iovlen: u64, data: &[u8]) -> Result<(), Errno> {
         let len = unsafe { core::ptr::read_unaligned((entry + 8) as *const u64) } as usize;
         let n = core::cmp::min(len, data.len() - off);
         if n > 0 {
-            // copy_out_pub сам перепроверяет право записи (TOCTOU).
-            super::io_sys::copy_out_pub(base, &data[off..off + n])?;
+            // Как readv: ленивые страницы и повторная проверка после ожидания.
+            super::io_sys::publish_read(base, &data[off..off + n])?;
             off += n;
         }
     }
@@ -535,7 +535,7 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
             if !fds.is_empty() {
                 return Err(Errno::EINVAL);
             }
-            let n = super::inet_sock::tcp_write(fd, &data)?;
+            let n = super::inet_sock::tcp_send(fd, &data, flags & cmsg::MSG_DONTWAIT as u64 != 0)?;
             Ok(n as u64)
         }
         MsgTarget::InetUdp => {
@@ -741,6 +741,7 @@ pub fn sys_recvfrom_unix(
     }
     // Ёмкость буфера вызывающего; ядро вправе урезать её до предела, но не
     let cap = super::abi::socket_payload_len(len, false)?;
+    super::mem_sys::populate_user_out(buf, cap)?;
     check_user_ptr_writable(buf, cap)?;
     let rx = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
@@ -893,9 +894,14 @@ pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
     }
 }
 
-/// `recvmsg` (47): данные и `SCM_RIGHTS` из AF_UNIX SOCK_STREAM.
+/// `recvmsg` (47): AF_UNIX stream с `SCM_RIGHTS` либо одна UDP-датаграмма
+/// с адресом отправителя и признаком усечения.
 pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
-    if flags & !RECVMSG_FLAGS != 0 {
+    enum Receiver {
+        Unix(Arc<PipeEndpoint>),
+        Udp(Arc<super::inet_sock::InetUdp>),
+    }
+    if flags & !(RECVMSG_FLAGS | cmsg::MSG_TRUNC as u64) != 0 {
         return Err(Errno::EINVAL);
     }
     let hdr = read_msghdr(msg_addr)?;
@@ -906,15 +912,47 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::EMSGSIZE);
     }
     let cap = recv_capacity(hdr.iov, hdr.iovlen)?;
-    let rx = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+    let receiver = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
-        Some(OpenObject::Socket { rx, .. }) => Ok(Arc::clone(rx)),
+        Some(OpenObject::Socket { rx, .. }) => Ok(Receiver::Unix(Arc::clone(rx))),
+        Some(OpenObject::InetUdp(sock)) => Ok(Receiver::Udp(Arc::clone(sock))),
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
             Err(Errno::ENOTCONN)
         }
         Some(_) => Err(Errno::ENOTSOCK),
     })
     .unwrap_or(Err(Errno::EBADF))?;
+    let rx = match receiver {
+        Receiver::Udp(sock) => {
+            // Даже нулевая ёмкость потребляет одну датаграмму. Адрес,
+            // длина и MSG_TRUNC должны описывать именно снятый пакет.
+            check_user_ptr_writable(msg_addr, cmsg::MSGHDR_SIZE as u64)?;
+            if hdr.name != 0 && hdr.namelen > i32::MAX as u32 {
+                return Err(Errno::EINVAL);
+            }
+            let dontwait = flags & cmsg::MSG_DONTWAIT as u64 != 0;
+            let (data, peer) = super::inet_sock::udp_recv(&sock, dontwait)?;
+            let n = data.len().min(cap as usize);
+            scatter_iovecs(hdr.iov, hdr.iovlen, &data[..n])?;
+            let namelen = if hdr.name == 0 {
+                0
+            } else {
+                super::inet_sock::copy_sockaddr(hdr.name, hdr.namelen as usize, Some(peer))?
+            };
+            let mut out_flags = flags as u32 & cmsg::MSG_CMSG_CLOEXEC;
+            if n < data.len() {
+                out_flags |= cmsg::MSG_TRUNC;
+            }
+            write_msghdr_out(msg_addr, namelen, 0, out_flags)?;
+            return Ok(if flags & cmsg::MSG_TRUNC as u64 != 0 {
+                data.len()
+            } else {
+                n
+            } as u64);
+        }
+        Receiver::Unix(_) if flags & !RECVMSG_FLAGS != 0 => return Err(Errno::EINVAL),
+        Receiver::Unix(rx) => rx,
+    };
     if cap == 0 {
         // Пустой приёмный iovec: Linux возвращает 0, ничего не потребляя.
         write_msghdr_out(msg_addr, 0, 0, flags as u32)?;
