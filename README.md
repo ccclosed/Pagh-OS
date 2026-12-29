@@ -98,6 +98,10 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 
 ## Ограничения сборки
 
+В Pagh под QEMU работает TUI OpenCode 2.6.6 (Linux x64 baseline musl).
+[Гостевой тест](docs/opencode-native.md) проверяет `Ctrl+P`, щелчок по `Switch model`,
+ввод, возврат в оболочку и восстановление сессии из SQLite после перезапуска QEMU.
+
 Обязательны и сохраняются по всей кодовой базе:
 
 - `#![no_std]`, `panic = "abort"` (dev и release).
