@@ -63,6 +63,7 @@ pub mod vt_keys;
 pub mod vt_mouse;
 /// Чистый ABI `/dev/vtmouse*` (16-байтная запись указателя).
 pub mod vt_mouse_abi;
+mod vt_mouse_report;
 /// Per-session text/key event queue for UTF-8 userspace terminal input.
 pub mod vt_text;
 /// Bounded streaming UTF-8 decoder used by kernel-VT output.

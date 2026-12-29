@@ -96,10 +96,19 @@ pub fn drain() -> usize {
 /// Тело kernel-потока `inputd`: дренаж раз в тик.
 pub fn inputd_thread() {
     crate::info!("inputd: dispatch thread started");
+    let mut last_position = None;
     loop {
         // Страховка от долгих окон с замаскированным IF: 8042 выгребается и
         super::i8042::poll();
         drain();
+        // До autorun и во время foreground-задания shell может не опрашивать
+        // мышь. Снимок берём после дренажа, вне локов очереди и framebuffer.
+        let mouse = super::ps2_mouse::physical();
+        let position = (mouse.x, mouse.y);
+        if last_position != Some(position) {
+            super::framebuffer::move_pointer(mouse.x, mouse.y);
+            last_position = Some(position);
+        }
         crate::task::scheduler::sleep_ticks(1);
     }
 }

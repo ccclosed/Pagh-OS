@@ -1931,7 +1931,9 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
         // Клавиатура, которую держит клиент окна, адресована ОКНУ, а не этой
         let foreign_keys = crate::drivers::vtinput::client_active()
             && session == crate::drivers::session_route::BOOT_SESSION;
-        if foreign_keys {
+        // В raw-режиме управляющие байты читает foreground-приложение.
+        // Повторная отправка сигнала из shell прерывает обработку того же нажатия.
+        if foreign_keys || crate::task::compat::compat_is_raw(pid) {
             let _ = crate::shell::keys::take_ctrl_c_latch();
             let _ = crate::shell::keys::take_ctrl_z_latch();
             let _ = crate::drivers::ps2_kbd::take_ctrl_c(session);

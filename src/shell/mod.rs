@@ -333,12 +333,6 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
     let mut decoder = keys::Decoder::new();
     let mut history = history::History::new();
 
-    // Поставить курсор мыши в центр экрана и подготовить status bar. Оверлей
-    let (fw, fh) = crate::drivers::framebuffer::dimensions();
-    if fw != 0 {
-        crate::drivers::cursor::move_to(fw / 2, fh / 2);
-    }
-
     // Протолкнуть сохранённую тему в драйверы до первого промпта. Без этого
     theme::apply();
 
@@ -408,9 +402,6 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
             last_mouse_seq = mouse.seq;
             last_secs = secs;
             last_blink = blink;
-
-            // Живой оверлей: убрать стрелку на этот проход, перерисовать status
-            crate::drivers::cursor::hide_deferred();
 
             // Колесо мыши: один щелчок прокручивает консоль на три текстовые
             let wheel_delta = mouse.wheel.wrapping_sub(last_wheel);
@@ -658,10 +649,7 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
                     && caret::Caret::blink_on(crate::task::scheduler::ticks());
                 caret.place(cell, blink);
             }
-            // Сначала запушить нарисованное за проход, затем нарисовать стрелку
             let _ = status_dirty;
-            // Нарисовать стрелку в тот же shadow-кадр и запушить оба сразу:
-            crate::drivers::cursor::place_deferred(mouse.x, mouse.y);
             crate::drivers::framebuffer::flush();
         }
     }

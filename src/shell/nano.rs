@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use super::keys::{Decoder, KeyEvent};
 use super::nano_config::NanoConfig;
-use crate::drivers::{cursor, framebuffer};
+use crate::drivers::framebuffer;
 use crate::vfs::{VfsError, VfsNode};
 
 const MAX_FILE: usize = 64 * 1024;
@@ -1138,8 +1138,6 @@ fn render_full(editor: &Editor, caret_on: bool, tree: Option<&super::tree::FileT
     let Some(l) = layout(editor, tree) else {
         return;
     };
-    // Отложено: восстановленный фон едет вместе с flush кадра ниже, так что
-    cursor::hide_deferred();
     let _ = framebuffer::with(|fb| {
         let bg = editor.config.palette()[0];
         fb.fill_rect(0, 0, l.w, l.h, bg);
@@ -1153,7 +1151,6 @@ fn render_full(editor: &Editor, caret_on: bool, tree: Option<&super::tree::FileT
         paint_footer(fb, editor, &l);
         paint_caret_bar(fb, editor, caret_on, &l);
     });
-    cursor::place_here_deferred();
     framebuffer::flush();
 }
 
@@ -1173,8 +1170,6 @@ fn render_body(
     }
     let last = last.min(l.rows - 1);
     let first = first.min(last);
-    // Отложено: восстановленный фон едет вместе с flush кадра ниже, так что
-    cursor::hide_deferred();
     let _ = framebuffer::with(|fb| {
         for vr in first..=last {
             paint_editor_row(fb, editor, &l, editor.top + vr, vr);
@@ -1182,7 +1177,6 @@ fn render_body(
         paint_footer(fb, editor, &l);
         paint_caret_bar(fb, editor, caret_on, &l);
     });
-    cursor::place_here_deferred();
     framebuffer::flush();
 }
 
@@ -1191,8 +1185,6 @@ fn render_tree(editor: &Editor, caret_on: bool, tree: Option<&super::tree::FileT
     let Some(l) = layout(editor, tree) else {
         return;
     };
-    // Отложено: восстановленный фон едет вместе с flush кадра ниже, так что
-    cursor::hide_deferred();
     let _ = framebuffer::with(|fb| {
         if let Some(t) = tree {
             paint_tree(fb, editor, t, &l);
@@ -1207,7 +1199,6 @@ fn render_tree(editor: &Editor, caret_on: bool, tree: Option<&super::tree::FileT
         paint_footer(fb, editor, &l);
         paint_caret_bar(fb, editor, caret_on, &l);
     });
-    cursor::place_here_deferred();
     framebuffer::flush();
 }
 
@@ -1217,9 +1208,7 @@ fn render_footer_only(editor: &Editor, tree: Option<&super::tree::FileTree>) {
     let Some(l) = layout(editor, tree) else {
         return;
     };
-    cursor::hide_deferred();
     let _ = framebuffer::with(|fb| paint_footer(fb, editor, &l));
-    cursor::place_here_deferred();
     framebuffer::flush();
 }
 
@@ -1231,13 +1220,10 @@ fn render_blink(editor: &Editor, caret_on: bool, tree: Option<&super::tree::File
     let Some(vr) = caret_position(editor, &l).map(|(_, y)| (y - HEADER_H) / CHAR_H) else {
         return;
     };
-    // Отложено: восстановленный фон едет вместе с flush кадра ниже, так что
-    cursor::hide_deferred();
     let _ = framebuffer::with(|fb| {
         paint_editor_row(fb, editor, &l, editor.top + vr, vr);
         paint_caret_bar(fb, editor, caret_on, &l);
     });
-    cursor::place_here_deferred();
     framebuffer::flush();
 }
 
@@ -1259,7 +1245,6 @@ pub fn run(path_arg: &str) {
     crate::kprintln!("nano+: editing {}", path);
     event_loop(editor, node, &mut tree, &mut tree_focus);
     framebuffer::clear_screen();
-    cursor::hide();
     crate::kprintln!("nano+: closed {}", path);
 }
 
@@ -1661,8 +1646,6 @@ fn event_loop(
             last_phase = blink();
             render_full(&editor, last_phase, tree.as_ref());
         }
-        // Стрелка: `move_to` идемпотентен (рано выходит, когда указатель не
-        cursor::move_to(mouse.x, mouse.y);
         // Мигание: перерисовать строку каретки и полосу, только когда сменилась
         let phase = blink();
         if phase != last_phase {

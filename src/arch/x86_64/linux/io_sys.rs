@@ -2312,7 +2312,9 @@ fn tty_ioctl(session: usize, request: u64, arg: u64) -> Result<u64, Errno> {
                                                // должен ли сам kernel эхо-печатать введённые символы.
                 let echo = c_lflag & 0x08 != 0;
                 crate::task::compat::with_current_compat(|cs| {
-                    if cs.raw_mode != raw || cs.echo != echo {}
+                    if cs.raw_mode != raw {
+                        *RAW_KEYS[pending_slot(session)].lock() = (None, None);
+                    }
                     cs.raw_mode = raw;
                     cs.echo = echo;
                 });
@@ -2399,7 +2401,48 @@ static STDIN_NONBLOCK: [core::sync::atomic::AtomicBool;
     crate::drivers::session_route::MAX_SESSIONS] = [const { core::sync::atomic::AtomicBool::new(false) };
     crate::drivers::session_route::MAX_SESSIONS];
 
-/// Истина, когда raw-чтение stdin сессии `session` может продвинуться прямо
+// Отпускание клавиши и префикс E0 ещё не дают байт. poll/epoll и read
+// делят один декодер и одно отложенное событие на консольную сессию.
+type RawKeys = (
+    Option<crate::shell::keys::Decoder>,
+    Option<crate::shell::keys::KeyEvent>,
+);
+static RAW_KEYS: [crate::sync::spinlock::Spinlock<RawKeys>;
+    crate::drivers::session_route::MAX_SESSIONS] =
+    [const { crate::sync::spinlock::Spinlock::new((None, None)) };
+        crate::drivers::session_route::MAX_SESSIONS];
+
+fn raw_key(session: usize, take: bool) -> Option<crate::shell::keys::KeyEvent> {
+    use crate::drivers::vt_text::Event;
+    use crate::shell::keys::{Decoder, KeyEvent};
+    let mut state = RAW_KEYS[pending_slot(session)].lock();
+    while state.1.is_none() {
+        let event = crate::drivers::vtinput::take_input_event_for(session)
+            .or_else(|| crate::drivers::ps2_kbd::take_scancode_for(session).map(Event::Scancode))?;
+        state.1 = match event {
+            Event::Text(ch) => Some(KeyEvent::Char(ch)),
+            Event::Scancode(sc) => state.0.get_or_insert_with(Decoder::new).feed(sc),
+        };
+    }
+    if take {
+        state.1.take()
+    } else {
+        state.1
+    }
+}
+
+pub(super) fn stdin_ready(raw: bool) -> bool {
+    let session = crate::drivers::session::current();
+    if !raw {
+        return stdin_input_available_for(session);
+    }
+    stdin_pending_len_for(session) > 0
+        || crate::drivers::vt::has_input_responses()
+        || crate::drivers::vt::mouse_ready(session)
+        || raw_key(session, false).is_some()
+}
+
+/// Очереди канонического ввода (декодируются построчно).
 pub(crate) fn stdin_input_available_for(session: usize) -> bool {
     !STDIN_PENDING[pending_slot(session)].lock().is_empty()
         || crate::drivers::vt::has_input_responses()
@@ -2409,7 +2452,7 @@ pub(crate) fn stdin_input_available_for(session: usize) -> bool {
 
 /// [`stdin_input_available_for`] для сессии текущей задачи.
 pub(crate) fn stdin_input_available() -> bool {
-    stdin_input_available_for(crate::drivers::session::current())
+    stdin_ready(compat::with_current_compat(|cs| cs.raw_mode).unwrap_or(false))
 }
 
 // Телеметрия чёрного экрана. Считает байты через три сегмента конвейера
@@ -2431,7 +2474,7 @@ const STDIN_LINE_MAX: usize = 4096;
 
 // В raw-режиме (ICANON снят) немедленно вернуть один байт;
 fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
-    use crate::shell::keys::{Decoder, KeyEvent};
+    use crate::shell::keys::KeyEvent;
     if count == 0 {
         return Ok(0);
     }
@@ -2462,10 +2505,6 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
         publish_read(buf, &head)?;
         return Ok(n);
     }
-    let mut decoder = Decoder::new();
-    // После первого потреблённого сканкода подождать ограниченное число
-    let mut consumed_any = false;
-    let mut spins = 0u32;
     loop {
         // Очередь могла пополниться, пока задача ждала: `/dev/vtinput1` кладёт
         {
@@ -2485,34 +2524,31 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
             }
         }
         // Скан-код кольца ИМЕННО этой сессии: физическое — у boot, кольцо
-        let ev = match crate::drivers::vtinput::take_input_event_for(session) {
-            Some(crate::drivers::vt_text::Event::Text(ch)) => Some(KeyEvent::Char(ch)),
-            Some(crate::drivers::vt_text::Event::Scancode(scancode)) => decoder.feed(scancode),
-            None => match crate::drivers::ps2_kbd::take_scancode() {
-                Some(scancode) => decoder.feed(scancode),
-                None => {
-                    // Доставимый сигнал (pending ∧ ¬blocked) превращает блокирующее
-                    if super::signal::has_deliverable_current() {
-                        return Err(Errno::EINTR);
-                    }
-                    // Соблюдать O_NONBLOCK: блокировка здесь останавливала TUI-цикл
-                    if STDIN_NONBLOCK[pending_slot(session)]
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                        && (!consumed_any || spins > 200)
-                    {
-                        if !DIAG_STDIN_EAGAIN.swap(true, core::sync::atomic::Ordering::Relaxed) {}
-                        return Err(Errno::EAGAIN);
-                    }
-                    spins += 1;
-                    crate::task::scheduler::yield_current();
-                    continue;
+        // Only raw readers see VT mouse reports. Retain a short read's tail
+        // in the session's mouse queue, including across nonblocking reads.
+        let mut mouse = [0u8; 128];
+        let limit = mouse.len().min(count as usize);
+        let n = crate::drivers::vt::read_mouse(session, &mut mouse[..limit]);
+        if n != 0 {
+            publish_read(buf, &mouse[..n])?;
+            return Ok(n as u64);
+        }
+        let ev = match raw_key(session, true) {
+            Some(key) => key,
+            None => {
+                // Доставимый сигнал (pending ∧ ¬blocked) превращает блокирующее
+                if super::signal::has_deliverable_current() {
+                    return Err(Errno::EINTR);
                 }
-            },
-        };
-        consumed_any = true;
-        let ev = match ev {
-            Some(ev) => ev,
-            None => continue,
+                // Соблюдать O_NONBLOCK: блокировка здесь останавливала TUI-цикл
+                if STDIN_NONBLOCK[pending_slot(session)].load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    if !DIAG_STDIN_EAGAIN.swap(true, core::sync::atomic::Ordering::Relaxed) {}
+                    return Err(Errno::EAGAIN);
+                }
+                crate::task::scheduler::yield_current();
+                continue;
+            }
         };
         // Кодировать KeyEvent в байты (ANSI-последовательности для спецклавиш)
         let bytes: alloc::vec::Vec<u8> = match ev {

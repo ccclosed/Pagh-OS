@@ -245,7 +245,7 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
             Some(OpenObject::InetUdp(u)) => u.readiness(events),
             Some(OpenObject::Stdin) => {
                 // Сообщать читаемость, только когда чтение реально может
-                if events & EPOLLIN != 0 && super::io_sys::stdin_input_available() {
+                if events & EPOLLIN != 0 && super::io_sys::stdin_ready(cs.raw_mode) {
                     EPOLLIN
                 } else {
                     0
