@@ -1,0 +1,17 @@
+# Только на отдельном диске: исполняет живой установщик и меняет HOME гостя.
+# На входе — Debian curl, CA, Bash, GNU tar, gzip, coreutils, grep, sed.
+sleep 1
+cmd curl -fsSL https://opencode.ai/v2/install | bash
+wait (?m)^\[INFO\] \[pipeline\] pid=\d+ exit=0\s+\[INFO\] \[pipeline\] pid=\d+ exit=0 900
+expect (?m)^\[INFO\] \[pipeline\] pid=\d+ exit=0\s+\[INFO\] \[pipeline\] pid=\d+ exit=0
+expect For more information visit .*https://opencode\.ai/docs
+sleep 1
+cmd ls -l /mnt/home/user/.opencode/bin
+wait (?m)^-rwxr-xr-x\s+.*\sopencode\r?$ 15
+sleep 0.5
+cmd lxrun /mnt/home/user/.opencode/bin/opencode --version | cat
+wait (?m)^opencode v?\d+\.\d+\.\d+\r?$ 120
+expect (?ms)^opencode v?\d+\.\d+\.\d+\r?$.*?^\[INFO\] \[pipeline\] pid=\d+ exit=0\s+\[INFO\] \[pipeline\] pid=\d+ exit=0
+sleep 1
+cmd echo opencode-install-shell-alive
+wait (?m)^opencode-install-shell-alive\r?$ 60

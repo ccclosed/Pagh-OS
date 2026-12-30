@@ -98,6 +98,14 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 
 ## Ограничения сборки
 
+Нативный OpenCode остаётся на этапе bring-up. В QEMU/KVM проверены сетевая
+установка **2.7.0** командой `curl -fsSL https://opencode.ai/v2/install | bash`
+и `--version`/`--help` после повторной загрузки того же диска (4 ГиБ RAM,
+подготовленный Debian-userland). **TUI, background service и запрос к модели
+не проверены и не заявляются работающими**; установщик не настроил PATH.
+Лимит ELF остаётся 320 МиБ. Причины исправлений, регрессии, serial-доказательства
+и ограничения — [`docs/opencode-native.md`](docs/opencode-native.md).
+
 Обязательны и сохраняются по всей кодовой базе:
 
 - `#![no_std]`, `panic = "abort"` (dev и release).

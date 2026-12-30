@@ -1,0 +1,19 @@
+# Сеть и Debian curl + CA + Bash обязательны. Справка, без установки CLI.
+sleep 1
+cmd cat /mnt/etc/resolv.conf
+wait nameserver\s+[0-9]+\. 10
+cmd curl --version
+wait (?m)^curl [0-9].*libcurl/ 15
+sleep 0.5
+cmd curl -vfsSL https://opencode.ai/v2/install -o /tmp/install.sh
+wait SSL certificate verify ok 60
+wait (?m)^< HTTP/(?:1\.1|2|3) 200 60
+sleep 1
+cmd head -n 2 /tmp/install.sh
+wait (?m)^#!/usr/bin/env bash\r?$ 10
+expect (?m)^set -euo pipefail\r?$
+cmd curl -fsSL https://opencode.ai/v2/install | bash -s -- --help
+wait (?m)^OpenCode Installer\r?$ 60
+wait \[pipeline\] pid=\d+ exit=0\s+\[INFO\] \[pipeline\] pid=\d+ exit=0 15
+cmd echo curl-shell-alive
+wait (?m)^curl-shell-alive\r?$ 10
