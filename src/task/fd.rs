@@ -404,7 +404,7 @@ pub enum OpenObject {
     },
     /// Открытый каталог со снимком детей и курсором `getdents64`.
     Dir {
-        /// Keep the directory itself alive for descriptor-relative operations.
+        /// Открытый inode для операций *at, stat и файловых времён по fd.
         node: Arc<dyn VfsNode>,
         /// Абсолютный путь, под которым открыт каталог (для `fchdir`).
         path: String,

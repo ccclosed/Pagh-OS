@@ -55,6 +55,15 @@ static int udp_recvmsg_probe(void) {
     msg.control = (void *)0; msg.controllen = 0; msg.flags = 0; msg.tail = 0;
     i64 fd = sc(41, 2, 2 | 04000, 0, 0, 0, 0);
     REQUIRE(fd >= 0);
+    /* x86-64 fstat and statx have distinct sizes and mode offsets. */
+    _Static_assert(sizeof(struct stat64) == 144, "x86-64 stat layout");
+    static struct { struct stat64 st; u64 guard[14]; } socket_stat;
+    static struct { unsigned char prefix[28]; unsigned short mode; unsigned char tail[226]; } stx;
+    socket_stat.guard[0] = 0xabcd;
+    SUCCESS(sc(5, fd, PTR(&socket_stat.st), 0, 0, 0, 0));
+    REQUIRE(socket_stat.guard[0] == 0xabcd && (socket_stat.st.mode & 0170000) == 0140000);
+    SUCCESS(sc(332, fd, PTR(""), 0x1000, 0x7ff, PTR(&stx), 0));
+    REQUIRE((stx.mode & 0170000) == 0140000);
     REQUIRE(sc(44, fd, PTR("abcdef"), 6, 0, PTR(&peer), sizeof(peer)) == 6);
     i64 result = -11;
     for (int i = 0; i < 1000 && result == -11; i++) {

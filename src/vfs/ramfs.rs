@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::{VfsError, VfsNode, VfsResult};
+use super::{FileTimes, VfsError, VfsNode, VfsResult};
 use crate::sync::spinlock::Spinlock;
 
 /// Номера inode ram-узлов начинаются высоко над диапазоном ext2, чтобы пары
@@ -25,6 +25,7 @@ pub struct RamDir {
     mode: AtomicU32,
     /// `(uid, gid)` владельца: созданный не-root процессом узел принадлежит ему,
     owner: Spinlock<(u32, u32)>,
+    times: Spinlock<FileTimes>,
     children: Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>,
 }
 
@@ -41,6 +42,7 @@ impl RamDir {
             ino: next_ino(),
             mode: AtomicU32::new(mode),
             owner: Spinlock::new((0, 0)),
+            times: Spinlock::new(FileTimes::now()),
             children: Spinlock::new(BTreeMap::new()),
         }
     }
@@ -72,6 +74,15 @@ impl VfsNode for RamDir {
 
     fn set_owner(&self, uid: u32, gid: u32) -> VfsResult<()> {
         *self.owner.lock() = (uid, gid);
+        Ok(())
+    }
+
+    fn times(&self) -> Option<FileTimes> {
+        Some(*self.times.lock())
+    }
+
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.times.lock().update(atime, mtime, ctime);
         Ok(())
     }
 
@@ -142,6 +153,7 @@ pub struct RamFile {
     mode: AtomicU32,
     /// Владелец записи: нужен sticky-проверке `/tmp` (`unlink` чужого файла).
     owner: Spinlock<(u32, u32)>,
+    times: Spinlock<FileTimes>,
     data: Spinlock<Vec<u8>>,
 }
 
@@ -152,6 +164,7 @@ impl RamFile {
             ino: next_ino(),
             mode: AtomicU32::new(0o644),
             owner: Spinlock::new((0, 0)),
+            times: Spinlock::new(FileTimes::now()),
             data: Spinlock::new(Vec::new()),
         }
     }
@@ -179,6 +192,13 @@ impl VfsNode for RamFile {
     }
     fn set_owner(&self, uid: u32, gid: u32) -> VfsResult<()> {
         *self.owner.lock() = (uid, gid);
+        Ok(())
+    }
+    fn times(&self) -> Option<FileTimes> {
+        Some(*self.times.lock())
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.times.lock().update(atime, mtime, ctime);
         Ok(())
     }
     fn size(&self) -> u64 {

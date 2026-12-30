@@ -188,39 +188,48 @@ pub fn sys_exit_group(code: u64) -> ! {
     scheduler::exit_current()
 }
 
-/// `tgkill` (234): послать сигнал потоку ГРУППЫ ПОТОКОВ вызывающего.
-pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
-    // ВСЕ ТРИ аргумента — C `int`: усечь каждый до 32 бит и расширить знаково до
-    // поэтому «отрицательный» сигнал (0xFFFF_FFFF как `int`) переполнил бы индекс
-    // вниз и паниковал ядро (`panic = "abort"` → машина умирает от недоверенного
+/// `tkill` (200): адресовать один tid. musl `raise` блокирует сигналы на время
+/// вызова, поэтому обычный сигнал ставится в очередь, даже если он фатальный.
+pub fn sys_tkill(tid: u64, sig: u64) -> Result<u64, Errno> {
+    let (tid, sig) = thread_signal_target(None, tid, sig)?;
+    super::signal::send_signal(tid, sig)?;
+    Ok(0)
+}
+
+fn thread_signal_target(tgid: Option<u64>, tid: u64, sig: u64) -> Result<(u64, u64), Errno> {
+    // Все аргументы Linux ABI здесь знаковые C int.
     let sig = super::kill::decode_sig(sig);
-    let tgid = super::kill::decode_pid(tgid);
     let tid = super::kill::decode_pid(tid);
     if !super::kill::kill_sig_valid(sig) {
         return Err(Errno::EINVAL);
     }
-    // ESRCH: `tgkill` адресует ПАРУ (tgid, tid), и `do_tkill` в Linux отвергает
     if tid <= 0 {
-        return Err(Errno::ESRCH);
+        return Err(if tgid.is_some() {
+            Errno::ESRCH
+        } else {
+            Errno::EINVAL
+        });
     }
     let tid = tid as u64;
-    if !compat::compat_exists(tid) {
-        return Err(Errno::ESRCH);
-    }
-    if tgid <= 0 || tgid as u64 != compat::tgid_of(tid) {
-        return Err(Errno::ESRCH);
-    }
-    // То же правило прав, что у kill(2), применённое к адресованному потоку
-    if let Some(target) = compat::creds_of(tid) {
-        if !super::kill::kill_permits(compat::current_creds().euid, target.uid, target.euid) {
-            return Err(Errno::EPERM);
+    let target = compat::creds_of(tid).ok_or(Errno::ESRCH)?;
+    if let Some(tgid) = tgid.map(super::kill::decode_pid) {
+        if tgid <= 0 || tgid as u64 != compat::tgid_of(tid) {
+            return Err(Errno::ESRCH);
         }
     }
+    if !super::kill::kill_permits(compat::current_creds().euid, target.uid, target.euid) {
+        return Err(Errno::EPERM);
+    }
+    Ok((tid, sig as u64))
+}
+
+/// `tgkill` (234): послать сигнал потоку, проверив пару `(tgid, tid)`.
+pub fn sys_tgkill(tgid: u64, tid: u64, sig: u64) -> Result<u64, Errno> {
+    let (tid, sig) = thread_signal_target(Some(tgid), tid, sig)?;
     if sig == 0 {
         // Проба существования: пара валидна, ничего не посылается.
         return Ok(0);
     }
-    let sig = sig as u64;
     // Таблица диспозиций общая для всей группы потоков (CLONE_THREAD делит её),
     let has_handler = if tid == scheduler::current_pid() {
         super::signal::current_has_handler(sig)
@@ -673,7 +682,9 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
         let flags = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let restorer = u64::from_le_bytes(b[16..24].try_into().unwrap());
         let mask = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        if flags & crate::arch::x86_64::linux::signal_frame::SA_RESTORER == 0 {
+        if handler > crate::arch::x86_64::linux::signal_frame::SIG_IGN
+            && flags & crate::arch::x86_64::linux::signal_frame::SA_RESTORER == 0
+        {
             // glibc всегда ставит SA_RESTORER; обработчик, возвращающийся без
             crate::warn!(
                 "[linux] rt_sigaction: sig={} without SA_RESTORER (handler return will fault)",

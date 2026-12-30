@@ -14,7 +14,7 @@
 | `../tests/test_ppkg_harness.py` | Регрессионные serial-транскрипты ожидания команды `ppkg-userspace`: только новое приглашение после Enter завершает команду, начальное приглашение и эхо ввода игнорируются; входит в host-гейт |
 | `toolchain.sh` | Guard для `build.sh`/`run.sh`: отказывается собирать ненайтовым (stable/дистрибутивным) `cargo` — тот падает с `-Zjson-target-spec` и не называет настоящую причину. `tools/build.py` его не требует |
 | `check_agents_md.py` | Гейт утверждений `AGENTS.md` против дерева (шесть гейтов, канонические entry points, версия/теги, release-notes) в обе стороны; `--probe` ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку; `--quiet` — только вердикт |
-| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `ppkg-userspace`, `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
+| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `ppkg-userspace`, `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `coreutils`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
 | `check_safety.py` | CI-гейт unsafe-политики: сканирует `src/security/`, `src/arch/x86_64/linux/mod.rs`, `src/memory/vmm.rs`, `src/net/tls.rs`, `src/pkg/apt.rs` — каждый `unsafe {` обязан иметь `SAFETY:`-коммент в предыдущих 6 строках, иначе exit 1 |
 | `worktrees.py` | Гигиена worktree по правилу AGENTS.md «после мержа PR ветку удаляют»: таблица всех worktree (state `merged`/`unique`/`dirty`/`detached`, ahead/unique по `git cherry`, число грязных путей), `--prune` (dry-run без `--yes`; не трогает грязные/уникальные/detached и «активные» — тронутые меньше `--min-idle-minutes`, по умолчанию 30), `--self-test` собирает временный репозиторий и проверяет классификатор и правила prune на нём) |
 | `gen_ca_bundle.py` | Генератор trust-anchor бандла TLS-верификатора: скачивает curl/Mozilla CA extract, выбирает корни по subject CN (ISRG Root X1/X2, GTS R1/R4), пишет детерминированный `src/net/ca_bundle.rs` (DER-массивы + метки); сгенерированный файл коммитится, перегенерация — только осознанно |
@@ -128,6 +128,14 @@
   консоль. Требует Cargo/rust-src, QEMU/OVMF, `debugfs`, gcc или clang;
   пользовательские `--disk`/`--nvme` не принимает, `disk.img` не трогает.
   Подробный контракт и ограничения — `rust-apps/pagh-sh/README.md`.
+- `python3 tools/e2e.py coreutils` — static musl `pagh-coreutils` и `pagh-sh`
+  на временном ext2: восемь внешних команд через PATH, байтовый stdin/stdout,
+  exit status/stderr, содержимое файлов, ссылки и отказ копирования в себя.
+  Проверяет времена существующего файла после `touch`, доставку `SIGABRT` при
+  musl `abort()` и возврат в kernel shell. BOOTID обязателен; `disk.img` не
+  трогает, `--disk`/`--nvme`/`--reuse-scratch-disk` не принимает. Сборка и
+  ограничения — `rust-apps/pagh-coreutils/README.md`, staging —
+  `bash tools/build-coreutils.sh` (без установки на диск).
 - `python3 tools/e2e.py usb-storage` — приёмка **USB mass storage S1**: харнесс создаёт
   два независимых временных образа (системный ext2 и отдельный FAT32 с MBR), подключает
   FAT32 через `qemu-xhci`/`usb-storage`, ждёт `usb0p1`, а затем запускает инжектированную
