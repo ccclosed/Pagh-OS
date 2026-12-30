@@ -1732,6 +1732,9 @@ impl VfsNode for Ext2Dir {
     }
     /// `ln` (хардлинк): второе имя для inode цели, никогда не копия.
     fn link(&self, name: &str, target: &Arc<dyn VfsNode>) -> VfsResult<Arc<dyn VfsNode>> {
+        if self.fs_identity() != target.fs_identity() {
+            return Err(VfsError::NotSupported);
+        }
         let ino = target.fs_ino();
         if ino == 0 || ino > u32::MAX as u64 {
             return Err(VfsError::InvalidArgument);
@@ -1740,6 +1743,9 @@ impl VfsNode for Ext2Dir {
             .link(self.ino, name, ino as u32)
             .map_err(fs_to_vfs)?;
         Ext2Fs::node_for(&self.fs, ino as u32, name).map_err(fs_to_vfs)
+    }
+    fn fs_identity(&self) -> u64 {
+        Arc::as_ptr(&self.fs) as u64
     }
     fn nlink(&self) -> u64 {
         self.fs
@@ -1770,6 +1776,9 @@ struct Ext2File {
 }
 
 impl VfsNode for Ext2File {
+    fn fs_identity(&self) -> u64 {
+        Arc::as_ptr(&self.fs) as u64
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -1810,6 +1819,9 @@ impl VfsNode for Ext2File {
     fn truncate(&self, size: u64) -> VfsResult<()> {
         self.fs.truncate_file(self.ino, size).map_err(fs_to_vfs)
     }
+    fn sync(&self) {
+        self.fs.sync()
+    }
     /// `i_links_count` в обе стороны: файл с хардлинками сообщает число имён,
     fn nlink(&self) -> u64 {
         self.fs
@@ -1843,6 +1855,9 @@ impl Ext2Symlink {
 }
 
 impl VfsNode for Ext2Symlink {
+    fn fs_identity(&self) -> u64 {
+        Arc::as_ptr(&self.fs) as u64
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -1908,6 +1923,9 @@ struct Ext2Opaque {
 }
 
 impl VfsNode for Ext2Opaque {
+    fn fs_identity(&self) -> u64 {
+        Arc::as_ptr(&self.fs) as u64
+    }
     fn name(&self) -> &str {
         &self.name
     }

@@ -23,6 +23,24 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 
 ## `linux/` — Linux compat
 
+Для userspace-установщика добавлены `link`/`symlink`/`linkat`/`symlinkat`.
+`openat`, `mkdirat`, `unlinkat`, `readlinkat`, `newfstatat` принимают живой dirfd;
+одно-компонентный относительный путь обращается прямо к закреплённому узлу.
+Именно так установщик обходит каждый компонент с `O_NOFOLLOW`. Общие составные
+пути и следование по symlink пока используют сохранённый абсолютный путь, поэтому
+полная Linux-семантика таких обращений после rename каталога не заявляется.
+Проверки прав остаются в syscall-слое; `linkat` также проверяет владельца источника
+и принадлежность обоих узлов одной ФС. `fsync` работает с закреплённым узлом,
+`fstat` каталога отдаёт его реальные метаданные.
+Обычный `open` также сохраняет проверенный узел до выделения fd: повторного
+обхода после проверки `O_NOFOLLOW` и прав нет. Пустые пути дают `ENOENT`, кроме
+`newfstatat(AT_EMPTY_PATH)`, который описывает сам fd (или cwd для `AT_FDCWD`).
+
+`recvmsg` обслуживает AF_INET TCP/UDP для musl DNS: scatter по iovec,
+`MSG_DONTWAIT`, sender address с ограничением `msg_namelen` и `MSG_TRUNC` на
+коротком UDP-буфере. Ancillary data остаются только у AF_UNIX. Короткий UDP iovec
+потребляет целую датаграмму; предел очереди стека — 2048 байт на датаграмму.
+
 | Файл | Роль |
 |---|---|
 | `mod.rs` | Корень; `linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64)` — главный вход (бит 0 `REENTRY_ALLOWED` разрешает размаскировать IF: его передают оба входных стаба, boot-selftest передаёт 0; бит 1 `INT80_ENTRY` помечает вход через `int 0x80`, см. инвариант 2); `check_user_ptr` (диапазон + PRESENT/`USER_ACCESSIBLE` на каждой странице), `check_user_ptr_writable` (плюс право записи) и `check_user_ptr_bounds` (только диапазон, без PTE — для путей, копирующих `min(count, доступное)`); гейт набора `abi::SUPPORTED_SYSCALLS`; watchdog зависших syscall'ов |

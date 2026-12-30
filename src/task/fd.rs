@@ -404,6 +404,8 @@ pub enum OpenObject {
     },
     /// Открытый каталог со снимком детей и курсором `getdents64`.
     Dir {
+        /// Keep the directory itself alive for descriptor-relative operations.
+        node: Arc<dyn VfsNode>,
         /// Абсолютный путь, под которым открыт каталог (для `fchdir`).
         path: String,
         /// Дочерние узлы, снятые снимком при открытии.
@@ -487,10 +489,12 @@ impl OpenObject {
                 offset: *offset,
             },
             OpenObject::Dir {
+                node,
                 path,
                 children,
                 index,
             } => OpenObject::Dir {
+                node: Arc::clone(node),
                 path: path.clone(),
                 children: children.clone(),
                 index: *index,

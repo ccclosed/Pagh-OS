@@ -1794,7 +1794,14 @@ pub(super) fn cmd_pythonc(ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `pkg <host> <path> [port]`: скачать `.deb` по HTTP и установить его файлы на
-pub(super) fn cmd_pkg(_ctx: &mut ShellCtx, args: &[&str]) {
+pub(super) fn cmd_pkg(_ctx: &mut ShellCtx, _args: &[&str]) {
+    shell_println(
+        "pkg: direct unsigned package installation has been retired; use ppkg install <name>",
+    );
+}
+
+#[cfg(feature = "kernel_pkg_reference")]
+fn cmd_pkg_reference(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("usage: pkg <host> <path> [port]");
         shell_println("  downloads a .deb over HTTP and installs it under /mnt");
@@ -2198,6 +2205,28 @@ pub(super) fn run_lxrun(path: &str, args: &[&str]) {
 
 /// `ppkg <subcommand> ...`: пакетный менеджер по именам.
 pub(super) fn cmd_apt(_ctx: &mut ShellCtx, args: &[&str]) {
+    if !cfg!(feature = "network_packages")
+        && args
+            .first()
+            .is_some_and(|cmd| matches!(*cmd, "update" | "install"))
+    {
+        shell_println("ppkg: network package installation is disabled in this build");
+        return;
+    }
+    const PROGRAM: &str = "/mnt/usr/bin/ppkg";
+    if !is_linux_elf(PROGRAM) {
+        shell_println("ppkg: userspace executable missing: /mnt/usr/bin/ppkg");
+        shell_println("build with python3 tools/build-ppkg.py and include it in the system image");
+        return;
+    }
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(PROGRAM);
+    argv.extend_from_slice(args);
+    run_lxrun(PROGRAM, &argv);
+}
+
+#[cfg(feature = "kernel_pkg_reference")]
+fn cmd_apt_reference(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         apt_usage();
         return;
@@ -2216,6 +2245,7 @@ pub(super) fn cmd_apt(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Напечатать сводку usage `ppkg`.
+#[cfg(feature = "kernel_pkg_reference")]
 fn apt_usage() {
     shell_println("usage: ppkg <command> [args]");
     shell_println("  update                  download & parse the package index");
@@ -2242,6 +2272,7 @@ fn apt_usage() {
 }
 
 /// `ppkg update`: обновить in-RAM индекс пакетов.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_update() {
     let cfg = crate::pkg::apt::config();
     if cfg.tls {
@@ -2275,6 +2306,7 @@ fn cmd_apt_update() {
 }
 
 /// Parse the `ppkg install` progress flags.
+#[cfg(feature = "kernel_pkg_reference")]
 fn parse_install_args<'a>(
     args: &'a [&'a str],
 ) -> Option<(super::ppkg_progress::ProgressMode, Vec<&'a str>)> {
@@ -2309,6 +2341,7 @@ fn parse_install_args<'a>(
 }
 
 /// `ppkg install [--quiet] [--progress=ansi|cr|plain] <name> [name2 …]`: разрешить
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_install(args: &[&str]) {
     let Some((mode, names)) = parse_install_args(args) else {
         shell_println(
@@ -2353,6 +2386,7 @@ fn cmd_apt_install(args: &[&str]) {
 }
 
 /// `ppkg show <name>`: напечатать метаданные пакета из индекса.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_show(args: &[&str]) {
     if args.is_empty() {
         shell_println("usage: ppkg show <name>");
@@ -2384,6 +2418,7 @@ fn cmd_apt_show(args: &[&str]) {
 }
 
 /// `ppkg list [substr]`: перечислить (подходящие) имена доступных пакетов с ограничением.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_list(args: &[&str]) {
     let filter = args.first().copied();
     if !crate::pkg::apt::has_index() {
@@ -2409,6 +2444,7 @@ fn cmd_apt_list(args: &[&str]) {
 }
 
 /// `ppkg setmirror <host> [basepath]`: сменить активное зеркало.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_setmirror(args: &[&str]) {
     if args.is_empty() {
         shell_println("usage: ppkg setmirror <host> [basepath]");

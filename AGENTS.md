@@ -77,8 +77,9 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
   soft-float и не сохраняет XMM, поэтому x86 SIMD в ядре недопустим (и target с
   выключенным SSE его не кодирует).
   - Рукопожатие без `Certificate`/`CertificateVerify` отклоняется и без локального патча
-    `embedded-tls`: `https_get` требует, чтобы `VERIFIED_HANDSHAKES` (`src/net/tls.rs`)
-    сдвинулся за время handshake.
+    `embedded-tls`: userspace-клиент требует отдельный флаг успешной аутентификации
+    каждого соединения (`crates/pagh-http/src/tls.rs`). Reference `https_get`
+    проверяет сдвиг `VERIFIED_HANDSHAKES` (`src/net/tls.rs`).
 
 ## Жёсткие инварианты (их нарушение выглядит как «аппаратный» баг)
 
@@ -114,7 +115,8 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
    используют `assert_kernel!` (печать + продолжение) и обязаны восстанавливать всё
    состояние, которое трогают (PMM, кучу, IF, VFS). Проверки `selftest_lx` печатают
    `LXSELFTEST <name> PASS/FAIL` и возвращаются.
-9. **Фича-гейты**: `default = ["network_packages"]` включает apt; harness'ы `lx_selftest` /
+9. **Фича-гейты**: `default = ["network_packages"]` разрешает launcher userspace `ppkg`;
+   пакетные/TLS-модули ядра требуют явный `kernel_pkg_reference`. Harness'ы `lx_selftest` /
    `lx_livetest` / `lx_bigindex` / `lx_tlsbig` должны оставаться скомпилированными-out (и не
    менять загрузку), когда не включены. TLS fail-closed: рукопожатие прерывается, если
    цепочка не валидируется против закоммиченного CA-бандла, SAN не авторизует хост, clock
@@ -271,13 +273,22 @@ critical/high verified security finding или регрессией, блоки�
   (behavior change), so minor bump, not patch`. Bump идёт в том же PR (или финальном
   коммите stacked-серии), который выпускает фичу, — не когда-нибудь потом. (tags
   2.3.0 → 2.4.0 → 2.4.1 → 2.4.2 → 2.5.0, each with a GitHub release); `Cargo.toml` —
-  источник истины, и фича в полёте несёт свой MINOR bump в PR, который её выпускает —
-  2.4.0 пришёл с format-guard PR, а ещё не смерженная ветка не должна здесь отражаться.
+  источник истины. Версия поднимается один раз для готовящегося релиза: если `dev`
+  уже несёт следующий неопубликованный MINOR, новые фичи входят в него без нового
+  bump. Номер следующего MINOR открывается после выпуска текущего либо по явному
+  решению мейнтейнера вынести работу в отдельный релиз. Ещё не смерженная ветка
+  не должна описываться как уже выпущенный релиз.
 - **PATCH** — фиксы, диагностика, доки, тулинг, обновления зависимостей без
   изменения поведения. Docs-only коммиты (этот файл, README'шки) версию не бампают.
 
-**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — MINOR-bump первого коммита
-серии гибридного IPC (этап S1: только `#[repr(C)]`-ABI и host-свойство, без сисколлов);
+**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — готовящийся
+релиз с гибридным IPC. Перенос `ppkg` и HTTP/TLS в userspace входит в тот же
+неопубликованный релиз (`rust-apps/ppkg`, `crates/pagh-pkg-core`,
+`crates/pagh-http`). Обычное ядро запускает `/mnt/usr/bin/ppkg` в ring 3;
+reference-конвейер ядра доступен только через `kernel_pkg_reference` для старых
+`lx_*`-харнессов. Boot staging несёт ELF отдельным Limine-модулем; provisioning
+устанавливает его только при отсутствии исполняемого файла. Подробности и команды
+приёмки — `docs/ppkg-userspace.md`.
 **`main` reads 2.24.0** — это stable-релиз `v2.24.0` (2026-11-20). `dev` был слит в `main`
 через `--no-ff` (PR #146) на 2.24.0, после чего копил следующий релиз, пока bump не сделан в PR,
 который его выпускает. `main` до этого читал 2.22.9 — hotfix раунда 4: read-only out-указатель

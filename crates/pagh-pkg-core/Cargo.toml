@@ -1,0 +1,28 @@
+[package]
+name = "pagh-pkg-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared no_std Debian package parsing, verification and install planning for Pagh"
+publish = false
+
+# Keep this userspace library independent of the bare-metal kernel workspace.
+[workspace]
+
+[features]
+default = []
+# Deterministic signing keys for explicit local-repository harness builds only.
+test-repo = []
+
+[dependencies]
+# Match the kernel's exact versions and no_std feature sets.
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+ruzstd = { version = "=0.8.3", default-features = false }
+xz4rust = { version = "=0.2.1", default-features = false, features = ["alloc", "bcj", "delta", "crc64"] }
+rsa = { version = "=0.9.9", default-features = false, features = ["sha2"] }
+p384 = { version = "=0.13.0", default-features = false, features = ["ecdsa", "sha384"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["oid", "force-soft"] }
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+signature = { version = "=2.2.0", default-features = false }
+const-oid = { version = "=0.9.6", default-features = false }
