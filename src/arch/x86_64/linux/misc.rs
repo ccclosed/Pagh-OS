@@ -1045,7 +1045,8 @@ pub fn sys_fadvise64(fd: u64, _offset: u64, _len: u64, advice: u64) -> Result<u6
     if advice > 5 {
         return Err(Errno::EINVAL);
     }
-    let open = compat::with_current_compat(|cs| cs.fds.get(fd as u32).is_some()).unwrap_or(false);
+    let open =
+        compat::with_current_compat(|cs| cs.fds.lock().get(fd as u32).is_some()).unwrap_or(false);
     if !open {
         return Err(Errno::EBADF);
     }
@@ -1081,7 +1082,8 @@ pub fn sys_times(tms: u64) -> Result<u64, Errno> {
 
 /// `readahead` (187): рекомендательная предвыборка; проверить fd и принять.
 pub fn sys_readahead(fd: u64, _offset: u64, _count: u64) -> Result<u64, Errno> {
-    let open = compat::with_current_compat(|cs| cs.fds.get(fd as u32).is_some()).unwrap_or(false);
+    let open =
+        compat::with_current_compat(|cs| cs.fds.lock().get(fd as u32).is_some()).unwrap_or(false);
     if !open {
         return Err(Errno::EBADF);
     }
@@ -1090,7 +1092,8 @@ pub fn sys_readahead(fd: u64, _offset: u64, _count: u64) -> Result<u64, Errno> {
 
 /// `syncfs` (306): путь записи VFS/ext2 синхронный, сбрасывать нечего; проверить
 pub fn sys_syncfs(fd: u64) -> Result<u64, Errno> {
-    let open = compat::with_current_compat(|cs| cs.fds.get(fd as u32).is_some()).unwrap_or(false);
+    let open =
+        compat::with_current_compat(|cs| cs.fds.lock().get(fd as u32).is_some()).unwrap_or(false);
     if !open {
         return Err(Errno::EBADF);
     }
@@ -1145,7 +1148,8 @@ pub fn sys_rt_sigpending(set: u64, sigsetsize: u64) -> Result<u64, Errno> {
 
 /// `sync_file_range` (277): обратной записи грязных страниц нет; проверить fd.
 pub fn sys_sync_file_range(fd: u64, _offset: u64, _nbytes: u64, _flags: u64) -> Result<u64, Errno> {
-    let open = compat::with_current_compat(|cs| cs.fds.get(fd as u32).is_some()).unwrap_or(false);
+    let open =
+        compat::with_current_compat(|cs| cs.fds.lock().get(fd as u32).is_some()).unwrap_or(false);
     if !open {
         return Err(Errno::EBADF);
     }

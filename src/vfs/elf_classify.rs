@@ -7,6 +7,11 @@ const PAGE_SIZE: u64 = 4096;
 /// Длина ELF64-заголовка (`Ehdr`) в байтах.
 pub const HEADER_LEN: usize = EHDR_SIZE;
 
+/// Общий предел файла и суммы `PT_LOAD p_memsz` для eager-загрузчика.
+/// 320 МиБ вмещают Linux/musl OpenCode 2.6.6 (~258 МиБ), но по-прежнему
+/// ограничивают управляемую ELF-файлом аллокацию. OOM остаётся отказом загрузки.
+pub const MAX_IMAGE_BYTES: u64 = 320 * 1024 * 1024;
+
 /// Исключающая верхняя граница нижней половины канонического
 pub const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000;
 
@@ -100,6 +105,9 @@ fn page_up(x: u64) -> Option<u64> {
 /// Чистая классификация буфера-кандидата ELF (без маппинга и аллокаций).
 /// ничего не мапится (R5.3, R5.6, R11.3). Вся арифметика overflow-safe.
 pub fn classify_elf(data: &[u8]) -> ElfVerdict {
+    if data.len() as u64 > MAX_IMAGE_BYTES {
+        return ElfVerdict::Reject("ELF: image file too large for the loader");
+    }
     // ── наличие и идентичность заголовка (R5.6) ──
     if data.len() < EHDR_SIZE {
         return ElfVerdict::Reject("ELF: data too small for header");
@@ -169,6 +177,8 @@ pub fn classify_elf(data: &[u8]) -> ElfVerdict {
         return ElfVerdict::Reject("ELF: program header table beyond data");
     }
 
+    // Сумма проверяется до создания PML4, а не после маппинга первых сегментов.
+    let mut total_memsz = 0u64;
     // ── проверка каждого сегмента ──
     for i in 0..phnum {
         // В границах: i < phnum и phnum*phentsize не переполнилось.
@@ -206,6 +216,10 @@ pub fn classify_elf(data: &[u8]) -> ElfVerdict {
         if p_filesz > p_memsz {
             return ElfVerdict::Reject("ELF: p_filesz exceeds p_memsz");
         }
+        total_memsz = match total_memsz.checked_add(p_memsz) {
+            Some(v) if v <= MAX_IMAGE_BYTES => v,
+            _ => return ElfVerdict::Reject("ELF: image too large for the loader"),
+        };
 
         // Диапазон данных файла обязан лежать в переданном буфере. (R5.9)
         let file_end = match p_offset.checked_add(p_filesz) {

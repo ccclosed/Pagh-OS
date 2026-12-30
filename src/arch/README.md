@@ -97,6 +97,31 @@ musl `raise()` получит его после восстановления м�
 
 ## Как работает
 
+### Блокировки диапазонов файлов
+
+`fcntl(72)` поддерживает `F_GETLK`, `F_SETLK`, `F_SETLKW` и 32-байтный
+`struct flock` x86-64. Чистый модуль `linux/record_lock.rs` разбирает
+`SEEK_SET/CUR/END`, длину 0 (будущий рост файла) и отрицательные длины,
+совмещает читателей, разделяет и сливает диапазоны одного владельца. Конфликт
+даёт `EAGAIN`; `F_SETLKW` ждёт по тику без локов, проверяет сигнал (`EINTR`)
+и повторно проверяет fd. Поиск взаимной блокировки ограничен одной цепочкой
+до 10 звеньев, общий предел — 4096 интервалов (`ENOLCK`). Это рекомендательные
+блокировки; OFD-команды не реализованы, `flock(2)` остаётся заглушкой.
+Тесты: `properties/record_locks.rs`, `linux::fcntl record locks, fork and close`.
+
+### `madvise(2)` и userspace-аллокаторы
+
+`MADV_DONTNEED` для private anonymous mmap и выросшей brk-кучи снимает PTE,
+но сохраняет регион и права: следующее касание получает новую нулевую страницу.
+Освобождение идёт через COW/pin-aware `release_user_leaf`; чужой fork/IPC-захват
+продолжает держать прежний кадр. Shared/MMIO/IPC-листья и файловые/ELF-диапазоны
+пока отвергаются с `EINVAL`: восстановления файловых страниц по fault нет.
+`NORMAL`/`RANDOM`/`SEQUENTIAL`/`WILLNEED`, `FREE`, huge-page hints могут
+оставаться подсказками. Неизвестные и не реализованные advice (например,
+`DONTFORK`, `WIPEONFORK`, `POPULATE_READ`) дают `EINVAL`, не ложный успех.
+Чистое планирование — `linux/mem.rs`, host-тесты — `properties/madvise.rs`,
+in-QEMU — `memory::madvise DONTNEED zero refault, COW and permissions`.
+
 ### GDT/TSS/IST
 - Статики в `SyncUnsafeCell` (init-once). Два IST-стека по 16 KiB: IST1 — double fault, IST2 — page fault.
 - Порядок селекторов важен: **user_data стоит непосредственно перед user_code**, потому что

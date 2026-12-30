@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::arch::x86_64::linux::epoll_sys::EpollEntry;
 use crate::arch::x86_64::linux::errno::Errno;
+use crate::arch::x86_64::linux::lock_sys;
 use crate::arch::x86_64::linux::sock_shutdown;
 use crate::sync::spinlock::Spinlock;
 use crate::vfs::VfsNode;
@@ -523,13 +524,38 @@ impl OpenObject {
 }
 
 /// Таблица файловых дескрипторов процесса.
-#[derive(Clone)]
 pub struct FdTable {
+    /// Linux привязывает POSIX-блокировки к files_struct. CLONE_FILES
+    /// разделяет таблицу, fork копирует объекты, но получает нового владельца.
+    pub(crate) lock_owner: u64,
     slots: FdSlots<OpenObject>,
     /// Дескрипторы с флагом close-on-exec (O_CLOEXEC / FD_CLOEXEC).
     cloexec: BTreeSet<u32>,
     /// `f_flags`, с которыми открыт каждый дескриптор (без `O_CLOEXEC` — он в
     flags: BTreeMap<u32, u64>,
+}
+
+fn next_lock_owner() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Clone for FdTable {
+    fn clone(&self) -> Self {
+        Self {
+            lock_owner: next_lock_owner(),
+            slots: self.slots.clone(),
+            cloexec: self.cloexec.clone(),
+            flags: self.flags.clone(),
+        }
+    }
+}
+
+impl Drop for FdTable {
+    fn drop(&mut self) {
+        lock_sys::release(self.lock_owner, None);
+    }
 }
 
 impl FdTable {
@@ -547,6 +573,7 @@ impl FdTable {
         flags.insert(1, O_WRONLY);
         flags.insert(2, O_WRONLY);
         Self {
+            lock_owner: next_lock_owner(),
             slots: FdSlots::from_slots(initial),
             cloexec: BTreeSet::new(),
             flags,
@@ -664,8 +691,18 @@ impl FdTable {
         self.slots.len()
     }
 
-    /// Закрыть `fd`. Возвращает `Err(Errno::EBADF)`, если дескриптор отсутствует
+    /// Закрытие ЛЮБОГО fd этого inode снимает все POSIX-блокировки владельца.
+    fn release_locks(&self, fd: u32) {
+        if let Some(OpenObject::File { node, .. }) = self.get(fd) {
+            if let Some(id) = node.lock_identity() {
+                lock_sys::release(self.lock_owner, Some(id));
+            }
+        }
+    }
+
+    /// Закрыть `fd`. Возвращает `Err(Errno::EBADF)`, если дескриптор отсутствует.
     pub fn close(&mut self, fd: u32) -> Result<(), Errno> {
+        self.release_locks(fd);
         let res = self.slots.close(fd).map_err(|_| Errno::EBADF);
         if res.is_ok() {
             self.cloexec.remove(&fd);
@@ -709,6 +746,10 @@ impl FdTable {
             .get(&oldfd)
             .copied()
             .unwrap_or_else(|| default_object_flags(&dup));
+        if oldfd == newfd {
+            return Ok(oldfd);
+        }
+        self.release_locks(newfd);
         self.slots
             .try_set(newfd, super::fd_alloc::FD_TABLE_LIMIT, dup)
             .map_err(|_| Errno::EBADF)?;
@@ -761,8 +802,7 @@ impl FdTable {
     pub fn close_cloexec(&mut self) {
         let fds = core::mem::take(&mut self.cloexec);
         for fd in fds {
-            let _ = self.slots.close(fd);
-            self.flags.remove(&fd);
+            let _ = self.close(fd);
         }
     }
 

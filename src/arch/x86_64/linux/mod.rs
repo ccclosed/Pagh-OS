@@ -11,6 +11,7 @@ pub mod cred;
 pub mod diag;
 pub mod dirent;
 pub mod io;
+pub mod record_lock;
 pub mod kill;
 pub mod mem;
 pub mod misc;
@@ -27,6 +28,7 @@ pub mod validate;
 pub mod epoll_sys;
 pub mod inet_sock;
 pub mod io_sys;
+pub(crate) mod lock_sys;
 pub mod mem_sys;
 pub mod net_if_sys;
 pub mod process_sys;
@@ -223,7 +225,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
             if fam == crate::arch::x86_64::linux::inet_sock::AF_INET {
                 let is_udp = crate::task::compat::with_current_compat(|cs| {
                     matches!(
-                        cs.fds.get(a[0] as u32),
+                        cs.fds.lock().get(a[0] as u32),
                         Some(crate::task::fd::OpenObject::InetUdp(_))
                     )
                 })
@@ -244,8 +246,8 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                 Tcp,
                 Unix,
             }
-            let target =
-                crate::task::compat::with_current_compat(|cs| match cs.fds.get(a[0] as u32) {
+            let target = crate::task::compat::with_current_compat(|cs| {
+                match cs.fds.lock().get(a[0] as u32) {
                     None => Err(Errno::EBADF),
                     Some(crate::task::fd::OpenObject::InetUdp(_)) => Ok(SendTarget::Udp),
                     Some(crate::task::fd::OpenObject::InetTcp(_)) => Ok(SendTarget::Tcp),
@@ -255,8 +257,9 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                         Err(Errno::ENOTCONN)
                     }
                     Some(_) => Err(Errno::ENOTSOCK),
-                })
-                .unwrap_or(Err(Errno::EBADF))?;
+                }
+            })
+            .unwrap_or(Err(Errno::EBADF))?;
             if matches!(target, SendTarget::Unix) {
                 return crate::arch::x86_64::linux::unix_sock::sys_sendto_unix(
                     a[0], a[1], a[2], a[3], a[4], a[5],
@@ -296,8 +299,8 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                 Tcp,
                 Unix,
             }
-            let target =
-                crate::task::compat::with_current_compat(|cs| match cs.fds.get(a[0] as u32) {
+            let target = crate::task::compat::with_current_compat(|cs| {
+                match cs.fds.lock().get(a[0] as u32) {
                     None => Err(Errno::EBADF),
                     Some(crate::task::fd::OpenObject::InetUdp(_)) => Ok(RecvTarget::Udp),
                     Some(crate::task::fd::OpenObject::InetTcp(_)) => Ok(RecvTarget::Tcp),
@@ -307,8 +310,9 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
                         Err(Errno::ENOTCONN)
                     }
                     Some(_) => Err(Errno::ENOTSOCK),
-                })
-                .unwrap_or(Err(Errno::EBADF))?;
+                }
+            })
+            .unwrap_or(Err(Errno::EBADF))?;
             if matches!(target, RecvTarget::Unix) {
                 return crate::arch::x86_64::linux::unix_sock::sys_recvfrom_unix(
                     a[0], a[1], a[2], a[3], a[4], a[5],
@@ -394,7 +398,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
             // Маршрутизировать по типу fd, как у connect/sendto: у AF_INET-сокета
             let is_inet = crate::task::compat::with_current_compat(|cs| {
                 matches!(
-                    cs.fds.get(a[0] as u32),
+                    cs.fds.lock().get(a[0] as u32),
                     Some(crate::task::fd::OpenObject::InetTcp(_))
                         | Some(crate::task::fd::OpenObject::InetUdp(_))
                 )
@@ -409,7 +413,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::LISTEN => {
             let is_inet = crate::task::compat::with_current_compat(|cs| {
                 matches!(
-                    cs.fds.get(a[0] as u32),
+                    cs.fds.lock().get(a[0] as u32),
                     Some(crate::task::fd::OpenObject::InetTcp(_))
                         | Some(crate::task::fd::OpenObject::InetUdp(_))
                 )
@@ -427,7 +431,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::GETSOCKOPT => {
             let is_inet = crate::task::compat::with_current_compat(|cs| {
                 matches!(
-                    cs.fds.get(a[0] as u32),
+                    cs.fds.lock().get(a[0] as u32),
                     Some(crate::task::fd::OpenObject::InetTcp(_))
                 )
             })
@@ -471,7 +475,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::TGKILL => misc::sys_tgkill(a[0], a[1], a[2]),
         sysno::TKILL => misc::sys_tkill(a[0], a[1]),
         sysno::KILL => signal::sys_kill(a[0], a[1]),
-        sysno::MADVISE => Ok(0),
+        sysno::MADVISE => mem_sys::sys_madvise(a[0], a[1], a[2]),
         // ── прочее + процессы ──
         sysno::GETPID => misc::sys_getpid(),
         sysno::WAIT4 => process_sys::sys_wait4(a[0], a[1], a[2], a[3]),
@@ -612,6 +616,13 @@ pub extern "C" fn linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64) -> 
         process_sys::sys_execve(r, args[0], args[1], args[2])
     } else if nr == sysno::CLONE {
         process_sys::sys_clone(r, args[0], args[1], args[2], args[3], args[4])
+    } else if nr == sysno::VFORK {
+        // Только syscall_entry сохраняет user RIP и RSP в нужных слотах.
+        if reentry_allowed & (INT80_ENTRY | REENTRY_ALLOWED) != REENTRY_ALLOWED {
+            Err(Errno::ENOSYS)
+        } else {
+            process_sys::sys_vfork(r)
+        }
     } else if nr == sysno::RT_SIGRETURN {
         // Нужен сохранённый фрейм (per-task слот user-RSP +120), а не шесть
         signal::sys_rt_sigreturn(r)
@@ -681,6 +692,8 @@ fn wd_sys_name(nr: u64) -> &'static str {
         46 => "sendmsg",
         47 => "recvmsg",
         48 => "shutdown",
+        sysno::VFORK => "vfork",
+        sysno::EXECVE => "execve",
         61 => "wait4",
         202 => "futex",
         232 => "epoll_wait",
@@ -782,12 +795,13 @@ fn maybe_dump_self() {
     if let Some(epfd) = epfd {
         // Строки [DIAG] времени spawn стираются, когда TUI очищает экран, а
         let _ = crate::task::compat::with_current_compat(|cs| {
+            let fds = cs.fds.lock();
             crate::warn!(
                 "[WATCHDOG] pid={} stdio now: fd0={} fd1={} fd2={} | at exec: fd0={} fd1={} fd2={}",
                 pid,
-                cs.fds.describe_fd(0),
-                cs.fds.describe_fd(1),
-                cs.fds.describe_fd(2),
+                fds.describe_fd(0),
+                fds.describe_fd(1),
+                fds.describe_fd(2),
                 cs.exec_stdio[0],
                 cs.exec_stdio[1],
                 cs.exec_stdio[2]

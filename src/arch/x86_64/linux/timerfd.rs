@@ -25,7 +25,7 @@ fn ticks_for(sec: u64, nsec: u64) -> u64 {
 }
 
 fn state_for(fd: u64) -> Result<Arc<Spinlock<TimerfdState>>, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::Timerfd(state)) => Some(Arc::clone(state)),
         _ => None,
     })
@@ -81,9 +81,10 @@ pub fn sys_timerfd_create(clockid: u64, flags: u64) -> Result<u64, Errno> {
     let fd = compat::with_current_compat(|cs| {
         let fd = cs
             .fds
+            .lock()
             .alloc_with_flags(OpenObject::Timerfd(state), O_RDWR | (flags & O_NONBLOCK))?;
         if flags & TFD_CLOEXEC != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         }
         Ok::<u64, Errno>(fd as u64)
     })

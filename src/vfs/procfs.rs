@@ -186,9 +186,9 @@ fn fd_target(fd: u32, object: &OpenObject) -> String {
 
 fn fd_snapshot(pid: u64) -> Vec<(u32, String)> {
     compat::with_pid_compat(pid, |cs| {
-        let capacity = cs.fds.capacity() as u32;
+        let capacity = cs.fds.lock().capacity() as u32;
         (0..capacity)
-            .filter_map(|fd| cs.fds.get(fd).map(|obj| (fd, fd_target(fd, obj))))
+            .filter_map(|fd| cs.fds.lock().get(fd).map(|obj| (fd, fd_target(fd, obj))))
             .collect()
     })
     .unwrap_or_default()
@@ -215,15 +215,16 @@ fn fdinfo_dir(pid: u64) -> Arc<dyn VfsNode> {
 /// объект позже, вне лока реестра).
 fn open_fds(pid: u64) -> Vec<u32> {
     compat::with_pid_compat(pid, |cs| {
-        (0..cs.fds.capacity() as u32)
-            .filter(|fd| cs.fds.get(*fd).is_some())
+        let fds = cs.fds.lock();
+        (0..fds.capacity() as u32)
+            .filter(|fd| fds.get(*fd).is_some())
             .collect()
     })
     .unwrap_or_default()
 }
 
 fn fd_is_open(pid: u64, fd: u32) -> bool {
-    compat::with_pid_compat(pid, |cs| cs.fds.get(fd).is_some()).unwrap_or(false)
+    compat::with_pid_compat(pid, |cs| cs.fds.lock().get(fd).is_some()).unwrap_or(false)
 }
 
 impl VfsNode for ProcDir {
@@ -795,8 +796,8 @@ struct FdInfoSnap {
 
 impl FdInfoSnap {
     fn from(cs: &CompatState, fd: u32) -> Option<Self> {
-        let flags = cs.fds.fdinfo_flags(fd)?;
-        match cs.fds.get(fd)? {
+        let flags = cs.fds.lock().fdinfo_flags(fd)?;
+        match cs.fds.lock().get(fd)? {
             OpenObject::File { node, path, offset } => Some(FdInfoSnap {
                 pos: *offset,
                 flags,
@@ -896,7 +897,7 @@ impl StatusSnap {
             umask: cs.umask,
             tgid: cs.tgid,
             ppid: cs.ppid,
-            fd_size: cs.fds.capacity() as u64,
+            fd_size: cs.fds.lock().capacity() as u64,
             sig_pending: cs.sig_pending,
             sig_blocked: cs.sig_blocked,
             sig_ign,

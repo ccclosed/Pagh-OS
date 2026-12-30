@@ -574,7 +574,7 @@ impl ElfLoader {
     }
 
     /// Наибольший суммарный `PT_LOAD p_memsz`, который может запросить один
-    pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+    pub const MAX_IMAGE_BYTES: u64 = crate::vfs::elf_classify::MAX_IMAGE_BYTES;
 
     /// Валидирует таблицу program headers и все `PT_LOAD` только overflow-safe
     fn validate_program_headers(data: &[u8], header: &Elf64Header) -> Result<(), &'static str> {

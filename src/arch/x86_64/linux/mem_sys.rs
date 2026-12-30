@@ -941,6 +941,58 @@ fn cut_regions(regions: &mut Vec<MmapRegion>, base: u64, pages: u64) {
     *regions = out;
 }
 
+/// `madvise` (28): private-anonymous DONTNEED действительно отбрасывает PTE,
+/// сохраняя регион и prot для нулевого refault. Ложный успех оставлял аллокатору
+/// Bun/JSC старые bitmap/hash-страницы и приводил к повреждению его метаданных.
+pub fn sys_madvise(addr: u64, len: u64, advice: u64) -> Result<u64, Errno> {
+    use super::mem::{anonymous_discard_covers, plan_madvise, MadviseAction};
+    let (end, action) = plan_madvise(addr, len, advice)?;
+    if addr == end {
+        return Ok(0);
+    }
+    compat::with_current_compat(|cs| {
+        let vm = cs.vm.lock();
+        if action == MadviseAction::Hint {
+            // Linux разрешает игнорировать эти подсказки; пустота/PROT_NONE
+            // внутри известного mmap не требуют подпирать его физической RAM.
+            let mut page = addr;
+            while page < end {
+                if let Some(r) = vm.mmaps.iter().find(|r| {
+                    r.base <= page
+                        && page < r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE))
+                }) {
+                    page = end.min(r.base + r.pages * PAGE_SIZE);
+                } else if vm.brk_lazy_from <= page && page < vm.current_brk {
+                    page = end.min((vm.current_brk + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+                } else if vmm::page_flags(page).is_some() {
+                    page += PAGE_SIZE;
+                } else {
+                    return Err(Errno::ENOMEM);
+                }
+            }
+            return Ok(0);
+        }
+        if !anonymous_discard_covers(&vm, addr, end) {
+            // Пока нет refault из ELF/обычного файла: не обещаем его успешный
+            // discard и не подменяем файловые байты нулями.
+            return Err(Errno::EINVAL);
+        }
+        let forbidden = vmm::MMIO_BIT | vmm::SHARED_BIT | vmm::IPC_BIT;
+        for page in (addr..end).step_by(PAGE_SIZE as usize) {
+            if vmm::walk_pte(page).is_some_and(|pte| pte.flags().intersects(forbidden)) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for page in (addr..end).step_by(PAGE_SIZE as usize) {
+            // Общий release уважает COW и pin; соседние процессы и IPC-захваты
+            // не теряют свои кадры. Регион не вырезается, в отличие от munmap.
+            let _ = vmm::release_user_leaf(page);
+        }
+        Ok(0)
+    })
+    .unwrap_or(Err(Errno::EINVAL))
+}
+
 /// `mprotect` (10): сменить защиту диапазона отображённых пользовательских
 pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, Errno> {
     compat::with_current_compat(|cs| mprotect_impl(&mut cs.vm.lock(), addr, len, prot as u32))

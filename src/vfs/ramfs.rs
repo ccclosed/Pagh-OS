@@ -171,6 +171,9 @@ impl RamFile {
 }
 
 impl VfsNode for RamFile {
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        Some((1, self.ino, 0))
+    }
     fn name(&self) -> &str {
         &self.name
     }
