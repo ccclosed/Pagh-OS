@@ -19,6 +19,14 @@
 use crate::cmsg;
 use proptest::prelude::*;
 
+#[test]
+fn sendmmsg_layout_matches_linux_x86_64() {
+    assert_eq!(cmsg::MMSGHDR_SIZE, 64);
+    assert_eq!(cmsg::MMSG_LEN_OFF, 56);
+    assert_eq!(crate::abi::nr::SENDMMSG, 307);
+    assert!(crate::abi::is_supported(307));
+}
+
 proptest! {
     /// Encoding a `SCM_RIGHTS` fd list and decoding it back yields the same
     /// list — for every legal length, including negative `int` values (the

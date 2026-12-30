@@ -6079,6 +6079,8 @@ def mode_ppkg_userspace(h: Harness) -> tuple[str, int]:
                 ok &= command("lxrun /mnt/usr/bin/ppkg-probe", r"PPROBE PASS dirfd nofollow hardlink stat mode fsync ownership")
                 ok &= h.check("UDP recvmsg scatter/truncation/address bounds/nonblocking",
                               "PPROBE UDP recvmsg scatter truncation sender-bound dontwait PASS" in h.guest.serial())
+                ok &= h.check("UDP sendmmsg paired requests and partial completion",
+                              "PPROBE UDP sendmmsg paired and partial PASS" in h.guest.serial())
         crashes = re.findall(r"PANIC|\[EXC|DOUBLE FREE", h.guest.serial())
         ok &= h.check("no kernel/user exception during package operations", not crashes, str(crashes))
         if h.a.kernel_selftest:

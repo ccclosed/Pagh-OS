@@ -363,6 +363,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         }
         // ── AF_UNIX SCM_RIGHTS: fd passing для userspace-композитора ──
         sysno::SENDMSG => unix_sock::sys_sendmsg(a[0], a[1], a[2]),
+        sysno::SENDMMSG => unix_sock::sys_sendmmsg(a[0], a[1], a[2] as u32, a[3] as u32),
         sysno::RECVMSG => unix_sock::sys_recvmsg(a[0], a[1], a[2]),
         // ── shutdown: половинное закрытие направления (48) ──
         sysno::SHUTDOWN => unix_sock::sys_shutdown(a[0], a[1]),
@@ -667,6 +668,7 @@ fn wd_sys_name(nr: u64) -> &'static str {
         44 => "sendto",
         45 => "recvfrom",
         46 => "sendmsg",
+        sysno::SENDMMSG => "sendmmsg",
         47 => "recvmsg",
         48 => "shutdown",
         sysno::FORK => "fork",

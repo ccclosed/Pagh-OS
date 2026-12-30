@@ -452,7 +452,7 @@
 - [ ] **`unshare`, `setns`, mount API (`fsopen`, `open_tree`, `move_mount`)** (P2, XL).
   Вместе с namespaces.
 
-- [ ] **`openat2`, `clone3`, `futex_waitv`, `sendmmsg/recvmmsg`, `signalfd`-мелочи** (P1, M).
+- [ ] **`openat2`, `clone3`, `futex_waitv`, `sendmmsg` за пределами UDP, `recvmmsg`, `signalfd`-мелочи** (P1, M).
   `openat2` и `clone3` уже становятся дефолтом в новых libc.
 
 - [ ] **`splice`, `tee`, `vmsplice`** (P1, M).

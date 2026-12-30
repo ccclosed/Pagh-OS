@@ -12,6 +12,9 @@ pub const SCM_MAX_FD: usize = 253;
 
 /// `sizeof(struct msghdr)` на x86_64: имя 8 + выравнивание 8 + iov 16/
 pub const MSGHDR_SIZE: usize = 56;
+/// x86-64 `mmsghdr`: msghdr, u32 msg_len, 4 байта выравнивания.
+pub const MMSGHDR_SIZE: u64 = 64;
+pub const MMSG_LEN_OFF: u64 = MSGHDR_SIZE as u64;
 /// `sizeof(struct cmsghdr)`: `size_t cmsg_len` + `int cmsg_level` + `int cmsg_type`.
 pub const CMSGHDR_SIZE: usize = 16;
 /// `sizeof(struct iovec)`.

@@ -367,7 +367,7 @@ fn write_msghdr_out(addr: u64, namelen: u32, controllen: u64, flags: u32) -> Res
 }
 
 /// Собрать данные `sendmsg` из массива `struct iovec` (16 байт: base + len).
-fn gather_iovecs(iov: u64, iovlen: u64) -> Result<Vec<u8>, Errno> {
+fn gather_iovecs(iov: u64, iovlen: u64, limit: u64) -> Result<Vec<u8>, Errno> {
     if iovlen == 0 {
         return Ok(Vec::new());
     }
@@ -382,11 +382,13 @@ fn gather_iovecs(iov: u64, iovlen: u64) -> Result<Vec<u8>, Errno> {
         // SAFETY: 16-байтная запись проверена выше; читается поле iov_len.
         let len = unsafe { core::ptr::read_unaligned((entry + 8) as *const u64) };
         total = total.checked_add(len).ok_or(Errno::EMSGSIZE)?;
-        if total > super::abi::MAX_SOCKET_IO {
+        if total > limit {
             return Err(Errno::EMSGSIZE);
         }
     }
-    let mut data: Vec<u8> = Vec::with_capacity(total as usize);
+    let mut data: Vec<u8> = Vec::new();
+    data.try_reserve_exact(total as usize)
+        .map_err(|_| Errno::ENOMEM)?;
     for i in 0..iovlen {
         let entry = iov + i * entry_bytes;
         check_user_ptr(entry, entry_bytes)?;
@@ -395,6 +397,9 @@ fn gather_iovecs(iov: u64, iovlen: u64) -> Result<Vec<u8>, Errno> {
         let len = unsafe { core::ptr::read_unaligned((entry + 8) as *const u64) };
         if len == 0 {
             continue;
+        }
+        if len > total - data.len() as u64 {
+            return Err(Errno::EMSGSIZE);
         }
         check_user_ptr(base, len)?;
         data.extend_from_slice(&super::io_sys::copy_in_pub(base, len));
@@ -487,6 +492,62 @@ enum MsgTarget {
     InetUdp,
 }
 
+/// `sendmmsg` (307): glibc посылает запросы A и AAAA одним вызовом, когда
+/// доступен AF_INET6. Каждый элемент — отдельная UDP-датаграмма. После
+/// частичного успеха возвращаем число отправленных сообщений, как Linux.
+pub fn sys_sendmmsg(fd: u64, messages: u64, count: u32, flags: u32) -> Result<u64, Errno> {
+    if flags as u64 & !SENDMSG_FLAGS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let sock = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+        Some(OpenObject::InetUdp(sock)) => Ok(Arc::clone(sock)),
+        Some(OpenObject::InetTcp(_) | OpenObject::Socket { .. }) => Err(Errno::EOPNOTSUPP),
+        Some(_) => Err(Errno::ENOTSOCK),
+        None => Err(Errno::EBADF),
+    })
+    .ok_or(Errno::EBADF)??;
+    let count = u64::from(count).min(cmsg::IOV_MAX as u64);
+    for i in 0..count {
+        let result = messages
+            .checked_add(i * cmsg::MMSGHDR_SIZE)
+            .ok_or(Errno::EFAULT)
+            .and_then(|addr| send_udp_message(&sock, addr));
+        if let Err(error) = result {
+            return if i == 0 { Err(error) } else { Ok(i) };
+        }
+    }
+    Ok(count)
+}
+
+fn send_udp_message(sock: &super::inet_sock::InetUdp, addr: u64) -> Result<(), Errno> {
+    use crate::arch::cpu::without_interrupts;
+    use crate::net;
+    // Предел одного пакета без фрагментации совпадает с udp::send_from.
+    const MAX_DATA: usize = net::ip::MTU - net::wire::IPV4_HDR_MIN - net::wire::UDP_HDR_LEN;
+    let out = addr.checked_add(cmsg::MMSG_LEN_OFF).ok_or(Errno::EFAULT)?;
+    super::mem_sys::populate_user_out(out, 4)?;
+    // Не даём соседнему потоку изменить iovec между подсчётом и копией.
+    // Блокировки реестра и таблицы fd уже отпущены; сеть вызываем после снимка.
+    let (data, peer) = without_interrupts(|| -> Result<_, Errno> {
+        check_user_ptr_writable(out, 4)?;
+        let hdr = read_msghdr(addr)?;
+        if hdr.controllen != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if hdr.iovlen > cmsg::IOV_MAX as u64 {
+            return Err(Errno::EMSGSIZE);
+        }
+        let peer = if hdr.name == 0 {
+            sock.peer.lock().ok_or(Errno::ENOTCONN)?
+        } else {
+            super::inet_sock::parse_sockaddr_ep(hdr.name, hdr.namelen as u64)?
+        };
+        Ok((gather_iovecs(hdr.iov, hdr.iovlen, MAX_DATA as u64)?, peer))
+    })?;
+    net::udp_sendto(sock.handle.load(Ordering::Relaxed), &data, peer).map_err(|_| Errno::EIO)?;
+    without_interrupts(|| super::io_sys::copy_out_checked(out, &(data.len() as u32).to_ne_bytes()))
+}
+
 /// `sendmsg` (46): данные и/или `SCM_RIGHTS` в AF_UNIX SOCK_STREAM.
 pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !SENDMSG_FLAGS != 0 {
@@ -505,7 +566,7 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     if hdr.iovlen > cmsg::IOV_MAX as u64 {
         return Err(Errno::EMSGSIZE);
     }
-    let data = gather_iovecs(hdr.iov, hdr.iovlen)?;
+    let data = gather_iovecs(hdr.iov, hdr.iovlen, super::abi::MAX_SOCKET_IO)?;
     let fds: Vec<i32> = if hdr.controllen > 0 {
         if hdr.control == 0 {
             // Ненулевая длина при NULL-указателе: ядро читало бы cmsg из NULL.
