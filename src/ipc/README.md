@@ -170,11 +170,14 @@ fmap-вызов. Сервер отвечает `CQE_OP_PROVIDE_MMAP`, где `ex
 * In-QEMU рутина `ipc: client SYS_CALL waits for the server response (S5c)`:
   клиентский `submit_and_wait` блокируется, поток-сервер в другом адресном
   пространстве принимает вызов, пишет payload и отвечает; клиент видит запись
-  и CQE в своём слоте.
+  и CQE в своём слоте. Сервер возвращается на CR3 ядра до публикации
+  `SERVER_DONE`. Тест ждёт снятия стека серверного потока и сам освобождает
+  временный PML4 до следующего замера PMM.
 * In-QEMU рутины `ipc: namespace prefix routes NAME:NUMBER to a scheme (S5d)` и
   `ipc: fmap shares server pages into the client (S5d)`: привязка/резолв имени,
   `SchemeLocal`-дескриптор, откат на VFS, маппинг кадров сервера клиенту,
   двусторонняя видимость записи и `munmap` без освобождения серверного кадра.
+  fmap-тест также дожидается очистки серверного потока перед возвратом.
 * In-QEMU `selftest`: рутина `ipc: CompatState publishes the client PML4 (S3)`
   проверяет публикацию, отказ на невыровненном/ядерном адресе и наследование
   fork/clone; рутина `ipc: capture_user pins, maps and releases a client range

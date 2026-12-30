@@ -49,6 +49,9 @@
 - `fd`: `OpenObject::{Console, Stdin, InetTcp, InetUdp, File, PipeRead/PipeWrite, Eventfd, Socket, UnixListener, UnixSocketUnbound, Epoll, Dir}`,
   `FdTable::{alloc, alloc_with_flags, get, close, dup, dup_min, dup_to, pipe, socketpair, set_cloexec, fdinfo_flags}`,
   `PipeEndpoint` c `PipeReadResult`/`PipeWriteResult`.
+- `OpenObject::Dir` держит `Arc<VfsNode>` самого каталога вместе с путём и снимком
+  детей: `dup`/`fork` сохраняют узел для `*at`-операций установщика. Его одно-компонентные
+  обращения продолжают использовать открытый каталог после замены исходного имени.
 - `fpu`: `FxArea`, `area_for(pid)`, `save_if_user/restore_if_user`.
 - `stack`: auxv-теги `at::*`, `build_initial_stack(...)`, `StackImage`, `arg_gate` (≤256 аргументов, ≤4096 байт).
 
@@ -138,7 +141,8 @@ POSIX-блокировками `fcntl` владеет таблица fd (`lock_o
   же VFS-объект, что `/proc/<tid>` (контракт `docs/procfs.md` §13).
 - `CompatState.fds` — `Arc<Spinlock<FdTable>>`: `clone(CLONE_FILES)` разделяет
   таблицу, в том числе новые open/close и FD_CLOEXEC, а clone без этого бита и
-  обычный fork копируют её. Exec сначала отделяет таблицу, затем применяет
+  обычный fork копируют её. `close_range(CLOSE_RANGE_UNSHARE)` отделяет общую
+  таблицу до установки флагов или закрытия fd. Exec сначала отделяет таблицу, затем применяет
   close-on-exec; выход одного потока не закрывает fd выживших. Порядок локов
   `COMPAT_STATES -> fds`; guarded `OpenObject` не выходит из замыкания, I/O/yield
   выполняются после отпускания обоих локов. Это не исправляет историческое

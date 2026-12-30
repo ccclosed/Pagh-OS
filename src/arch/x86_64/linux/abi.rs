@@ -120,6 +120,8 @@ pub mod nr {
     pub const SENDFILE: u64 = 40;
     /// `copy_file_range` (326) — скопировать диапазон байт между двумя regular-
     pub const COPY_FILE_RANGE: u64 = 326;
+    /// `close_range` (436) — закрыть диапазон fd или выставить `FD_CLOEXEC`.
+    pub const CLOSE_RANGE: u64 = 436;
     /// `faccessat2` (439) — faccessat с флагами.
     pub const FACCESSAT2: u64 = 439;
     /// `readahead` (187) — рекомендательная предвыборка.
@@ -191,6 +193,8 @@ pub mod nr {
     pub const GETPID: u64 = 39;
     /// `clone` — создать поток, разделяющий адресное пространство.
     pub const CLONE: u64 = 56;
+    /// `fork` — отдельное COW-адресное пространство.
+    pub const FORK: u64 = 57;
     /// `vfork` — приостановить родителя до exec/exit ребёнка.
     pub const VFORK: u64 = 58;
     /// `execve` — заменить образ текущего процесса.
@@ -227,6 +231,10 @@ pub mod nr {
     pub const SHUTDOWN: u64 = 48;
     /// `unlink` (87) — git удаляет свои `*.lock`-файлы.
     pub const UNLINK: u64 = 87;
+    pub const LINK: u64 = 86;
+    pub const SYMLINK: u64 = 88;
+    pub const LINKAT: u64 = 265;
+    pub const SYMLINKAT: u64 = 266;
     /// `mkdirat` (258) — mkdir относительно AT_FDCWD/dirfd.
     pub const MKDIRAT: u64 = 258;
     /// `fchownat` (260) — chown относительно AT_FDCWD/dirfd.
@@ -396,7 +404,7 @@ pub fn stream_send_len(count: u64) -> u64 {
 
 /// Полный `Supported_Syscall_Set` (R2.1) — единственный источник правды и для
 /// ## Контракт сопровождения (три правки в одном коммите)
-pub const SUPPORTED_SYSCALLS: [u64; 190] = [
+pub const SUPPORTED_SYSCALLS: [u64; 196] = [
     nr::READ,
     nr::WRITE,
     nr::OPEN,
@@ -446,6 +454,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 190] = [
     nr::SETSOCKOPT,
     nr::GETSOCKOPT,
     nr::CLONE,
+    nr::FORK,
     nr::VFORK,
     nr::EXECVE,
     nr::EXIT,
@@ -464,7 +473,9 @@ pub const SUPPORTED_SYSCALLS: [u64; 190] = [
     nr::RENAME,
     nr::MKDIR,
     nr::RMDIR,
+    nr::LINK,
     nr::UNLINK,
+    nr::SYMLINK,
     nr::READLINK,
     nr::CHMOD,
     nr::FCHMOD,
@@ -543,6 +554,8 @@ pub const SUPPORTED_SYSCALLS: [u64; 190] = [
     nr::NEWFSTATAT,
     nr::UNLINKAT,
     nr::RENAMEAT,
+    nr::LINKAT,
+    nr::SYMLINKAT,
     nr::READLINKAT,
     nr::FCHMODAT,
     nr::FACCESSAT,
@@ -578,6 +591,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 190] = [
     nr::COPY_FILE_RANGE,
     nr::STATX,
     nr::RSEQ,
+    nr::CLOSE_RANGE,
     nr::FACCESSAT2,
     // Приватный диапазон гибридного IPC (этап S2). Отсортирован по возрастанию:
     nr::SYS_SCHEME_CREATE,
@@ -618,18 +632,18 @@ mod tests {
     #[test]
     fn supported_set_is_exact() {
         // Независимое перечисление: номера syscall'ов Linux x86_64 с реальной
-        const EXPECTED: [u64; 190] = [
+        const EXPECTED: [u64; 196] = [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 28, 32, 33, 35, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
-            54, 55, 56, 58, 59, 60, 61, 62, 63, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 87,
-            89, 90, 91, 92, 93, 95, 96, 97, 98, 99, 100, 102, 104, 105, 106, 107, 108, 109, 110,
-            111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 127, 130, 131, 135, 137, 138,
-            140, 141, 143, 144, 145, 146, 147, 148, 158, 160, 162, 165, 166, 186, 187, 200, 201,
-            202, 203, 204, 213, 217, 218, 221, 227, 228, 229, 230, 231, 232, 233, 234, 253, 254,
-            255, 257, 258, 260, 261, 262, 263, 264, 267, 268, 269, 270, 271, 273, 274, 277, 280,
-            281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 302,
-            306, 309, 316, 318, 319, 324, 326, 332, 334, 439, 20480, 20481, 20482, 20483, 20484,
-            20485, 20486, 20487,
+            54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84,
+            86, 87, 88, 89, 90, 91, 92, 93, 95, 96, 97, 98, 99, 100, 102, 104, 105, 106, 107, 108,
+            109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 127, 130, 131, 135,
+            137, 138, 140, 141, 143, 144, 145, 146, 147, 148, 158, 160, 162, 165, 166, 186, 187,
+            200, 201, 202, 203, 204, 213, 217, 218, 221, 227, 228, 229, 230, 231, 232, 233, 234,
+            253, 254, 255, 257, 258, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
+            273, 274, 277, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293,
+            294, 295, 296, 302, 306, 309, 316, 318, 319, 324, 326, 332, 334, 436, 439, 20480,
+            20481, 20482, 20483, 20484, 20485, 20486, 20487,
         ];
 
         // 1. Два независимых перечисления совпадают поэлементно, и оба строго
@@ -659,9 +673,16 @@ mod tests {
         }
 
         // 3. Точечные проверки номеров, трактовку которых документация путала:
-        for n in [nr::CLONE, nr::VFORK, nr::FUTEX, nr::KILL, nr::STAT] {
+        for n in [
+            nr::CLONE,
+            nr::FORK,
+            nr::VFORK,
+            nr::FUTEX,
+            nr::KILL,
+            nr::STAT,
+        ] {
             assert!(is_supported(n), "nr={n} must be supported");
         }
-        assert!(!is_supported(57), "fork has no separate handler");
+        assert_eq!(nr::FORK, 57);
     }
 }

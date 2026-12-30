@@ -667,6 +667,8 @@ mod properties {
     mod chain_der;
     mod madvise;
     mod record_locks;
+    // close_range: включительные границы, UINT_MAX и Linux-флаги.
+    mod close_range;
     mod p01;
     mod p02;
     mod p03;

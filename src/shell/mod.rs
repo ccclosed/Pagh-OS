@@ -25,6 +25,7 @@ mod pipeline;
 pub(crate) mod shadow;
 // Pure `ppkg install` progress model/renderers (host-tested in
 pub(crate) mod ppkg_progress;
+#[cfg(feature = "kernel_pkg_reference")]
 mod progress;
 pub(crate) mod registry;
 pub(crate) mod render;

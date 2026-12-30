@@ -6761,12 +6761,22 @@ mod linux_stop_tests {
         }
     }
 
-    /// Bounded helper: wait a few ticks, note whether the target is parked, then
+    /// Wait for the actual stop state, then resume. A fixed delay races with
+    /// preemption during the delivery path's logging on a busy/TCG guest.
+    /// On timeout still send SIGCONT so a failing test cannot strand the caller.
     fn resumer_entry() {
-        scheduler::sleep_ticks(5);
         let target = RESUMER_TARGET.load(Ordering::Relaxed);
-        if scheduler::is_stopped(target) {
-            RESUMER_SAW_PARKED.store(true, Ordering::Relaxed);
+        let deadline =
+            scheduler::ticks().saturating_add(crate::arch::x86_64::apic::ms_to_ticks(2000));
+        loop {
+            if scheduler::is_stopped(target) {
+                RESUMER_SAW_PARKED.store(true, Ordering::Relaxed);
+                break;
+            }
+            if scheduler::ticks() >= deadline {
+                break;
+            }
+            scheduler::sleep_ticks(1);
         }
         let _ = signal::send_signal(target, SIGCONT);
     }
@@ -8022,11 +8032,41 @@ mod security_tests {
                 Some(fd),
                 "fds: shared table reuses one free slot"
             );
+            use crate::arch::x86_64::linux::{io, io_sys};
+            assert_eq_kernel!(
+                io_sys::sys_close_range(
+                    fd as u64,
+                    fd as u64,
+                    (io::CLOSE_RANGE_UNSHARE | io::CLOSE_RANGE_CLOEXEC) as u64
+                ),
+                Ok(0),
+                "fds: unshare before CLOEXEC"
+            );
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().is_cloexec(fd)),
+                Some(true),
+                "fds: parent sees CLOEXEC"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().is_cloexec(fd)),
+                Some(false),
+                "fds: worker kept its old flags"
+            );
+            assert_eq_kernel!(
+                io_sys::sys_close_range(fd as u64, fd as u64, 0),
+                Ok(0),
+                "fds: close in private table"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(true),
+                "fds: worker kept its fd"
+            );
             compat::remove_compat(SHARED);
             assert_eq_kernel!(
                 compat::with_current_compat(|cs| cs.fds.lock().get(fd).is_some()),
-                Some(true),
-                "fds: worker exit does not close surviving table"
+                Some(false),
+                "fds: worker exit leaves parent table unchanged"
             );
         }
         for pid in [SHARED, PRIVATE, FORKED, me] {

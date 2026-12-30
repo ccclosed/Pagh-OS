@@ -536,7 +536,7 @@ pub fn udp_write_fd(fd: u64, data: &[u8]) -> Result<usize, Errno> {
 
 // ── UDP (путь резолвера glibc) ──────────────────────────────────────────────
 
-fn udp_sock(fd: u64) -> Result<Arc<InetUdp>, Errno> {
+pub(super) fn udp_sock(fd: u64) -> Result<Arc<InetUdp>, Errno> {
     compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetUdp(u)) => Some(Arc::clone(u)),
         _ => None,

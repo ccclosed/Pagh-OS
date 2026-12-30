@@ -160,6 +160,7 @@ pub fn record_mount_choice(device: &str, action: &str) {
 
 /// Установить release-метаданные, скелет домашнего каталога и примеры при первой
 pub fn seed() {
+    seed_ppkg();
     if crate::vfs::lookup_path("/mnt/etc/pagh-release").is_ok() {
         // Уже провижиненный диск: досоздать только то, что появилось в новых
         match seed_identity() {
@@ -196,5 +197,55 @@ pub fn seed() {
     match result {
         Ok(()) => crate::info!("pagh first-boot files installed"),
         Err(error) => crate::warn!("pagh first-boot provisioning failed: {:?}", error),
+    }
+}
+
+/// Deliver the prebuilt userspace tool from the trusted boot medium. No package
+/// archive is parsed here, and an existing administrator-installed ppkg is kept.
+fn seed_ppkg() {
+    if crate::vfs::lookup_path("/mnt/usr/bin/ppkg").is_ok() {
+        return;
+    }
+    let Some(response) = crate::MODULES_REQUEST.response() else {
+        return;
+    };
+    for module in response.modules() {
+        if module.path().rsplit('/').next() != Some("ppkg") {
+            continue;
+        }
+        let bytes = module.data();
+        if !crate::vfs::elf_classify::looks_like_linux_elf(bytes) {
+            crate::warn!("ppkg: boot module is not a Linux ELF");
+            return;
+        }
+        let result = (|| -> Result<(), VfsError> {
+            let dir = ensure_dir("/mnt/usr/bin")?;
+            let file = dir.create_file("ppkg")?;
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let n = file.write(
+                    offset as u64,
+                    &bytes[offset..core::cmp::min(offset + 256 * 1024, bytes.len())],
+                )?;
+                if n == 0 {
+                    return Err(VfsError::IoError);
+                }
+                offset += n;
+            }
+            file.set_owner(0, 0)?;
+            file.set_mode(0o755)?;
+            file.sync();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => crate::info!("ppkg: userspace executable installed from boot module"),
+            Err(error) => {
+                if let Ok(dir) = crate::vfs::lookup_path("/mnt/usr/bin") {
+                    let _ = dir.remove("ppkg");
+                }
+                crate::warn!("ppkg: boot module installation failed: {:?}", error);
+            }
+        }
+        return;
     }
 }

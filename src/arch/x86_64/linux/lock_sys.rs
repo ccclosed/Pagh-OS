@@ -49,10 +49,12 @@ pub(super) fn fcntl(fd: u32, cmd: u64, arg: u64) -> Result<u64, Errno> {
     .ok_or(Errno::EBADF)??;
     let file = node.lock_identity().ok_or(Errno::EOPNOTSUPP)?;
     mem_sys::populate_user_in(arg, FLOCK_SIZE as u64)?;
-    check_user_ptr(arg, FLOCK_SIZE as u64)?;
-    // SAFETY: struct flock занимает ровно 32 проверенных байта. Снимок
-    // допускает невыровненный адрес и не держит ссылку на память клиента.
-    let mut raw = unsafe { core::ptr::read_unaligned(arg as *const [u8; FLOCK_SIZE]) };
+    let mut raw = crate::arch::cpu::without_interrupts(|| -> Result<_, Errno> {
+        check_user_ptr(arg, FLOCK_SIZE as u64)?;
+        // SAFETY: все 32 байта проверены, без вытеснения поток CLONE_VM не
+        // может снять отображение между проверкой и невыровненным чтением.
+        Ok(unsafe { core::ptr::read_unaligned(arg as *const [u8; FLOCK_SIZE]) })
+    })?;
     let size = if i16::from_ne_bytes([raw[2], raw[3]]) == 2 {
         node.size()
     } else {
@@ -72,7 +74,7 @@ pub(super) fn fcntl(fd: u32, cmd: u64, arg: u64) -> Result<u64, Errno> {
         check_user_ptr_writable(arg, FLOCK_SIZE as u64)?;
         let conflict = STATE.lock().held.conflict(req);
         record_lock::report(&mut raw, conflict);
-        io_sys::copy_out_checked(arg, &raw)?;
+        crate::arch::cpu::without_interrupts(|| io_sys::copy_out_checked(arg, &raw))?;
         return Ok(0);
     }
     match (range.kind, flags & 3) {

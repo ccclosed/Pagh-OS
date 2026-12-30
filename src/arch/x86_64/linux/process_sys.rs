@@ -422,6 +422,12 @@ pub fn sys_vfork(regs: &mut SavedRegs) -> Result<u64, Errno> {
     )
 }
 
+/// `fork(2)` не принимает аргументов: тот же COW-путь, что `clone(SIGCHLD, 0)`.
+/// Нулевой child_stack сохраняет user RSP из слота кадра по +120.
+pub fn sys_fork(regs: &SavedRegs) -> Result<u64, Errno> {
+    sys_clone(regs, super::signal_frame::SIGCHLD as u64, 0, 0, 0, 0)
+}
+
 /// `clone` поддерживает три формы, встречающиеся в compat-бинарях:
 pub fn sys_clone(
     regs: &SavedRegs,

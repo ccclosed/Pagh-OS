@@ -106,10 +106,10 @@ pub fn decode_send_control(control: &[u8]) -> Result<Vec<i32>, ControlError> {
             }
         }
         let step = cmsg_align(cmsg_len);
-        if step < cmsg_len || off + step < off {
+        if step < cmsg_len {
             return Err(ControlError::Malformed);
         }
-        off += step;
+        off = off.checked_add(step).ok_or(ControlError::Malformed)?;
     }
     Ok(fds)
 }
