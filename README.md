@@ -12,6 +12,9 @@
 - **Загрузка:** Limine/UEFI → framebuffer-консоль 1280×800, цвета, статус-строка.
 - **Shell:** редактирование, история, completion, прокрутка, `ls`/`tree`/`chmod`/`df`/
   `free`/`ps`/`ifconfig`, файловые операции ext2, `selftest`.
+  Отдельный экспериментальный [`pagh-sh`](rust-apps/pagh-sh/README.md) работает
+  в userspace: PATH, запуск/ожидание программы, `cd`/`pwd`/`exit`/`help`;
+  включается вручную, без PTY и без замены загрузочной консоли.
 - **GUI:** мышью управляемые `nano+`, `settings` (темы, обои) в ядре; вариант B
   отдаёт экран userspace-композитору (`pagh-desktop`/`pagh-files`/`pagh-terminal` по
   `/dev/fb0`, `/dev/input/event0`, `memfd` + `SCM_RIGHTS`) — см. [`docs/desktop-b.md`](docs/desktop-b.md).
@@ -20,7 +23,8 @@
 - **Терминал** принимает UTF-8 при вставке в shell и выводит текст в VT. Широкие символы
   занимают две клетки. Составные графемы пока не поддерживаются.
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
-- **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
+- **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`,
+  `clone` и прямой `fork(2)` с copy-on-write.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
   с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs,
   `close_range(2)` с `CLOEXEC`/`UNSHARE` (fd-таблица уже частная для потока).
