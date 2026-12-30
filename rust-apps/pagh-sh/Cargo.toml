@@ -1,0 +1,16 @@
+[package]
+name = "pagh-sh"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Минимальный userspace shell для Pagh"
+
+# Обычный host/musl-процесс, не часть bare-metal workspace ядра.
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = true
