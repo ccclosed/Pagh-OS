@@ -65,6 +65,9 @@ pub mod session_route;
 #[path = "../../src/drivers/fb_surface.rs"]
 pub mod fb_surface;
 
+#[path = "../../src/drivers/cursor.rs"]
+pub mod cursor;
+
 // ABI пиксельной поверхности `/dev/vtfb1` (24-байтный `VTFBIOGET_INFO` и план
 // `read(2)`-снимка): кодирование/декодирование и раскладка «заголовок + пиксели».
 #[path = "../../src/drivers/vtfb_abi.rs"]
@@ -76,6 +79,8 @@ pub mod vtfb_abi;
 // кнопок, кламп координат и склейку произвольно нарезанного потока.
 #[path = "../../src/drivers/vt_mouse_abi.rs"]
 pub mod vt_mouse_abi;
+#[path = "../../src/drivers/vt_mouse_report.rs"]
+pub mod vt_mouse_report;
 
 // Плоский ABI гибридного IPC (этап S1): `#[repr(C)]`-раскладка SQE/CQE и
 // Map/Dma/Irq-запросов, константы опкодов/флагов и чистая валидация. Ядро
@@ -498,6 +503,10 @@ pub mod ext2_symlink;
 // (properties in `ext2_bounds`, plus the shape properties in `ext2_links`).
 #[path = "../../src/fs/ext2/bounds.rs"]
 pub mod ext2_bounds;
+
+#[cfg(test)]
+#[path = "../../src/fs/ext2/runs.rs"]
+mod ext2_runs;
 
 // Round-3 F-r3-lead-1: pure address-space (CR3) reference accounting for the
 // execve/exit teardown decision. `core`-only and self-contained, so the host
@@ -1070,6 +1079,8 @@ mod properties {
     // Area-политика (протяжка сверху донизу покрывает полную ширину каждой
     // строки, внутристрочная остаётся символьной).
     mod p75;
+    mod p76;
+    mod p77;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the

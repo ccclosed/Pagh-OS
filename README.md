@@ -26,6 +26,7 @@
 - **Терминал** принимает UTF-8 при вставке в shell и выводит текст в VT. Широкие символы
   занимают две клетки. Составные графемы пока не поддерживаются.
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
+  `sendmmsg` для парных DNS-запросов glibc поддерживает UDP без ancillary data.
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`,
   `clone` и прямой `fork(2)` с copy-on-write.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
@@ -107,8 +108,9 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 Нативный OpenCode остаётся на этапе bring-up. В QEMU/KVM проверены сетевая
 установка **2.7.0** командой `curl -fsSL https://opencode.ai/v2/install | bash`
 и `--version`/`--help` после повторной загрузки того же диска (4 ГиБ RAM,
-подготовленный Debian-userland). **TUI, background service и запрос к модели
-не проверены и не заявляются работающими**; установщик не настроил PATH.
+подготовленный Debian-userland). Установщик не настроил PATH.
+Отдельно на **2.6.6** проверены TUI, мышь и восстановление сессии SQLite после
+перезагрузки. Запрос к внешней модели в эти тесты не входит.
 Лимит ELF остаётся 320 МиБ. Причины исправлений, регрессии, serial-доказательства
 и ограничения — [`docs/opencode-native.md`](docs/opencode-native.md).
 

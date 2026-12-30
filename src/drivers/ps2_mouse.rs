@@ -264,6 +264,16 @@ fn decode_packet(m: &mut MouseInner) {
     m.seq = m.seq.wrapping_add(1);
     // Тот же пакет — в evdev (`/dev/input/event0`): кнопки как BTN_*, движение
     crate::drivers::evdev::feed_mouse(dx, -dy, dz, flags & 0x07);
+    // Desktop windows receive their own translated coordinates via vtmouse.
+    if !super::framebuffer::takeover_active() && !super::vtinput::session_focused() {
+        super::vt::mouse_packet(
+            super::session_route::BOOT_SESSION,
+            m.x as usize,
+            m.y as usize,
+            u32::from(flags & 0x07),
+            dz,
+        );
+    }
 }
 
 /// Один байт aux-потока PS/2 — точка входа диспетчера `inputd`.

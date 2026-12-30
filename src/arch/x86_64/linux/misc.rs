@@ -688,7 +688,7 @@ pub fn sys_sched_yield() -> Result<u64, Errno> {
 
 /// `rt_sigaction` (13): установить или прочитать диспозицию для `sig`.
 pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Result<u64, Errno> {
-    if sig == 0 || sig > super::signal_frame::SIGNAL_COUNT as u64 {
+    if sigsetsize != 8 || sig == 0 || sig > super::signal_frame::SIGNAL_COUNT as u64 {
         return Err(Errno::EINVAL);
     }
     if (sig == crate::arch::x86_64::linux::signal_frame::SIGKILL
@@ -697,19 +697,17 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
     {
         return Err(Errno::EINVAL);
     }
-    let previous = if oldact != 0 {
+    if oldact != 0 {
+        super::mem_sys::populate_user_out(oldact, 32)?;
         check_user_ptr_writable(oldact, 32)?;
-        Some(compat::current_action(sig).ok_or(Errno::EINVAL)?)
-    } else {
-        None
-    };
-    if act != 0 {
-        check_user_ptr(act, 32)?;
-        let mut b = [0u8; 32];
-        // SAFETY: диапазон проверен выше.
-        unsafe {
-            core::ptr::copy_nonoverlapping(act as *const u8, b.as_mut_ptr(), 32);
-        }
+    }
+    let next = if act != 0 {
+        let b = crate::arch::cpu::without_interrupts(|| -> Result<_, Errno> {
+            check_user_ptr(act, 32)?;
+            // SAFETY: проверка и чтение всех 32 байт неразрывны относительно
+            // munmap из соседнего потока, адрес может быть невыровнен.
+            Ok(unsafe { core::ptr::read_unaligned(act as *const [u8; 32]) })
+        })?;
         let handler = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let flags = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let restorer = u64::from_le_bytes(b[16..24].try_into().unwrap());
@@ -723,28 +721,34 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
                 sig
             );
         }
-        compat::with_current_compat(|cs| {
-            cs.sig.lock().handlers[(sig - 1) as usize] =
-                crate::arch::x86_64::linux::signal_frame::SignalAction {
-                    handler,
-                    flags,
-                    restorer,
-                    mask,
-                };
+        Some(super::signal_frame::SignalAction {
+            handler,
+            flags,
+            restorer,
+            mask: mask & !super::signal_frame::UNBLOCKABLE_MASK,
         })
-        .ok_or(Errno::EINVAL)?;
-    }
-    if let Some(cur) = previous {
-        check_user_ptr_writable(oldact, 32)?;
+    } else {
+        None
+    };
+    // Снятие старой диспозиции и установка новой — один переход даже при
+    // CLONE_SIGHAND. act и oldact могут указывать на одну и ту же структуру.
+    let cur = compat::with_current_compat(|cs| {
+        let mut table = cs.sig.lock();
+        let slot = &mut table.handlers[(sig - 1) as usize];
+        let old = *slot;
+        if let Some(action) = next {
+            *slot = action;
+        }
+        old
+    })
+    .ok_or(Errno::EINVAL)?;
+    if oldact != 0 {
         let mut b = [0u8; 32];
         b[0..8].copy_from_slice(&cur.handler.to_le_bytes());
         b[8..16].copy_from_slice(&cur.flags.to_le_bytes());
         b[16..24].copy_from_slice(&cur.restorer.to_le_bytes());
         b[24..32].copy_from_slice(&cur.mask.to_le_bytes());
-        // SAFETY: диапазон проверен выше.
-        unsafe {
-            core::ptr::copy_nonoverlapping(b.as_ptr(), oldact as *mut u8, 32);
-        }
+        crate::arch::cpu::without_interrupts(|| super::io_sys::copy_out_checked(oldact, &b))?;
     }
     Ok(0)
 }

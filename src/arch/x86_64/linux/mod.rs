@@ -214,8 +214,8 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::STATX => io_sys::sys_statx(a[0], a[1], a[2], a[3], a[4]),
         sysno::EPOLL_PWAIT => epoll_sys::sys_epoll_pwait(a[0], a[1], a[2], a[3], a[4]),
         sysno::SOCKET => {
-            if a[0] == crate::arch::x86_64::linux::inet_sock::AF_INET {
-                crate::arch::x86_64::linux::inet_sock::sys_socket_in(a[0], a[1])
+            if inet_sock::is_inet_family(a[0]) {
+                inet_sock::sys_socket_in(a[0], a[1])
             } else {
                 unix_sock::sys_socket(a[0], a[1], a[2])
             }
@@ -233,7 +233,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
             } else {
                 1
             };
-            if fam == crate::arch::x86_64::linux::inet_sock::AF_INET {
+            if inet_sock::is_inet_family(fam) {
                 let is_udp = crate::task::compat::with_current_compat(|cs| {
                     matches!(
                         cs.fds.lock().get(a[0] as u32),
@@ -344,15 +344,18 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
             mem_sys::populate_user_out(a[1], cap)?;
             check_user_ptr_writable(a[1], cap)?;
             let want = inet_sock::addr_capacity(a[4], a[5])?;
-            let mut buf = io_sys::try_user_buf(cap)?;
             let dontwait = a[3] & cmsg::MSG_DONTWAIT as u64 != 0;
             let (n, src) = if let RecvTarget::Udp(sock) = target {
-                let (n, ep) = inet_sock::udp_recv(&sock, &mut buf, dontwait)?;
+                let (data, ep) = inet_sock::udp_recv(&sock, dontwait)?;
+                let n = data.len().min(cap as usize);
+                io_sys::copy_out_checked(a[1], &data[..n])?;
                 (n, Some(ep))
             } else {
-                (inet_sock::tcp_recv(a[0], &mut buf, dontwait, peek)?, None)
+                let mut buf = io_sys::try_user_buf(cap)?;
+                let n = inet_sock::tcp_recv(a[0], &mut buf, dontwait, peek)?;
+                io_sys::copy_out_checked(a[1], &buf[..n])?;
+                (n, None)
             };
-            io_sys::copy_out_checked(a[1], &buf[..n])?;
             if let Some(want) = want {
                 inet_sock::publish_addr(a[4], a[5], want, src)?;
             }
@@ -360,6 +363,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         }
         // ── AF_UNIX SCM_RIGHTS: fd passing для userspace-композитора ──
         sysno::SENDMSG => unix_sock::sys_sendmsg(a[0], a[1], a[2]),
+        sysno::SENDMMSG => unix_sock::sys_sendmmsg(a[0], a[1], a[2] as u32, a[3] as u32),
         sysno::RECVMSG => unix_sock::sys_recvmsg(a[0], a[1], a[2]),
         // ── shutdown: половинное закрытие направления (48) ──
         sysno::SHUTDOWN => unix_sock::sys_shutdown(a[0], a[1]),
@@ -664,8 +668,10 @@ fn wd_sys_name(nr: u64) -> &'static str {
         44 => "sendto",
         45 => "recvfrom",
         46 => "sendmsg",
+        sysno::SENDMMSG => "sendmmsg",
         47 => "recvmsg",
         48 => "shutdown",
+        sysno::FORK => "fork",
         sysno::VFORK => "vfork",
         sysno::EXECVE => "execve",
         61 => "wait4",

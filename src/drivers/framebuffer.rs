@@ -189,9 +189,9 @@ pub struct FramebufferWriter {
     back: alloc::vec::Vec<u8>,
     /// Bounding box of cells changed since the last flush, as `(x0, y0, x1, y1)`
     dirty: Option<(usize, usize, usize, usize)>,
-    /// When set, `put_pixel` does not mark the frame dirty.
-    /// the device with [`Self::flush_rect`], so drawing it must not make the whole
-    quiet: bool,
+    /// Координаты стрелки принадлежат этому экрану. Тень всегда содержит
+    /// только фон: указатель накладывается при выводе на физический экран.
+    pointer: super::cursor::Pointer,
     /// Снимок геометрии/формата для `/dev/fb0`; `phys` — HHDM-адрес минус
     info: FbInfo,
     /// Куда уходит flush: реальный scanout или offscreen-поверхность сессии.
@@ -303,7 +303,7 @@ impl FramebufferWriter {
             // Zeroed, matching what the device shows after `clear`. Sized by PITCH,
             back: alloc::vec![0u8; pitch * height],
             dirty: None,
-            quiet: false,
+            pointer: super::cursor::Pointer::default(),
             info,
             target,
         }
@@ -607,6 +607,7 @@ impl FramebufferWriter {
                     Some(bitmap) => {
                         bitmap[dy * super::unicode::WIDE_WIDTH + half * CHAR_WIDTH + dx]
                     }
+                    None if continuation => 0,
                     None if is_wide => narrow_coverage(b'?' as u32, dx, dy),
                     None => narrow_coverage(ch, dx, dy),
                 };
@@ -697,7 +698,8 @@ impl FramebufferWriter {
                 }
                 let coverage = match glyph {
                     Some(bitmap) => bitmap[dy * super::unicode::WIDE_WIDTH + dx],
-                    None => narrow_coverage(b'?' as u32, dx % CHAR_WIDTH, dy),
+                    None if dx < CHAR_WIDTH => narrow_coverage(b'?' as u32, dx, dy),
+                    None => 0,
                 };
                 if coverage == 0 && !self.opaque_bg {
                     continue;
@@ -738,9 +740,7 @@ impl FramebufferWriter {
             self.back[offset] = (color & 0xFF) as u8;
             self.back[offset + 1] = ((color >> 8) & 0xFF) as u8;
             self.back[offset + 2] = ((color >> 16) & 0xFF) as u8;
-            if !self.quiet {
-                self.mark_dirty(x, y);
-            }
+            self.mark_dirty(x, y);
         }
     }
 
@@ -753,7 +753,6 @@ impl FramebufferWriter {
     }
 
     /// Push everything drawn since the last flush to the framebuffer.
-    /// whole surface. Overlays that must *not* count as frame damage (the software
     pub fn flush(&mut self) -> bool {
         // Только реальный scanout отдаётся композитору: offscreen-сессия пишет в
         if self.owns_vt_surface() && takeover_active() {
@@ -778,19 +777,26 @@ impl FramebufferWriter {
         true
     }
 
-    /// Set whether pixel writes are "quiet" (see [`Self::quiet`]).
-    /// pixels are pushed by [`Self::flush_rect`] and must not schedule a
-    pub fn set_quiet(&mut self, quiet: bool) {
-        self.quiet = quiet;
+    /// Два маленьких прямоугольника, даже если мышь пересекла весь экран.
+    /// Не сбрасываем dirty: в тени может ждать вывода остальная часть кадра.
+    fn move_pointer(&mut self, x: usize, y: usize) {
+        use super::cursor::{HEIGHT, WIDTH};
+        if self.pointer.0 == Some((x, y)) {
+            return;
+        }
+        if let Some((ox, oy)) = self.pointer.0.replace((x, y)) {
+            self.flush_rect(ox, oy, WIDTH, HEIGHT);
+        }
+        self.flush_rect(x, y, WIDTH, HEIGHT);
     }
 
     /// Push just one rectangle of the shadow buffer to the device.
-    pub fn flush_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
+    fn flush_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
         if self.bpp < 3 || w == 0 || h == 0 || x >= self.width || y >= self.height {
             return;
         }
-        let x1 = (x + w).min(self.width);
-        let y1 = (y + h).min(self.height);
+        let x1 = x.saturating_add(w).min(self.width);
+        let y1 = y.saturating_add(h).min(self.height);
         let row_bytes = (x1 - x) * self.bpp;
         let src_base = y * self.pitch + x * self.bpp;
         match self.target {
@@ -813,19 +819,23 @@ impl FramebufferWriter {
                 if takeover_active() {
                     return;
                 }
-                // SAFETY: `x1 <= width` and `y1 <= height`, so every offset stays inside
-                // the `pitch * height` shadow buffer and inside the device surface of the
-                // same geometry; the spans do not overlap (kernel RAM vs MMIO).
-                unsafe {
-                    let fb = self.fb_addr as *mut u8;
-                    for row in 0..(y1 - y) {
-                        let offset = src_base + row * self.pitch;
-                        core::ptr::copy_nonoverlapping(
-                            self.back.as_ptr().add(offset),
-                            fb.add(offset),
-                            row_bytes,
-                        );
-                    }
+                let fb = self.fb_addr as *mut u8;
+                for row in 0..(y1 - y) {
+                    let offset = src_base + row * self.pitch;
+                    let src = &self.back[offset..offset + row_bytes];
+                    self.pointer
+                        .copy_row(x, y + row, self.bpp, src, |dx, bytes| {
+                            // SAFETY: copy_row разбивает строку на участки в пределах
+                            // src. x1 и y1 ограничены размерами MMIO той же геометрии;
+                            // ни RAM-тень, ни временная строка с MMIO не пересекаются.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    fb.add(offset + dx),
+                                    bytes.len(),
+                                );
+                            }
+                        });
                 }
             }
         }
@@ -1126,6 +1136,35 @@ impl FramebufferWriter {
     }
 
     /// Paint a vertical bar in the **left** pixel column of cell `(col, row)`,
+    /// Рисует курсор VT поверх пикселей. При снятии восстанавливает и глиф,
+    /// и фон из сохранённой сетки; сама сетка и /dev/vtconsole0 не меняются.
+    pub(super) fn paint_vt_cursor(&mut self, col: usize, row: usize, style: Option<u8>) {
+        if col >= self.cols || row >= self.rows || self.scroll.view() != 0 {
+            return;
+        }
+        let (width, flags) = self.cell_geometry(col, row);
+        let glyph = self.cell_glyph(col, row);
+        let bg = self.cell_bg(col, row);
+        let fg = self.cell_fg(col, row);
+        let accent = if fg == bg { bg ^ 0xffffff } else { fg };
+        match style {
+            None => self.draw_cell_pixels(col, row, glyph, fg, bg, true, width, flags),
+            Some(0) => self.draw_cell_pixels(col, row, glyph, bg, accent, true, width, flags),
+            Some(style) => {
+                let (w, top) = if style == 1 {
+                    (CHAR_WIDTH, CHAR_HEIGHT - 2)
+                } else {
+                    (2, 0)
+                };
+                for dy in top..CHAR_HEIGHT {
+                    for dx in 0..w {
+                        self.put_pixel(col * CHAR_WIDTH + dx, row * CHAR_HEIGHT + dy, accent);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn paint_cell_bar(&mut self, col: usize, row: usize, color: u32, height: usize) {
         let (max_cols, max_rows) = self.text_grid();
         if col >= max_cols || row >= max_rows {
@@ -1700,8 +1739,6 @@ impl FbWriter {
 
 impl crate::drivers::Console for FbWriter {
     fn write_str(&self, s: &str) {
-        // Keep the software mouse cursor coherent -- hide it
-        crate::drivers::cursor::text_begin();
         // Lock the inner writer and route the string through the existing
         if let Some(ref mut writer) = *self.inner.lock() {
             writer.write_string(s);
@@ -1710,7 +1747,6 @@ impl crate::drivers::Console for FbWriter {
                 writer.flush();
             }
         }
-        crate::drivers::cursor::text_end();
     }
 }
 
@@ -1731,6 +1767,11 @@ pub fn writer_for(session: usize) -> &'static FbWriter {
 
 pub fn init() {
     WRITERS[0].init();
+}
+
+/// Только физическая консоль. У окон свой указатель у композитора.
+pub(super) fn move_pointer(x: usize, y: usize) {
+    let _ = writer_for(super::session_route::BOOT_SESSION).with(|fb| fb.move_pointer(x, y));
 }
 
 /// Поднять offscreen-консоль сессии `session >= 1`.
@@ -1806,19 +1847,13 @@ pub fn is_initialized() -> bool {
 }
 
 pub fn _print(args: fmt::Arguments) {
-    // Cursor-safe text output (see drivers::cursor::text_begin).
-    crate::drivers::cursor::text_begin();
     // Push on every explicit print: callers of `fb_print!` are reacting to
     writer_for_current().write_fmt_now(args);
-    crate::drivers::cursor::text_end();
 }
 
 pub fn clear_screen() {
-    // Hide the arrow first and capture its background *after* the wipe: clearing
-    crate::drivers::cursor::text_begin();
     writer_for_current().clear();
     writer_for_current().flush();
-    crate::drivers::cursor::text_end();
 }
 
 /// Push the shadow buffer's changed rectangle to the framebuffer.

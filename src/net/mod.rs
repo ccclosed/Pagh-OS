@@ -722,11 +722,11 @@ pub fn udp_remove(handle: SocketHandle) {
 }
 
 /// Принять одну датаграмму, если есть (вызывающий гоняет polling между вызовами).
-pub fn udp_recvfrom(handle: SocketHandle, dst: &mut [u8]) -> Option<(usize, IpEndpoint)> {
+pub(crate) fn udp_recvfrom(handle: SocketHandle) -> Option<(Vec<u8>, IpEndpoint)> {
     let mut g = NET.lock();
     let s = g.as_mut()?;
     s.step();
-    s.udp.recv(handle, dst)
+    s.udp.pop(handle)
 }
 
 // ─── Сервисы / диагностика ──────────────────────────────────────────────────

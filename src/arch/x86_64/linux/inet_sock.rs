@@ -14,6 +14,10 @@ mod loopback;
 pub const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
 
+pub(super) fn is_inet_family(domain: u64) -> bool {
+    matches!(domain, AF_INET | AF_INET6)
+}
+
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
@@ -63,6 +67,8 @@ impl InetTcp {
 
 /// Один AF_INET datagram-сокет, привязанный к эфемерному локальному порту.
 pub struct InetUdp {
+    /// Семейство fd сохраняется, даже когда ::ffff:a.b.c.d ушёл в стек как IPv4.
+    ipv6: bool,
     /// Текущий UDP-хэндл: `bind(2)` перепривязывает сокет на другой порт,
     pub handle: AtomicUsize,
     pub nonblocking: AtomicBool,
@@ -70,6 +76,18 @@ pub struct InetUdp {
     pub peer: crate::sync::spinlock::Spinlock<Option<IpEndpoint>>,
     /// `bind(2)` уже вызван; повторный — `EINVAL`, как в Linux.
     pub bound: AtomicBool,
+}
+
+/// На проводе IPv4, но recvfrom/getpeername на dual-stack fd должны вернуть
+/// sockaddr_in6. В частности, musl сверяет семейство и адрес с nameserver.
+fn socket_endpoint(ep: IpEndpoint, ipv6: bool) -> IpEndpoint {
+    if let (true, net::IpAddr::V4(v4)) = (ipv6, ep.addr) {
+        let mut octets = [0; 16];
+        octets[10..12].fill(0xff);
+        octets[12..].copy_from_slice(&v4.octets());
+        return IpEndpoint::new(net::IpAddr::V6(net::Ipv6Addr(octets)), ep.port);
+    }
+    ep
 }
 
 impl InetUdp {
@@ -150,9 +168,9 @@ fn parse_sockaddr_in(addr: u64, len: u64) -> Result<(u16, [u8; 4]), Errno> {
     Ok((port, octets))
 }
 
-/// `socket(AF_INET, ...)`: STREAM → ленивый TCP-слот, DGRAM → привязанный UDP-сокет.
+/// `socket(AF_INET[6], ...)`: STREAM → ленивый TCP-слот, DGRAM → привязанный UDP-сокет.
 pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
-    if domain != AF_INET && domain != AF_INET6 {
+    if !is_inet_family(domain) {
         return Err(Errno::EAFNOSUPPORT);
     }
     let base = ty & SOCK_TYPE_MASK;
@@ -184,6 +202,7 @@ pub fn sys_socket_in(domain: u64, ty: u64) -> Result<u64, Errno> {
         _ => {
             let handle = net::udp_open().map_err(|_| Errno::ENOMEM)?;
             let sock = Arc::new(InetUdp {
+                ipv6: domain == AF_INET6,
                 handle: AtomicUsize::new(handle),
                 nonblocking: AtomicBool::new(nonblocking),
                 peer: crate::sync::spinlock::Spinlock::new(None),
@@ -536,7 +555,7 @@ pub fn udp_write_fd(fd: u64, data: &[u8]) -> Result<usize, Errno> {
 
 // ── UDP (путь резолвера glibc) ──────────────────────────────────────────────
 
-pub(super) fn udp_sock(fd: u64) -> Result<Arc<InetUdp>, Errno> {
+fn udp_sock(fd: u64) -> Result<Arc<InetUdp>, Errno> {
     compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetUdp(u)) => Some(Arc::clone(u)),
         _ => None,
@@ -575,6 +594,12 @@ pub(super) fn publish_addr(
     want: usize,
     src: Option<IpEndpoint>,
 ) -> Result<(), Errno> {
+    let size = copy_sockaddr(addr, want, src)?;
+    super::io_sys::copy_out_checked(len, &size.to_ne_bytes())
+}
+
+/// `recvmsg` возвращает длину в самом msghdr, `recvfrom` — через socklen_t*.
+pub(super) fn copy_sockaddr(addr: u64, want: usize, src: Option<IpEndpoint>) -> Result<u32, Errno> {
     let mut sa = [0u8; 28];
     let size = if let Some(ep) = src {
         sa[2..4].copy_from_slice(&ep.port.to_be_bytes());
@@ -598,20 +623,20 @@ pub(super) fn publish_addr(
         super::mem_sys::populate_user_out(addr, n as u64)?;
         super::io_sys::copy_out_checked(addr, &sa[..n])?;
     }
-    super::io_sys::copy_out_checked(len, &(size as u32).to_ne_bytes())
+    Ok(size as u32)
 }
 
-/// `recvfrom` на AF_INET/INET6 UDP fd; возвращает (байты, эндпоинт-источник).
+/// `recvfrom`/`recvmsg` на AF_INET/INET6 UDP fd. Усечение до размера
+/// приёмного буфера делает вызывающий после выхода из-под лока стека.
 pub(super) fn udp_recv(
     sock: &InetUdp,
-    dst: &mut [u8],
     dontwait: bool,
-) -> Result<(usize, IpEndpoint), Errno> {
+) -> Result<(alloc::vec::Vec<u8>, IpEndpoint), Errno> {
     let deadline_spins: u32 = 5000;
     let mut spins = 0u32;
     loop {
-        if let Some((n, ep)) = net::udp_recvfrom(sock.handle.load(Ordering::Relaxed), dst) {
-            return Ok((n, ep));
+        if let Some((data, ep)) = net::udp_recvfrom(sock.handle.load(Ordering::Relaxed)) {
+            return Ok((data, socket_endpoint(ep, sock.ipv6)));
         }
         if dontwait || sock.nonblocking.load(Ordering::Relaxed) || spins >= deadline_spins {
             return Err(Errno::EAGAIN);

@@ -1474,6 +1474,8 @@ class Harness:
         self.mini_repo_snapshot = TreeSnapshot(MINI_REPO, MINI_REPO_BACKUP)
         # Per-run private NVRAM: firmware must never inherit boot state.
         self.run_dir = CACHE / f"e2e_run_{mode.replace('-', '_')}_{os.getpid()}"
+        if mode == "opencode" and not a.stage_dir:
+            self.stage_dir = self.run_dir / "esp"
         self.vars_path = self.run_dir / "OVMF_VARS.fd"
         self.tag: str | None = None
         self.boot_patch: dict | None = None
@@ -1656,7 +1658,11 @@ class Harness:
         # driver's PRP-list/queue-depth data path in the same harness.
         data_device = ("nvme,drive=hd0,serial=pagh0001" if getattr(a, "nvme", False)
                        else "virtio-blk-pci,drive=hd0")
-        argv += ["-drive", f"file=fat:rw:{self.stage_dir},format=raw",
+        esp = f"file=fat:rw:{self.stage_dir},format=raw"
+        if self.mode == "opencode":
+            # При повторной загрузке с vvfat под нагрузкой может зависнуть OVMF/Limine.
+            esp = f"file={self.run_dir / 'esp.img'},format=raw,snapshot=on"
+        argv += ["-drive", esp,
                  "-drive", f"file={disk},format=raw,if=none,id=hd0",
                  "-device", data_device]
         if usb_hid:
@@ -1680,7 +1686,7 @@ class Harness:
             # and, for the live mode, the outside world.
             argv += ["-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
         elif self.mode == "opencode":
-            # QEMU otherwise adds its default user-mode NIC, even with net=False.
+            # Без -nic none QEMU создаёт сетевой адаптер даже при net=False.
             argv += ["-nic", "none"]
         if usb_storage_disk is not None:
             # A real QEMU USB mass-storage block device, attached through the
@@ -1712,8 +1718,6 @@ class Harness:
 
     def cleanup(self, keep: bool | None = None) -> None:
         keep = self.a.keep_artifacts if keep is None else keep
-        if self.run_dir.is_dir():
-            shutil.rmtree(self.run_dir, ignore_errors=True)  # NVRAM never survives a run
         if self.mirror is not None:
             self.mirror.stop()
         if self.kb is not None:
@@ -1723,6 +1727,8 @@ class Harness:
             self.qmp = None
         if self.guest is not None:
             self.guest.stop()
+        if self.run_dir.is_dir():
+            shutil.rmtree(self.run_dir, ignore_errors=True)  # NVRAM never survives a run
         self.mini_repo_snapshot.restore()
         if not keep:
             restored = self.artifacts.restore()
@@ -5569,7 +5575,7 @@ def _inject_verified_exec(image: pathlib.Path, binary: pathlib.Path, name: str) 
 
 
 def _format_system_disk(h: "Harness", image: pathlib.Path, size_mib: int) -> None:
-    """Let Pagh create its own ext2 + WAL before any debugfs injection."""
+    """Pagh создаёт ext2 и журнал до записи файлов через debugfs."""
     if not shutil.which("debugfs"):
         raise SetupError("debugfs is required to inject the guest probe")
     image.parent.mkdir(parents=True, exist_ok=True)
@@ -5607,7 +5613,7 @@ def _prepare_probe_system_disk(h: "Harness", image: pathlib.Path,
 
 
 def mode_opencode(h: Harness) -> tuple[str, int]:
-    """Verify a normal CLI launch and resume across two independent guests."""
+    """Проверяет запуск CLI и восстановление сессии после перезапуска QEMU."""
     import opencode_e2e as oc
 
     try:
@@ -5618,6 +5624,7 @@ def mode_opencode(h: Harness) -> tuple[str, int]:
         h.metrics["opencode_sha256"] = oc.CLI_SHA256
         log(f"OpenCode screenshots and first serial log: {output}")
         image = h.run_dir / "system.img"
+        oc.make_esp(h.stage_dir, h.run_dir / "esp.img")
         _format_system_disk(h, image, 1024)
         oc.install(image, runtime)
         marker = "pagh" + os.urandom(5).hex()
@@ -5629,10 +5636,17 @@ def mode_opencode(h: Harness) -> tuple[str, int]:
             kb.connect()
             guest = h.guest
             if not wait_for_shell(guest, kb, h.a, h.a.boot_timeout):
+                kb.screenshot(output / f"{phase}-boot-failed.png")
                 raise HarnessError(f"{phase}: no shell prompt")
             if wait_for(guest, [r"(?m)^pagh:/>"], 30, tick=0.2) is None:
                 raise HarnessError(f"{phase}: shell did not finish starting")
+            if phase == "first":
+                h.qmp = QmpClient(h.qmp_path)
+                h.qmp.connect()
             session = oc.interact(h, output, marker, session)
+            if h.qmp is not None:
+                h.qmp.close()
+                h.qmp = None
             kb.close()
             h.kb = None
             guest.stop()
@@ -6065,6 +6079,8 @@ def mode_ppkg_userspace(h: Harness) -> tuple[str, int]:
                 ok &= command("lxrun /mnt/usr/bin/ppkg-probe", r"PPROBE PASS dirfd nofollow hardlink stat mode fsync ownership")
                 ok &= h.check("UDP recvmsg scatter/truncation/address bounds/nonblocking",
                               "PPROBE UDP recvmsg scatter truncation sender-bound dontwait PASS" in h.guest.serial())
+                ok &= h.check("UDP sendmmsg paired requests and partial completion",
+                              "PPROBE UDP sendmmsg paired and partial PASS" in h.guest.serial())
         crashes = re.findall(r"PANIC|\[EXC|DOUBLE FREE", h.guest.serial())
         ok &= h.check("no kernel/user exception during package operations", not crashes, str(crashes))
         if h.a.kernel_selftest:
@@ -6368,7 +6384,7 @@ def build_parser() -> argparse.ArgumentParser:
              "the freestanding ring-3 read-only mount/read/statfs/write/umount probe")
 
     oc = sub.add_parser("opencode", parents=[common],
-                        help="OpenCode 2.6.6 TUI, keyboard and SQLite across a cold restart")
+                        help="OpenCode 2.6.6 TUI, keyboard, mouse and SQLite across a cold restart")
     oc.add_argument("--runtime-dir", default=CACHE / "oc-native",
                     help="verified CLI and Alpine runtime (default .cache/oc-native)")
     oc.add_argument("--fetch", action="store_true",

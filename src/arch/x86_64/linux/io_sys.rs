@@ -114,7 +114,7 @@ pub(crate) fn copy_out_checked(ptr: u64, src: &[u8]) -> Result<(), Errno> {
 /// Опубликовать `src` в пользовательский приёмник `read(2)`/`readv(2)`/
 /// ПОЧЕМУ не `copy_out_checked` напрямую: приёмник `read(2)` у реальных
 /// TOCTOU-контракт сохраняется: страница, ставшая read-only или исчезнувшая,
-fn publish_read(ptr: u64, src: &[u8]) -> Result<(), Errno> {
+pub(super) fn publish_read(ptr: u64, src: &[u8]) -> Result<(), Errno> {
     super::mem_sys::populate_user_out(ptr, src.len() as u64)?;
     copy_out_checked(ptr, src)
 }
@@ -2584,6 +2584,7 @@ pub(super) fn stdin_ready(raw: bool) -> bool {
     }
     stdin_pending_len_for(session) > 0
         || crate::drivers::vt::has_input_responses()
+        || crate::drivers::vt::mouse_ready(session)
         || raw_key(session, false).is_some()
 }
 
@@ -2668,7 +2669,15 @@ fn read_stdin_raw(buf: u64, count: u64) -> Result<u64, Errno> {
                 return Ok(n);
             }
         }
-        // Скан-код кольца ИМЕННО этой сессии: физическое — у boot, кольцо
+        // Отчёты мыши получает только raw-читатель. Хвост короткого чтения
+        // остаётся в очереди сессии, в том числе при O_NONBLOCK.
+        let mut mouse = [0u8; 128];
+        let limit = mouse.len().min(count as usize);
+        let n = crate::drivers::vt::read_mouse(session, &mut mouse[..limit]);
+        if n != 0 {
+            publish_read(buf, &mouse[..n])?;
+            return Ok(n as u64);
+        }
         let ev = match raw_key(session, true) {
             Some(key) => key,
             None => {

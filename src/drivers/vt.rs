@@ -45,6 +45,9 @@ enum Es {
 
 struct Vt {
     primary: Option<Screen>,
+    cursor_visible: bool,
+    cursor_style: u8,
+    painted_cursor: Option<(usize, usize, u8)>,
     cols: usize,
     rows: usize,
     /// Palette of a blank/erased cell (the console's colours when the VT was
@@ -116,6 +119,9 @@ impl Vt {
     fn new(cols: usize, rows: usize, default_fg: u32, default_bg: u32) -> Self {
         Self {
             primary: None,
+            cursor_visible: true,
+            cursor_style: 0,
+            painted_cursor: None,
             cols,
             rows,
             default_fg,
@@ -187,9 +193,10 @@ impl Vt {
     /// Опубликовать позицию курсора/scroll region в `/dev/vtconsole0`.
     fn publish_cursor(&self) {
         crate::drivers::vtsurface::publish_vt_cursor(
-            self.cx as u16,
+            self.cx.min(self.cols - 1) as u16,
             self.cy as u16,
-            true,
+            self.cursor_visible,
+            self.cursor_style,
             self.scroll_top as u16,
             self.scroll_bot as u16,
         );
@@ -208,8 +215,30 @@ impl Vt {
             &cells,
             self.cols as u16,
             self.rows as u16,
-            self.cx as u16,
+            self.cx.min(self.cols - 1) as u16,
             self.cy as u16,
+            self.cursor_visible,
+            self.cursor_style,
+            self.scroll_top as u16,
+            self.scroll_bot as u16,
+        );
+    }
+
+    fn publish_full_screen(&self) {
+        let mut cells = alloc::vec::Vec::with_capacity(self.cells.len());
+        cells.extend(
+            self.cells
+                .iter()
+                .map(|c| (c.codepoint, c.fg, c.bg, c.width, c.flags)),
+        );
+        crate::drivers::vtsurface::publish_vt_full(
+            &cells,
+            self.cols as u16,
+            self.rows as u16,
+            self.cx.min(self.cols - 1) as u16,
+            self.cy as u16,
+            self.cursor_visible,
+            self.cursor_style,
             self.scroll_top as u16,
             self.scroll_bot as u16,
         );
@@ -581,12 +610,14 @@ impl Vt {
             });
             (self.cx, self.cy) = (0, 0);
             (self.scroll_top, self.scroll_bot) = (0, self.rows - 1);
+            self.publish_full_screen();
         } else if let Some(old) = self.primary.take() {
             self.cells = old.cells;
             (self.cx, self.cy) = old.cursor;
             (self.saved_cx, self.saved_cy) = old.saved;
             (self.fg, self.bg) = old.colors;
             (self.scroll_top, self.scroll_bot) = old.scroll;
+            self.publish_full_screen();
         } else {
             return;
         }
@@ -597,8 +628,10 @@ impl Vt {
     fn csi_final(&mut self, f: u8) {
         match (self.inter, self.inter2, f) {
             (b'?', b'$', b'p') => {
-                // DECRQM (private): "not recognized"
-                let s = alloc::format!("\x1b[?{};0$y", self.params[0]);
+                // DECRQM: 1 = set, 2 = reset, 0 = unknown.
+                let mode = self.params[0];
+                let status = MOUSE[super::session::current()].lock().status(mode);
+                let s = alloc::format!("\x1b[?{mode};{status}$y");
                 respond(s.as_bytes());
             }
             (0, b'$', b'p') => {
@@ -626,10 +659,37 @@ impl Vt {
             (b'>', 0, b'q') => {
                 respond(b"\x1bP>|PaghVT 16.3\x1b\\");
             } // XTVERSION
-            (0, b' ', b'q') => {} // DECSCUSR (cursor shape) - ignored
+            // DECSCUSR: VT ABI различает формы, пока без мигания.
+            (0, b' ', b'q') => {
+                let style = match self.params[0] {
+                    0..=2 => Some(0),
+                    3 | 4 => Some(1),
+                    5 | 6 => Some(2),
+                    _ => None,
+                };
+                if let Some(style) = style {
+                    self.cursor_style = style;
+                    self.publish_cursor();
+                }
+            }
             (b'?', 0, b'h') | (b'?', 0, b'l') => {
-                if self.params[..self.np].contains(&1049) {
-                    self.alternate(f == b'h');
+                for i in 0..self.np {
+                    match self.params[i] {
+                        25 => {
+                            self.cursor_visible = f == b'h';
+                            self.publish_cursor();
+                        }
+                        mode @ (1000 | 1002 | 1003 | 1006) => {
+                            MOUSE[super::session::current()].lock().set_mode(
+                                mode,
+                                f == b'h',
+                                self.cols,
+                                self.rows,
+                            );
+                        }
+                        1049 => self.alternate(f == b'h'),
+                        _ => {}
+                    }
                 }
             }
             (0, 0, _) => {
@@ -654,9 +714,25 @@ impl Vt {
         });
         crate::drivers::vtsurface::publish_vt_cell(x, y, c.codepoint, c.fg, c.bg, c.width, c.flags);
     }
-    pub fn feed(&mut self, b: u8) {
-        self.feed_inner(b);
-        self.publish_cursor();
+    // Каретка — оверлей: убрать до изменения сетки и вернуть один раз за
+    // write, даже когда приложение пишет только CSI, без печатных символов.
+    fn paint_cursor(&mut self, show: bool) {
+        let wanted = (show && self.cursor_visible && self.primary.is_some()).then_some((
+            self.cx.min(self.cols - 1),
+            self.cy,
+            self.cursor_style,
+        ));
+        if let Some((col, row, old_style)) = self.painted_cursor {
+            let needs_restore =
+                wanted.is_none_or(|(x, y, style)| (x, y) != (col, row) || style != old_style);
+            if needs_restore {
+                crate::drivers::framebuffer::with(|fb| fb.paint_vt_cursor(col, row, None));
+            }
+        }
+        if let Some((col, row, style)) = wanted {
+            crate::drivers::framebuffer::with(|fb| fb.paint_vt_cursor(col, row, Some(style)));
+        }
+        self.painted_cursor = wanted;
     }
 
     /// Finish at a control boundary or when handing output back to the shell,
@@ -849,6 +925,28 @@ pub fn take_input_responses() -> Vec<u8> {
 
 static VT: Spinlock<Option<Vt>> = Spinlock::new(None);
 
+// inputd delivers each packet here, including a complete click between two
+// read() calls. It must never acquire the renderer lock or format a string.
+use super::vt_mouse_report::Reports;
+static MOUSE: [Spinlock<Reports>; super::session_route::MAX_SESSIONS] =
+    [const { Spinlock::new(Reports::new()) }; super::session_route::MAX_SESSIONS];
+
+pub(super) fn mouse_packet(session: usize, x: usize, y: usize, buttons: u32, wheel: i32) {
+    MOUSE[session].lock().feed(x, y, buttons, wheel);
+}
+
+pub(crate) fn mouse_ready(session: usize) -> bool {
+    MOUSE[session].lock().ready()
+}
+
+pub(crate) fn read_mouse(session: usize, out: &mut [u8]) -> usize {
+    MOUSE[session].lock().read(out)
+}
+
+pub(super) fn reset_mouse(session: usize) {
+    *MOUSE[session].lock() = Reports::new();
+}
+
 /// Make sure the VT emulator exists, without disturbing what is on screen.
 /// MUST agree on the origin: text cell `(col, row)` is pixel (`col*CHAR_WIDTH`,
 pub fn ensure() {
@@ -890,12 +988,17 @@ pub fn cursor_from_console() {
 
 /// Hand the console cursor back at the VT's current cell, so the shell's next
 pub fn cursor_to_console() {
+    // A job can exit without sending DECRST. Do not leak to the next job.
+    reset_mouse(super::session::current());
     let (col, row) = {
         let mut g = VT.lock();
         match g.as_mut() {
             Some(vt) => {
+                vt.paint_cursor(false);
                 vt.finish_utf8();
                 vt.alternate(false);
+                vt.cursor_visible = true;
+                vt.cursor_style = 0;
                 vt.publish_cursor();
                 (vt.cx, vt.cy)
             }
@@ -919,9 +1022,12 @@ pub fn write(bytes: &[u8]) {
     {
         let mut g = VT.lock();
         if let Some(vt) = g.as_mut() {
+            vt.paint_cursor(false);
             for &b in bytes {
-                vt.feed(b);
+                vt.feed_inner(b);
             }
+            vt.publish_cursor();
+            vt.paint_cursor(true);
         }
     }
     if VT.lock().is_none() {

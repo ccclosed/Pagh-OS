@@ -78,10 +78,15 @@ impl UdpTable {
         false // no listener (an ICMP port-unreachable would go here)
     }
 
+    /// Снять пакет целиком: длина и источник относятся к одной датаграмме
+    /// даже при нескольких читателях одного сокета.
+    pub(crate) fn pop(&mut self, h: usize) -> Option<(Vec<u8>, IpEndpoint)> {
+        self.socks.get_mut(h)?.as_mut()?.rx.pop_front()
+    }
+
     /// Принять одну датаграмму, если есть. Возвращает `(len, sender_endpoint)`.
     pub fn recv(&mut self, h: usize, dst: &mut [u8]) -> Option<(usize, IpEndpoint)> {
-        let sock = self.socks.get_mut(h)?.as_mut()?;
-        let (data, ep) = sock.rx.pop_front()?;
+        let (data, ep) = self.pop(h)?;
         let n = core::cmp::min(data.len(), dst.len());
         dst[..n].copy_from_slice(&data[..n]);
         Some((n, ep))

@@ -8,6 +8,7 @@ pub mod alloc;
 pub mod bounds;
 pub mod dir;
 pub mod inode;
+mod runs;
 mod shared;
 pub mod structs;
 /// Чистые правила раскладки симлинков и учёта хардлинков (host-тестируемо,
@@ -186,6 +187,21 @@ fn inode_location(
 }
 
 impl Ext2Fs {
+    /// Читаем серию полных блоков прямо в буфер вызывающего. Проверяем и
+    /// косвенные указатели, и весь диапазон данных до обращения к устройству.
+    fn read_blocks_into(&self, first: u32, buf: &mut [u8]) -> Result<(), FsError> {
+        let start = u64::from(first);
+        if first == 0
+            || buf.len() % BS != 0
+            || start + (buf.len() / BS) as u64 > self.total_blocks()
+        {
+            return Err(FsError::Corrupt);
+        }
+        self.dev
+            .read_exact(start * SECTORS_PER_BLOCK, buf)
+            .map_err(|_| FsError::IoError)
+    }
+
     // ── низкоуровневый I/O (блоки ФС 4096 байт через секторы 512) ──
 
     pub fn read_fs_block(&self, block: u64) -> Result<Vec<u8>, FsError> {
@@ -1604,6 +1620,33 @@ impl Ext2Fs {
                 done += chunk;
                 pos += chunk as u64;
                 continue;
+            }
+            // Невыровненные края читаем как раньше. Серия полных блоков
+            // заканчивается до первой страницы MAP_SHARED: её содержимое
+            // может быть новее, чем данные на диске. Лок через I/O не держим.
+            if within == 0 && to_read - done >= 2 * BS {
+                let index = pos / BS as u64;
+                let max = ((to_read - done) / BS).min(32);
+                let key = |i| (ino, inode.i_generation, i);
+                let limit = self
+                    .shared
+                    .lock()
+                    .range(key(index)..key(index + max as u64))
+                    .next()
+                    .map_or(max, |(&(.., i), _)| (i - index) as usize);
+                if limit >= 2 {
+                    let run =
+                        runs::lookup::<BS, FsError>(&inode.i_block, index, limit, |b, out| {
+                            self.read_blocks_into(b, out)
+                        })?;
+                    if let Some((first, count)) = run {
+                        let len = count * BS;
+                        self.read_blocks_into(first, &mut buf[done..done + len])?;
+                        done += len;
+                        pos += len as u64;
+                        continue;
+                    }
+                }
             }
             match inode::block_for_offset(self, &inode, pos)? {
                 Some(blk) => {

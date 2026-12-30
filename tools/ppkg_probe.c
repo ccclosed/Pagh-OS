@@ -78,6 +78,38 @@ static int udp_recvmsg_probe(void) {
     REQUIRE(name[0] == 2 && name[1] == 0 && name[2] == 0xa5 && name[3] == 0xa5);
     SUCCESS(sc(72, fd, 4, 0, 0, 0, 0)); /* clear O_NONBLOCK */
     REQUIRE(sc(47, fd, PTR(&msg), 0x40, 0, 0, 0) == -11); /* MSG_DONTWAIT */
+    /* glibc sends two DNS requests on one connected UDP fd with MSG_NOSIGNAL. */
+    SUCCESS(sc(42, fd, PTR(&peer), sizeof(peer), 0, 0, 0));
+    struct mmsghdr { struct msghdr hdr; unsigned int len, guard; } batch[2] = {0};
+    _Static_assert(sizeof(struct mmsghdr) == 64, "x86-64 mmsghdr layout");
+    for (int i = 0; i < 2; ++i) {
+        batch[i].hdr.iov = iov;
+        batch[i].hdr.iovlen = i + 1;
+        batch[i].guard = 0x1234;
+    }
+    REQUIRE(sc(307, fd, PTR(batch), 2, 0x4000, 0, 0) == 2);
+    REQUIRE(batch[0].len == 2 && batch[1].len == 5);
+    REQUIRE(batch[0].guard == 0x1234 && batch[1].guard == 0x1234);
+    int seen = 0;
+    for (int i = 0; i < 1000 && seen != 3; ++i) {
+        char reply[8];
+        i64 n = sc(45, fd, PTR(reply), sizeof(reply), 0x40, 0, 0);
+        if (n == -11) {
+            i64 pause[2] = {0, 1000000};
+            sc(35, PTR(pause), 0, 0, 0, 0, 0);
+            continue;
+        }
+        REQUIRE((n == 2 || n == 5) && reply[0] == 'a' && reply[1] == 'b');
+        if (n == 5) REQUIRE(reply[2] == 'c' && reply[4] == 'e');
+        seen |= n == 2 ? 1 : 2;
+    }
+    REQUIRE(seen == 3);
+    batch[1].hdr.iovlen = 1025;
+    batch[1].len = 99;
+    REQUIRE(sc(307, fd, PTR(batch), 2, 0, 0, 0) == 1 && batch[1].len == 99);
+    REQUIRE(sc(307, fd, PTR(&batch[1]), 1, 0, 0, 0) == -90); /* EMSGSIZE */
+    REQUIRE(sc(307, fd, -1, 1, 0, 0, 0) == -14); /* EFAULT */
+    text("PPROBE UDP sendmmsg paired and partial PASS\n");
     SUCCESS(sc(3, fd, 0, 0, 0, 0, 0));
     text("PPROBE UDP recvmsg scatter truncation sender-bound dontwait PASS\n");
     return 0;

@@ -54,6 +54,8 @@ pub const SIG_IGN: u64 = 1;
 
 /// Выполнять обработчик на альтернативном стеке сигналов (`sigaltstack(2)`).
 pub const SA_ONSTACK: u64 = 0x0800_0000;
+/// Разрешить повторную доставку текущего сигнала, если сам обработчик
+/// не заблокировал его явным битом в sa_mask.
 pub const SA_NODEFER: u64 = 0x4000_0000;
 
 /// К старой маске временно добавляются sa_mask и сам доставляемый сигнал.
@@ -330,8 +332,9 @@ impl SigFrameRegs {
     }
 }
 
-/// Куда ядро кладёт фрейм ниже прерванного RSP.
-/// поэтому прологи обработчиков с `movaps` сохраняют ABI-гарантию. `SA_ONSTACK`
+/// На вершину altstack переходим только с обычного стека. При вложенном
+/// сигнале сохраняем текущий фрейм и 128-байтную red zone. На входе в
+/// обработчик RSP ≡ 8 (mod 16), как после `call` в ABI x86-64 SysV.
 pub fn frame_location(user_rsp: u64, action: &SignalAction, alt: &SigAltStack) -> u64 {
     let top = alt.sp.saturating_add(alt.size);
     let nested = user_rsp > alt.sp && user_rsp <= top;

@@ -1,8 +1,4 @@
-"""Offline guest acceptance for OpenCode 2.6.6; used by tools/e2e.py opencode.
-
-Only the four pinned ELF files cross into the private image. No host HOME,
-OpenCode configuration, server metadata or previously opened database is used.
-"""
+"""Проверка ввода в TUI и восстановления сессии SQLite после перезапуска QEMU."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -30,7 +26,7 @@ class Failure(Exception):
 CLI_SHA256 = "3a056e93600ae42293008b5d9a30001f9603d92a2169a99274d9fe7e6845e8db"
 ALPINE = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/"
 NPM = "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline-musl/-/"
-# Local archive, source, archive SHA-256, member, installed name, ELF SHA-256.
+# Архив, URL, SHA-256 архива, путь в архиве, путь в госте, SHA-256 ELF.
 RUNTIME = (
     ("opencode.tgz", NPM + "cli-linux-x64-baseline-musl-2.6.6.tgz",
      "a60ae51e98cef27d3155edf274c8cd33182599145b170cf705803c0b8dfafb7c",
@@ -60,12 +56,12 @@ def verify(path: Path, digest: str) -> None:
 
 
 def prepare(assets: Path, fetch: bool) -> Path:
-    # Import only for this mode. Avoid starting a BLAS worker pool per screen.
+    # Число потоков BLAS задаём до импорта NumPy.
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     import numpy  # noqa: F401
     from PIL import Image  # noqa: F401
 
-    for tool in ("debugfs", "tar"):
+    for tool in ("debugfs", "tar", "mformat", "mcopy"):
         if not shutil.which(tool):
             raise SetupFailure(f"missing host dependency: {tool}")
     assets.mkdir(parents=True, exist_ok=True)
@@ -86,12 +82,20 @@ def prepare(assets: Path, fetch: bool) -> Path:
     return assets
 
 
+def make_esp(stage: Path, image: Path) -> None:
+    image.parent.mkdir(parents=True, exist_ok=True)
+    with image.open("wb") as out:
+        out.truncate(128 * 1024 * 1024)
+    subprocess.run(["mformat", "-i", image, "-F", "::"], check=True, timeout=30)
+    subprocess.run(["mcopy", "-i", image, "-s", stage / "EFI", stage / "limine.conf",
+                    stage / "pagh.elf", stage / "ppkg", "::"], check=True, timeout=60)
+
+
 def debugfs(image: Path, command: str, *, write=False) -> str:
-    # Fixed relative host names: debugfs has its own command parser. Keep both
-    # user-supplied paths and host HOME outside that language.
+    # debugfs сам разбирает команды, поэтому в них используем фиксированные имена.
     args = ["debugfs"] + (["-w"] if write else []) + ["-R", command, str(image)]
     result = subprocess.run(args, cwd=image.parent, capture_output=True, text=True, timeout=120)
-    # debugfs often exits 0 even on command failure.
+    # При ошибке команды debugfs тоже может вернуть 0.
     errors = [line for line in result.stderr.splitlines() if not line.startswith("debugfs ")]
     if result.returncode or errors:
         raise Failure(f"debugfs {command}: {result.stderr.strip()}")
@@ -99,11 +103,14 @@ def debugfs(image: Path, command: str, *, write=False) -> str:
 
 
 def install(image: Path, assets: Path) -> None:
-    for directory in ("/lib", "/usr/bin", "/usr/lib"):
+    # Первая загрузка уже создала /usr/bin для модуля ppkg. Проверить,
+    # что он действительно установлен, прежде чем добавлять CLI в этот каталог.
+    if "Type: regular" not in debugfs(image, "stat /usr/bin/ppkg"):
+        raise Failure("first boot did not provision /usr/bin/ppkg")
+    for directory in ("/lib", "/usr/lib"):
         debugfs(image, f"mkdir {directory}", write=True)
     for name, _, _, member, target, digest in RUNTIME:
-        # APK contains concatenated gzip streams. GNU tar -O only streams the
-        # selected member; archive paths and symlinks are never materialized.
+        # В APK несколько gzip-потоков. Извлекаем нужный файл в stdout.
         source = image.parent / "payload"
         with source.open("wb") as out:
             result = subprocess.run(["tar", "-xOzf", assets / name, member],
@@ -122,11 +129,10 @@ def install(image: Path, assets: Path) -> None:
 
 
 def decode(path: Path) -> str:
-    """Read ASCII cells directly from QEMU pixels, independent of serial output.
+    """Распознаёт ASCII на снимке QEMU по растровому шрифту Pagh.
 
-    Mean subtraction removes the background and unit length removes contrast.
-    Take the absolute correlation to handle both selected and normal cells.
-    Low-confidence glyphs (cursor, icons, partial redraws) cannot satisfy words.
+    Нормализация устраняет влияние фона и контраста. Модуль корреляции
+    позволяет распознать и выделенный текст с инверсией цветов.
     """
     import numpy as np
     from PIL import Image
@@ -185,15 +191,27 @@ def interact(h, output: Path, marker: str, session: str | None) -> str:
     else:
         see("home", "Ask anything", "ctrl\\+p commands", r"2\.6\.6", timeout=h.timeout)
         kb.key("ctrl-p")
-        see("commands", "Search commands", "Switch model")
+        commands = see("commands", "Search commands", "Switch model")
+        # The PS/2 pointer starts at screen centre. Target the middle of the
+        # visible row, including when suggestions move it up or down.
+        from PIL import Image
+        with Image.open(output / "commands.png") as frame:
+            centre_y = frame.height // 2
+        row = next(i for i, line in enumerate(commands.splitlines()) if "Switch model" in line)
+        h.qmp.rel(0, row * 18 + 9 - centre_y)
+        time.sleep(0.15)
+        h.qmp.button("left", True)
+        time.sleep(0.06)
+        h.qmp.button("left", False)
+        # With no configured provider, 2.6.6 opens the free model picker.
+        see("mouse-models", r"Free models|Select model|Search models", "Search")
         kb.key("esc")
         see("back", "Ask anything", "ctrl\\+p commands")
         kb.text(marker)
         see("input", marker, r"2\.6\.6")
         kb.key("ret")
         see("submitted", marker, "New session", "ctrl\\+p commands", timeout=h.timeout)
-    # Ctrl+D goes through the application's own exit binding. Wait for the
-    # foreground group to release the terminal before typing into the shell.
+    # После Ctrl+D ждём, пока оболочка снова получит терминал.
     kb.key("ctrl-d")
     deadline = time.monotonic() + 35
     while not shell():
@@ -215,10 +233,10 @@ def interact(h, output: Path, marker: str, session: str | None) -> str:
 
 
 def check_database(image: Path, marker: str, session: str) -> None:
-    """Inspect a separate read-only copy after QEMU has closed the image.
+    """Проверяет копию базы после остановки QEMU.
 
-    The background server can leave committed transactions in the WAL. SQLite
-    rebuilds its transient index in this temporary directory, never on ext2.
+    В WAL могут остаться подтверждённые транзакции. Для чтения журнала
+    SQLite перестраивает индекс во временном каталоге.
     """
     directory = "/home/user/.local/share/opencode"
     with tempfile.TemporaryDirectory(dir=image.parent) as tmp:

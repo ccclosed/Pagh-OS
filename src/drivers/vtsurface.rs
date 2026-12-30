@@ -414,6 +414,8 @@ pub fn publish_vt_full(
     rows: u16,
     cursor_x: u16,
     cursor_y: u16,
+    visible: bool,
+    style: u8,
     scroll_top: u16,
     scroll_bot: u16,
 ) {
@@ -436,7 +438,7 @@ pub fn publish_vt_full(
             );
         }
     }
-    s.set_cursor(cursor_x, cursor_y, true, 0, scroll_top, scroll_bot);
+    s.set_cursor(cursor_x, cursor_y, visible, style, scroll_top, scroll_bot);
     end_publish(s);
 }
 
@@ -445,6 +447,7 @@ pub fn publish_vt_cursor(
     cursor_x: u16,
     cursor_y: u16,
     visible: bool,
+    style: u8,
     scroll_top: u16,
     scroll_bot: u16,
 ) {
@@ -454,6 +457,6 @@ pub fn publish_vt_cursor(
     let mut g = SURFACE.lock();
     let Some(s) = g.as_mut() else { return };
     begin_publish(s);
-    s.set_cursor(cursor_x, cursor_y, visible, 0, scroll_top, scroll_bot);
+    s.set_cursor(cursor_x, cursor_y, visible, style, scroll_top, scroll_bot);
     end_publish(s);
 }

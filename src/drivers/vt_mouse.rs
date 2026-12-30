@@ -83,6 +83,13 @@ pub fn write_session(session: usize, bytes: &[u8]) -> usize {
         inner.middle = event.buttons & BTN_MIDDLE != 0;
         inner.wheel = inner.wheel.wrapping_add(event.wheel);
         inner.seq = inner.seq.wrapping_add(1);
+        super::vt::mouse_packet(
+            session,
+            inner.x as usize,
+            inner.y as usize,
+            event.buttons,
+            event.wheel,
+        );
     });
     inner.stream = stream;
     bytes.len()
@@ -91,6 +98,7 @@ pub fn write_session(session: usize, bytes: &[u8]) -> usize {
 /// Сбросить состояние сессии (выход/переоткрытие окна).
 pub fn reset(session: usize) {
     if let Some(lock) = slot(session) {
+        super::vt::reset_mouse(session);
         let mut inner = lock.lock();
         *inner = MouseInner::new();
     }

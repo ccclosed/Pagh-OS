@@ -7,6 +7,7 @@ use crate::vfs::SharedPage;
 
 pub(super) type Cache = BTreeMap<(u32, u32, u64), SharedPage>;
 const MAX_PAGES: usize = 4096;
+const _: () = assert!(BS == crate::memory::layout::PAGE_SIZE as usize);
 
 impl Ext2Fs {
     pub(super) fn pin_page(
@@ -37,7 +38,7 @@ impl Ext2Fs {
         }
         let frame = pmm::alloc_frame().ok_or(FsError::OutOfSpace)?;
         let page = SharedPage::pin(frame);
-        // SAFETY: новый кадр ещё никому не виден, блок ext2 равен 4096 байтам.
+        // SAFETY: до вставки в кэш только мы обращаемся к кадру через прямое отображение.
         let bytes =
             unsafe { core::slice::from_raw_parts_mut(vmm::phys_to_virt(frame) as *mut u8, BS) };
         bytes.fill(0);
@@ -98,7 +99,8 @@ impl Ext2Fs {
             }
             let keep = (size - start) as usize;
             if keep < BS {
-                // SAFETY: кэш держит кадр, обнуляем только хвост последнего блока.
+                // SAFETY: до выхода из retain кадр удерживает SharedPage, а лок кэша
+                // исключает доступ через пользовательское отображение на единственном CPU.
                 unsafe {
                     core::ptr::write_bytes(
                         (vmm::phys_to_virt(page.0) as *mut u8).add(keep),
