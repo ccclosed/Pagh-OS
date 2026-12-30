@@ -26,7 +26,8 @@
 - **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`,
   `clone` и прямой `fork(2)` с copy-on-write.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
-  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs.
+  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs,
+  `close_range(2)` с `CLOEXEC`/`UNSHARE` (fd-таблица уже частная для потока).
 - **Гибридный IPC:** схемы как capability (`NAME:NUMBER` через namespace), SQE/CQE,
   zero-copy `capture_user` страниц клиента в сервера, пиннинг с отложенным освобождением,
   fmap с разделением кадров.

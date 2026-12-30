@@ -140,6 +140,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::OPEN => io_sys::sys_open(a[0], a[1], a[2]),
         sysno::OPENAT => io_sys::sys_openat(a[0], a[1], a[2], a[3]),
         sysno::CLOSE => io_sys::sys_close(a[0]),
+        sysno::CLOSE_RANGE => io_sys::sys_close_range(a[0], a[1], a[2]),
         sysno::LSEEK => io_sys::sys_lseek(a[0], a[1], a[2]),
         sysno::PREAD64 => io_sys::sys_pread64(a[0], a[1], a[2], a[3]),
         sysno::PWRITE64 => io_sys::sys_pwrite64(a[0], a[1], a[2], a[3]),

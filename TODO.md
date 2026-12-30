@@ -37,9 +37,14 @@
   `touch`, `tar`, `cp -p` не могут выставить mtime/atime. ext2 уже хранит
   метаданные inode, нужна только обвязка `AT_SYMLINK_NOFOLLOW`/`UTIME_NOW`.
 
-- [ ] **`waitid`, `close_range`, `pidfd_open`, `pidfd_send_signal`** (P0, S/M).
-  `wait4` есть, остального нет. `close_range` и pidfd часто зовут современные
-  libc и менеджеры процессов; pidfd заодно даёт гонко-безопасную адресацию
+- [x] **`close_range(2)`** (P0, S).
+  Включительный диапазон, пропуск дырок, `UINT_MAX`, `CLOSE_RANGE_CLOEXEC` и
+  `CLOSE_RANGE_UNSHARE` (fd-таблица уже частная для потока). Host-свойство
+  `close_range` и `LXSELFTEST close_range` проверяют границы, флаги и эффект.
+
+- [ ] **`waitid`, `pidfd_open`, `pidfd_send_signal`** (P0, S/M).
+  `wait4` есть, остального нет. pidfd часто зовут современные
+  libc и менеджеры процессов; он заодно даёт гонко-безопасную адресацию
   процесса, которой сейчас не хватает `kill` по pid.
 
 - [ ] **`mlock`/`mlockall`/`munlock`/`mincore`** (P0, S).
