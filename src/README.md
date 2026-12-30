@@ -13,8 +13,8 @@ boot через Limine. Корень крейта — `lib.rs`, вся init-по
 | `drivers/` | Все устройства: PCI, e1000, virtio-blk, NVMe, PS/2, framebuffer, VT, курсор, serial, управляющий терминал (foreground process group) | [drivers/README.md](drivers/README.md) |
 | `fs/` | ext2 + WAL-журнал | [fs/README.md](fs/README.md) |
 | `memory/` | PMM (битмап + COW), VMM (4-уровневый paging), куча, layout | [memory/README.md](memory/README.md) |
-| `net/` | Собственный TCP/IP-стек, DNS, HTTP/HTTPS(TLS) | [net/README.md](net/README.md) |
-| `pkg/` | apt-style пакетный менеджер (.deb, индексы, tar) | [pkg/README.md](pkg/README.md) |
+| `net/` | Собственный TCP/IP-стек; HTTP/TLS и DNS reference-реализации закрыты фичей | [net/README.md](net/README.md) |
+| `pkg/` | Общие исходники парсеров/верификации для userspace; kernel reference закрыт фичей | [pkg/README.md](pkg/README.md) |
 | `security/` | Аппаратная энтропия (fail-closed) | [security/README.md](security/README.md) |
 | `shell/` | Интерактивный shell, `nano+`, `settings`, запуск установленных Linux-программ по PATH | [shell/README.md](shell/README.md) |
 | `sync/` | Спинлок с маскированием IF | [sync/README.md](sync/README.md) |
@@ -132,6 +132,9 @@ Sinks: serial всегда, framebuffer условно. Гейты fb-зерка
   досоздаёт его на диске, провижиненном старым ядром, и обновляет `VERSION` после
   смены версии (чужую идентичность не перезаписывает); форматтеры и UTS-константы —
   `os_identity.rs`, модель — `docs/os-identity.md`.
+- `seed_ppkg()` копирует отдельный Limine-модуль `/ppkg` в `/mnt/usr/bin/ppkg`
+  при отсутствии файла; проверяет ELF64/x86-64 перед записью. Уже установленный
+  бинарник сохраняется. Архивы пакетов при этом не разбираются.
 - `record_mount_choice()` — человекочитаемое зеркало выбора монтирования
   (`/mnt/etc/pagh-mount-choice`, `write_once`). Boot-решение принимает не этот файл, а
   сырой `fs::mount_choice` в секторе 1 тома: `/mnt` до монтирования прочитать нельзя.
@@ -184,7 +187,10 @@ Sinks: serial всегда, framebuffer условно. Гейты fb-зерка
 `embedded-io(-async)`,
 `rand_core`, `acpi 5.0`. Профили: `panic = "abort"`, release: `lto = true, opt-level = "z"`.
 
-Feature-флаги: `default = ["network_packages"]` (apt включён; fail-closed — `--no-default-features`),
+Feature-флаги: `default = ["network_packages"]` разрешает shell запускать userspace `ppkg`.
+`kernel_pkg_reference` включает старый kernel-конвейер только для явных регрессионных
+харнессов и делает крипто-/compression-зависимости ядра optional. Обычный kernel
+не компилирует `pkg`, HTTP/TLS и X.509. Остальные фичи:
 `lx_selftest`, `lx_livetest`, `lx_bigindex`, `lx_bigindex_inram`, `insecure_network_demo`
 (историческое имя низкоуровневого гейта, который включает `network_packages`; сам HTTPS-транспорт
 аутентифицирует зеркало fail-closed).

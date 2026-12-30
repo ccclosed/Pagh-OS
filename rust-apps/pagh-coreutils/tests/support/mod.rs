@@ -16,8 +16,7 @@ pub struct Suite {
 impl Suite {
     pub fn prepare(&self) {
         fs::create_dir(self.root.join("work")).unwrap();
-        // В госте symlink(2) ещё нет: ссылки заранее создаёт debugfs на
-        // приватном тестовом диске. Проверяем те же ссылки, не копии ELF.
+        // Для гостя ссылки заранее создаёт debugfs на приватном тестовом диске.
         if self.shell.is_none() {
             fs::create_dir(self.root.join("bin")).unwrap();
             for command in COMMANDS {

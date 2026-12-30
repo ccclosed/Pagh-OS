@@ -26,9 +26,15 @@
 - **Терминал** принимает UTF-8 при вставке в shell и выводит текст в VT. Широкие символы
   занимают две клетки. Составные графемы пока не поддерживаются.
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
-- **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
+- **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`,
+  `clone` и прямой `fork(2)` с copy-on-write.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
-  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs.
+  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs,
+  `close_range(2)` с `CLOEXEC`/`UNSHARE` (fd-таблица уже частная для потока).
+- **Пакетный менеджер в userspace:** `ppkg`, HTTP/TLS, OpenPGP, парсеры и
+  декомпрессоры выполняются в ring 3; обычная сборка ядра их не включает.
+  Конфигурация и проверенный индекс сохраняются между запусками. См.
+  [`docs/ppkg-userspace.md`](docs/ppkg-userspace.md).
 - **Гибридный IPC:** схемы как capability (`NAME:NUMBER` через namespace), SQE/CQE,
   zero-copy `capture_user` страниц клиента в сервера, пиннинг с отложенным освобождением,
   fmap с разделением кадров.
