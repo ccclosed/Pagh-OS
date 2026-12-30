@@ -10,6 +10,7 @@ pub mod elf_classify;
 pub mod link_walk;
 /// `memfd_create`: анонимный файл с общими страницами для `mmap(MAP_SHARED)`.
 pub mod memfd;
+pub mod notify;
 /// Синтетический `/proc`: узлы, ленивый рендер, per-pid и per-thread view.
 pub mod procfs;
 /// Чистый (`core`+`alloc`) рендеринг текста + таблица путей/inode для
@@ -91,6 +92,12 @@ pub struct FsStat {
 }
 
 pub trait VfsNode: Send + Sync {
+    fn watch_key(&self) -> Option<notify::Key> {
+        self.lock_identity()
+    }
+    fn notifications(&self) -> Option<&notify::Instance> {
+        None
+    }
     fn name(&self) -> &str;
     fn is_directory(&self) -> bool;
     /// Является ли файловая система этого узла read-only.
@@ -248,7 +255,17 @@ pub trait VfsNode: Send + Sync {
         None
     }
 
-    /// Является ли узел `memfd` (единственный файловый тип с общими
+    /// Дисковая страница: I/O вне локов VM и fd. Временная ссылка живёт до
+    /// установки PTE либо отката mmap.
+    fn pin_file_page(&self, _index: u64) -> VfsResult<SharedPage> {
+        Err(VfsError::NotSupported)
+    }
+    fn sync_file(&self) -> VfsResult<()> {
+        self.sync();
+        Ok(())
+    }
+
+    /// Является ли узел `memfd`.
     fn is_memfd(&self) -> bool {
         false
     }
@@ -312,6 +329,24 @@ pub trait VfsNode: Send + Sync {
 // ─── /dev/null ────────────────────────────────────────────────────────────
 
 struct NullDevice;
+
+/// Одна ссылка на физический кадр файлового кэша, независимая от PTE.
+pub struct SharedPage(pub(crate) u64);
+
+impl SharedPage {
+    pub(crate) fn pin(frame: u64) -> Self {
+        crate::memory::pmm::cow_ref(frame);
+        Self(frame)
+    }
+}
+
+impl Drop for SharedPage {
+    fn drop(&mut self) {
+        if crate::memory::pmm::cow_unref(self.0) {
+            crate::memory::pmm::free_frame(self.0);
+        }
+    }
+}
 
 impl VfsNode for NullDevice {
     fn name(&self) -> &str {
@@ -461,6 +496,9 @@ struct MountNode {
 }
 
 impl VfsNode for MountNode {
+    fn watch_key(&self) -> Option<notify::Key> {
+        self.inner.watch_key()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -559,6 +597,12 @@ impl VfsNode for MountNode {
     }
     fn shared_page(&self, index: u64) -> Option<u64> {
         self.inner.shared_page(index)
+    }
+    fn pin_file_page(&self, index: u64) -> VfsResult<SharedPage> {
+        self.inner.pin_file_page(index)
+    }
+    fn sync_file(&self) -> VfsResult<()> {
+        self.inner.sync_file()
     }
     fn is_memfd(&self) -> bool {
         self.inner.is_memfd()
@@ -664,6 +708,27 @@ pub fn mount_snapshot() -> Vec<MountInfo> {
     let mut out = MOUNTS.lock().clone().unwrap_or_default();
     out.sort_by(|a, b| a.point.cmp(&b.point));
     out
+}
+
+/// Идентификатор из mountinfo в пределах одного снимка. Учитываем границы
+/// компонентов: `/tmpfile` не принадлежит точке `/tmp`.
+pub(crate) fn mount_id_for_path(mounts: &[MountInfo], path: &str) -> u64 {
+    if path.starts_with("/memfd:") {
+        return 0;
+    }
+    mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let point = entry.point.as_str();
+            point == "/"
+                || path == point
+                || path
+                    .strip_prefix(point)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|(_, entry)| entry.point.len())
+        .map_or(0, |(index, _)| index as u64 + 1)
 }
 
 pub fn init() {

@@ -54,6 +54,17 @@ pub const SIG_IGN: u64 = 1;
 
 /// Выполнять обработчик на альтернативном стеке сигналов (`sigaltstack(2)`).
 pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+
+/// К старой маске временно добавляются sa_mask и сам доставляемый сигнал.
+pub fn handler_mask(sig: u64, action: &SignalAction) -> u64 {
+    action.mask
+        | if action.flags & SA_NODEFER == 0 {
+            sigbit(sig)
+        } else {
+            0
+        }
+}
 /// `sa_restorer` валиден (glibc на x86_64 всегда его ставит).
 pub const SA_RESTORER: u64 = 0x0400_0000;
 /// Обработчик принимает `(signo, &siginfo, &ucontext)` — мы всё равно передаём
@@ -322,14 +333,19 @@ impl SigFrameRegs {
 /// Куда ядро кладёт фрейм ниже прерванного RSP.
 /// поэтому прологи обработчиков с `movaps` сохраняют ABI-гарантию. `SA_ONSTACK`
 pub fn frame_location(user_rsp: u64, action: &SignalAction, alt: &SigAltStack) -> u64 {
-    let base =
-        if action.flags & SA_ONSTACK != 0 && alt.flags & SS_DISABLE == 0 && alt.size >= MINSIGSTKSZ
-        {
-            alt.sp + alt.size
-        } else {
-            user_rsp
-        };
-    ((base.saturating_sub(RT_SIGFRAME_SIZE)) & !0xF) - 8
+    let top = alt.sp.saturating_add(alt.size);
+    let nested = user_rsp > alt.sp && user_rsp <= top;
+    let base = if action.flags & SA_ONSTACK != 0
+        && alt.flags & SS_DISABLE == 0
+        && alt.size >= MINSIGSTKSZ
+        && !nested
+    {
+        top
+    } else {
+        // SysV red zone принадлежит прерванной функции.
+        user_rsp.saturating_sub(128)
+    };
+    (base.saturating_sub(RT_SIGFRAME_SIZE) & !0xF).saturating_sub(8)
 }
 
 /// Закодировать полный `rt_sigframe` в `out` (ровно `RT_SIGFRAME_SIZE` байт).
@@ -338,22 +354,23 @@ pub fn encode_rt_sigframe(
     restorer: u64,
     sig: u64,
     saved: &SigFrameRegs,
-    newmask: u64,
+    oldmask: u64,
     alt: &SigAltStack,
 ) {
     *out = [0u8; RT_SIGFRAME_SIZE as usize];
     // pretcode
     out[0..8].copy_from_slice(&restorer.to_le_bytes());
     // ucontext: uc_flags = 0, uc_link = NULL, uc_stack = ТЕКУЩЕЕ состояние
+    out[UC_OFFSET as usize + 16..UC_OFFSET as usize + 24].copy_from_slice(&alt.sp.to_le_bytes());
     out[UC_OFFSET as usize + 24..UC_OFFSET as usize + 28].copy_from_slice(&alt.flags.to_le_bytes());
-    out[UC_OFFSET as usize + 28..UC_OFFSET as usize + 36].copy_from_slice(&alt.size.to_le_bytes());
+    out[UC_OFFSET as usize + 32..UC_OFFSET as usize + 40].copy_from_slice(&alt.size.to_le_bytes());
     // mcontext
     let mut mc = [0u8; 256];
     saved.put(&mut mc);
     out[MCONTEXT_OFFSET as usize..MCONTEXT_OFFSET as usize + 256].copy_from_slice(&mc);
     // uc_sigmask
     out[SIGMASK_OFFSET as usize..SIGMASK_OFFSET as usize + 8]
-        .copy_from_slice(&newmask.to_le_bytes());
+        .copy_from_slice(&oldmask.to_le_bytes());
     // siginfo: si_signo, si_errno=0, si_code=SI_KERNEL (0x80); остальное нули.
     out[SIGINFO_OFFSET as usize..SIGINFO_OFFSET as usize + 4]
         .copy_from_slice(&(sig as u32).to_le_bytes());

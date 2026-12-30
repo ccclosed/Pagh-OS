@@ -99,8 +99,37 @@ pub enum ScmReadResult {
     Eof,
 }
 impl PipeEndpoint {
+    /// Ровно один читатель и писатель. Shell сразу передаёт их разным
+    /// процессам; `pipe2` кладёт оба конца в таблицу вызывающего.
+    pub(crate) fn pair(nonblocking: bool) -> (Arc<Self>, Arc<Self>) {
+        let state = Arc::new(Spinlock::new(PipeState::new()));
+        let end = |read_end| {
+            Arc::new(Self {
+                state: Arc::clone(&state),
+                read_end,
+                nonblocking,
+            })
+        };
+        (end(true), end(false))
+    }
+
     pub fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    /// MSG_PEEK для локального TCP: оставляет счётчик чтения и очередь целыми.
+    pub fn peek(&self, dst: &mut [u8]) -> PipeReadResult {
+        let s = self.state.lock();
+        if !s.bytes.is_empty() {
+            let n = dst.len().min(s.bytes.len());
+            for (slot, b) in dst.iter_mut().zip(&s.bytes) {
+                *slot = *b;
+            }
+            PipeReadResult::Data(n)
+        } else if sock_shutdown::read_at_eof(s.writers, s.read_shut, s.write_shut) {
+            PipeReadResult::Eof
+        } else {
+            PipeReadResult::WouldBlock
+        }
     }
     pub fn read(&self, dst: &mut [u8]) -> PipeReadResult {
         let mut s = self.state.lock();
@@ -562,11 +591,22 @@ impl FdTable {
     /// Наименьший дескриптор, который может вернуть свежий `alloc`; 0/1/2
     const FIRST_DYNAMIC_FD: usize = 3;
 
-    /// Создать таблицу с заранее привязанными стандартными потоками: fd 0 =
+    /// Создать таблицу со стандартными потоками консоли.
     pub fn with_standard_streams() -> Self {
+        Self::with_pipes(None, None)
+    }
+
+    /// Стадия конвейера получает только свои концы на 0/1; stderr всегда
+    /// остаётся на терминале. Временных дублей в слотах 3+ нет.
+    pub(crate) fn with_pipes(
+        input: Option<Arc<PipeEndpoint>>,
+        output: Option<Arc<PipeEndpoint>>,
+    ) -> Self {
         let mut initial: Vec<Option<OpenObject>> = Vec::with_capacity(Self::FIRST_DYNAMIC_FD);
-        initial.push(Some(OpenObject::Stdin)); // fd 0
-        initial.push(Some(OpenObject::Console)); // fd 1
+        initial.push(Some(input.map_or(OpenObject::Stdin, OpenObject::PipeRead)));
+        initial.push(Some(
+            output.map_or(OpenObject::Console, OpenObject::PipeWrite),
+        ));
         initial.push(Some(OpenObject::Console)); // fd 2
         let mut flags = BTreeMap::new();
         flags.insert(0, O_RDONLY);
@@ -662,17 +702,7 @@ impl FdTable {
     }
 
     pub fn pipe(&mut self, nonblocking: bool) -> Result<(u32, u32), Errno> {
-        let state = Arc::new(Spinlock::new(PipeState::new()));
-        let r = Arc::new(PipeEndpoint {
-            state: Arc::clone(&state),
-            read_end: true,
-            nonblocking,
-        });
-        let w = Arc::new(PipeEndpoint {
-            state,
-            read_end: false,
-            nonblocking,
-        });
+        let (r, w) = PipeEndpoint::pair(nonblocking);
         let extra = if nonblocking { O_NONBLOCK } else { 0 };
         let rfd = self.alloc_with_flags(OpenObject::PipeRead(r), O_RDONLY | extra)?;
         // F-r4-life-3: если второй конец не влез в предел, первый обязан быть

@@ -2463,6 +2463,7 @@ mod procfs_tests {
                 prot: crate::arch::x86_64::linux::mem::PROT_READ,
                 anon: false,
                 backing: Some(MmapBacking {
+                    shared: None,
                     path: String::from("/mnt/lxselftest.data"),
                     ino: MMAP_INO,
                     file_offset: MMAP_OFF,

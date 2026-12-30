@@ -80,10 +80,10 @@ proptest! {
         let on_alt = action.flags & SA_ONSTACK != 0
             && alt.flags & SS_DISABLE == 0
             && alt.size >= MINSIGSTKSZ;
-        if on_alt {
+        if on_alt && !(rsp > alt.sp && rsp <= alt.sp+alt.size) {
             prop_assert!(f >= alt.sp && f + RT_SIGFRAME_SIZE <= alt.sp + alt.size);
         } else {
-            prop_assert!(f + RT_SIGFRAME_SIZE <= rsp);
+            prop_assert!(f + RT_SIGFRAME_SIZE + 128 <= rsp);
         }
     }
 

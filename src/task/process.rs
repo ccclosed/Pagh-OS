@@ -713,6 +713,7 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
                 .expect("IPC window is non-empty"),
             ));
             st.fs_base = 0;
+            st.sig_altstack = Default::default();
             st.tid = pid;
             st.nosys_logged.clear();
             st.exit_code = None;

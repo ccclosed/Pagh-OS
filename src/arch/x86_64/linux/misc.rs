@@ -173,15 +173,15 @@ pub fn sys_exit(code: u64) -> ! {
 }
 
 pub fn sys_exit_group(code: u64) -> ! {
+    let _ = super::mem_sys::sync_mappings();
     let byte = exit_code_byte(code);
     let current = scheduler::current_pid();
     let tgid = compat::current_tgid();
     let others = compat::group_member_pids(tgid, current);
     for pid in others.iter().copied() {
         super::process_sys::cleanup_thread_exit(pid);
-        compat::remove_compat(pid);
+        scheduler::request_exit(pid);
     }
-    scheduler::remove_ready_pids(&others);
     compat::with_current_compat(|cs| cs.exit_code = Some(byte));
     super::process_sys::cleanup_current_thread_exit();
     crate::debug!("[linux] thread-group {} exited with code {}", tgid, byte);
@@ -479,6 +479,32 @@ pub fn sys_gettid() -> Result<u64, Errno> {
     Ok(tid)
 }
 
+/// На единственном CPU все остальные потоки уже остановлены. Флаг регистрации
+/// хранится на адресное пространство, как и у Linux PRIVATE_EXPEDITED.
+pub fn sys_membarrier(cmd: u64, flags: u64) -> Result<u64, Errno> {
+    const PRIVATE: u64 = 8;
+    const REGISTER: u64 = 16;
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    match cmd {
+        0 => Ok(PRIVATE | REGISTER),
+        PRIVATE | REGISTER => compat::with_current_compat(|cs| {
+            let mut vm = cs.vm.lock();
+            if cmd == REGISTER {
+                vm.private_barrier = true;
+            }
+            if !vm.private_barrier {
+                return Err(Errno::EPERM);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            Ok(0)
+        })
+        .unwrap_or(Err(Errno::EINVAL)),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
 /// `gettimeofday` (96): заполнить пользовательский `struct timeval` стенным
 pub fn sys_gettimeofday(tvptr: u64, _tzptr: u64) -> Result<u64, Errno> {
     if tvptr == 0 {
@@ -671,6 +697,12 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
     {
         return Err(Errno::EINVAL);
     }
+    let previous = if oldact != 0 {
+        check_user_ptr_writable(oldact, 32)?;
+        Some(compat::current_action(sig).ok_or(Errno::EINVAL)?)
+    } else {
+        None
+    };
     if act != 0 {
         check_user_ptr(act, 32)?;
         let mut b = [0u8; 32];
@@ -702,8 +734,7 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
         })
         .ok_or(Errno::EINVAL)?;
     }
-    if oldact != 0 {
-        let cur = compat::current_action(sig).ok_or(Errno::EINVAL)?;
+    if let Some(cur) = previous {
         check_user_ptr_writable(oldact, 32)?;
         let mut b = [0u8; 32];
         b[0..8].copy_from_slice(&cur.handler.to_le_bytes());

@@ -44,6 +44,7 @@ enum Es {
 }
 
 struct Vt {
+    primary: Option<Screen>,
     cols: usize,
     rows: usize,
     /// Palette of a blank/erased cell (the console's colours when the VT was
@@ -66,6 +67,16 @@ struct Vt {
     osc_buf: Vec<u8>,
     /// At most one incomplete scalar, retained across write() boundaries.
     utf8: Utf8Decoder,
+}
+
+/// Снимок основного экрана на время DECSET 1049. CSI s/u внутри приложения
+/// работает со своей парой сохранённых координат.
+struct Screen {
+    cells: Vec<Cell>,
+    cursor: (usize, usize),
+    saved: (usize, usize),
+    colors: (u32, u32),
+    scroll: (usize, usize),
 }
 
 fn ansi256(n: u32) -> u32 {
@@ -104,6 +115,7 @@ fn ansi256(n: u32) -> u32 {
 impl Vt {
     fn new(cols: usize, rows: usize, default_fg: u32, default_bg: u32) -> Self {
         Self {
+            primary: None,
             cols,
             rows,
             default_fg,
@@ -538,6 +550,49 @@ impl Vt {
             _ => {}
         }
     }
+    fn alternate(&mut self, on: bool) {
+        if on {
+            if self.primary.is_some() {
+                return;
+            }
+            // Shell тоже пишет в модель fb, обходя VT.
+            if let Some(snap) = crate::drivers::framebuffer::with(|fb| fb.text_snapshot()) {
+                if snap.cols == self.cols && snap.rows == self.rows {
+                    for (dst, (codepoint, fg, bg, width, flags)) in
+                        self.cells.iter_mut().zip(snap.cells)
+                    {
+                        *dst = Cell {
+                            codepoint,
+                            fg,
+                            bg,
+                            width,
+                            flags,
+                        };
+                    }
+                }
+            }
+            let blank = self.blank();
+            self.primary = Some(Screen {
+                cells: core::mem::replace(&mut self.cells, alloc::vec![blank;self.rows*self.cols]),
+                cursor: (self.cx, self.cy),
+                saved: (self.saved_cx, self.saved_cy),
+                colors: (self.fg, self.bg),
+                scroll: (self.scroll_top, self.scroll_bot),
+            });
+            (self.cx, self.cy) = (0, 0);
+            (self.scroll_top, self.scroll_bot) = (0, self.rows - 1);
+        } else if let Some(old) = self.primary.take() {
+            self.cells = old.cells;
+            (self.cx, self.cy) = old.cursor;
+            (self.saved_cx, self.saved_cy) = old.saved;
+            (self.fg, self.bg) = old.colors;
+            (self.scroll_top, self.scroll_bot) = old.scroll;
+        } else {
+            return;
+        }
+        self.paint_all();
+        self.publish_full();
+    }
     // Dispatch a completed CSI, answering interrogation
     fn csi_final(&mut self, f: u8) {
         match (self.inter, self.inter2, f) {
@@ -572,7 +627,11 @@ impl Vt {
                 respond(b"\x1bP>|PaghVT 16.3\x1b\\");
             } // XTVERSION
             (0, b' ', b'q') => {} // DECSCUSR (cursor shape) - ignored
-            (b'?', 0, b'h') | (b'?', 0, b'l') => {} // DEC private modes - ignored
+            (b'?', 0, b'h') | (b'?', 0, b'l') => {
+                if self.params[..self.np].contains(&1049) {
+                    self.alternate(f == b'h');
+                }
+            }
             (0, 0, _) => {
                 self.csi(f);
             }
@@ -836,6 +895,7 @@ pub fn cursor_to_console() {
         match g.as_mut() {
             Some(vt) => {
                 vt.finish_utf8();
+                vt.alternate(false);
                 vt.publish_cursor();
                 (vt.cx, vt.cy)
             }

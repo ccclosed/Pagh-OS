@@ -823,22 +823,7 @@ impl FdInfoSnap {
 
 /// Отображает путь VFS ядра в id, который назначает `/proc/*/mountinfo`:
 fn mount_id_for_path(path: &str) -> u64 {
-    if path.starts_with("/memfd:") {
-        return 0;
-    }
-    let mut best: Option<(usize, u64)> = None;
-    for (index, entry) in super::mount_snapshot().iter().enumerate() {
-        let point = entry.point.as_str();
-        let matches = point == "/"
-            || path == point
-            || path
-                .strip_prefix(point)
-                .is_some_and(|rest| rest.starts_with('/'));
-        if matches && best.map_or(true, |(len, _)| point.len() > len) {
-            best = Some((point.len(), index as u64 + 1));
-        }
-    }
-    best.map(|(_, id)| id).unwrap_or(0)
+    super::mount_id_for_path(&super::mount_snapshot(), path)
 }
 
 /// Запаркована ли целевая задача stop-сигналом? Для `/proc` это ядро различает

@@ -51,6 +51,10 @@ net-поток или bounded locked-step помпы); из IRQ-контекст
 - TCP: `tcp_connect / tcp_connect_buffered / tcp_established / tcp_send_chunk / tcp_recv_chunk /
   tcp_rx_at_eof / tcp_close`.
 - UDP: `udp_open / udp_sendto / udp_recvfrom / udp_remove`; эфемерные порты 49152..=65535.
+  `udp_next_len` подсматривает длину первой датаграммы, не снимая её (включая
+  `Some(0)` для пустого пакета); compat-слой использует его для `FIONREAD`/`poll`.
+  Последний `InetUdp::drop` закрывает handle, поэтому DNS-запросы не оставляют
+  эфемерные сокеты после close/dup/выхода потока.
 - `resolve(hostname) -> Option<IpAddr>` — литералы сразу; затем **A первым, AAAA фоллбэк**
   (slirp отвечает AAAA, но не роутит v6 — регрессионный фикс); ретрансмит 100 мс, дедлайн ~700 мс.
 - `ping(addr) -> Option<u64>`, `nc_echo(remote, payload)`, `udp_echo_enable(port)`,

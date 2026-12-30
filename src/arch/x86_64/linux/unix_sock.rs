@@ -535,7 +535,7 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
             if !fds.is_empty() {
                 return Err(Errno::EINVAL);
             }
-            let n = super::inet_sock::tcp_write(fd, &data)?;
+            let n = super::inet_sock::tcp_send(fd, &data, flags & cmsg::MSG_DONTWAIT as u64 != 0)?;
             Ok(n as u64)
         }
         MsgTarget::InetUdp => {
@@ -741,6 +741,7 @@ pub fn sys_recvfrom_unix(
     }
     // Ёмкость буфера вызывающего; ядро вправе урезать её до предела, но не
     let cap = super::abi::socket_payload_len(len, false)?;
+    super::mem_sys::populate_user_out(buf, cap)?;
     check_user_ptr_writable(buf, cap)?;
     let rx = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),

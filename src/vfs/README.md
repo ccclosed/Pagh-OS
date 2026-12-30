@@ -19,7 +19,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 | Файл | Роль |
 |---|---|
 | `mod.rs` | Ядро VFS: трейт `VfsNode`, `VfsError`, `FsStat`, резолв путей (`lookup_path`), монтирование (`mount_at`/`MountNode`), синтетический `/dev` (`NullDevice`, `SerialDevice`, `DevDirectory`), корень (`RootDirectory`), `init()` |
-| `ramfs.rs` | In-memory ФС для `/tmp`; единственная in-memory-ФС с настоящими `create_dir`/`create_file`/`remove` (на диске то же умеет ext2-каталог под `/mnt`) |
+| `ramfs.rs` | In-memory ФС для `/tmp`; данные файлов принадлежат PMM-кадрам (`RamPage`), на куче только метаданные. `create_dir`/`create_file`/`remove`, нулевые дыры, truncate, общий лимит памяти |
 | `memfd.rs` | `memfd_create`-узел: анонимный файл, чьи страницы — кадры PMM в карте `page_index -> phys`. `read`/`write`/`truncate` и `mmap(MAP_SHARED)` видят одни байты; файл держит pin-ссылку кэша, отображения — свои (`SHARED_BIT`), поэтому `munmap`/exit/fork не вырывают страницы из-под живого отображения. Kernel-only |
 | `desktop_dev.rs` | Символьные устройства desktop-варианта B: `/dev/fb0` (`FramebufferDevice`, `root:video 0660`), `/dev/input/event0` (`EventDevice`, `root:input 0660`), `/dev/vtconsole0` (read-only shared VT surface, `root:tty 0660`), `/dev/vtinput` (write-only, `root:input 0660`), `/dev/vtfb1` (read-only пиксельная поверхность терминальной сессии, `root:tty 0660`) и `/dev/vtinput1` (write-only VT-байты сессии, `root:input 0660`) + `DeviceDirectory` для `/dev/input`. Реальная работа (ioctl/mmap/read/poll) — в syscall-слое; групповые права — `docs/security/groups.md` |
 | `procfs.rs` | Синтетический `/proc`: узлы `ProcDir`/`ProcFile`, ленивый рендер текста на `size()`/`read()`, источники — PMM/heap/тики/счётчики планировщика/`CompatState`/CPUID. `DirKind::TaskDir(tgid)` листает живые треды группы из `compat::thread_group_pids`, узел `task/<tid>` — это `pid_dir(tid)`. Kernel-only |
@@ -88,9 +88,16 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 - `/dev/null` (read=0, write всасывает, 0666), `/dev/zero` (read — нули, write всасывает, 0666),
   `/dev/full` (read — нули, write — `ENOSPC`, 0666), `/dev/serial` (COM1; read — поллинг LSR 0x3FD / DATA 0x3F8,
   write через `drivers::serial::write_bytes` — побайтово, без UTF-8-энкода).
-- ramfs: `RamDir` = `Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>`, `RamFile` = `Spinlock<Vec<u8>>`;
-  запись за EOF заполняет дыры нулями (`try_reserve` заранее — чтобы огромный offset не абортнул
-  кучу). `remove` непустого каталога → `NotSupported`. Счётчик inode стартует с `0x0054_0000` —
+- ramfs: `RamDir` = `Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>`, данные `RamFile` =
+  `Spinlock<RamData>` (`Vec<RamPage>` + EOF). Каждый `RamPage` единолично владеет
+  кадром PMM, доступным через HHDM, и освобождает его в `Drop`; PTE пользователю не
+  выдаётся. Архив установщика не занимает одновременно большой непрерывный буфер
+  фиксированной кучи и такой же файл `/tmp` в куче. Суммарно допускается до 512 МиБ
+  данных, при росте сохраняется резерв PMM 32 МиБ; нехватка даёт `NoSpace`/`ENOSPC`.
+  Лимит включает удалённые, но ещё открытые файлы: `unlink` снимает имя, последний
+  close отпускает страницы. Дыры и новый хвост после truncate заполнены нулями;
+  неуспешный рост откатывает новые страницы и сохраняет прежний EOF. Непустой каталог
+  даёт `AlreadyExists` (syscall rmdir переводит в `ENOTEMPTY`). Счётчик inode стартует с `0x0054_0000` —
   выше диапазона, который выдаёт ext2-форматтер на дисках примерно до 84 ГиБ (`st_dev` у всех
   VFS-файлов один, поэтому пары `(st_dev, st_ino)` не должны пересекаться), чтобы glibc ld.so
   дедуплицировал корректно.
@@ -195,6 +202,9 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   `link_walk_paths::{traversal_requires_search_permission_on_each_directory,
   search_permission_follows_spliced_link_targets, final_directory_name_needs_only_the_parent_search_bit}`.
 - `getdents64`: `d_type = DT_LNK` для ссылок, `d_ino` — реальный номер inode.
+  Один вызов публикует только целые записи в `min(count, 64 KiB)`, подпирает ленивый
+  выходной буфер **вне** `COMPAT_STATES` и меняет курсор после успешной публикации.
+  Буфер меньше одной записи — `EINVAL`, EOF — 0; `EFAULT` не расходует записи.
 - Известные отклонения: цель хранится как `String`, поэтому не-UTF-8 цель чужого образа
   отдаётся lossy; `st_blocks` ссылки — 0 (у slow-ссылки реально 1 блок); `rename`
   по-прежнему копирует файлы и на ссылке-источнике отказывает (`EIO`), а не переносит dirent.

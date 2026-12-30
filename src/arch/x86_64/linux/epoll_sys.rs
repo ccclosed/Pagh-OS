@@ -163,6 +163,8 @@ pub fn sys_epoll_wait(
         return Err(Errno::EINVAL);
     }
     let event_sz: u64 = 12; // sizeof(struct epoll_event) = 4+8
+                            // Буфер может занимать ещё не тронутые страницы анонимного mmap.
+    super::mem_sys::populate_user_out(events_ptr, maxevents * event_sz)?;
     check_user_ptr_writable(events_ptr, maxevents * event_sz)?;
 
     let interests = compat::with_current_compat(|cs| match cs.fds.lock().get(epfd as u32) {
@@ -172,12 +174,15 @@ pub fn sys_epoll_wait(
     .flatten()
     .ok_or(Errno::EBADF)?;
 
-    let timeout_i = timeout_ms as i64;
+    let timeout_i = timeout_ms as i32;
     let deadline = if timeout_i < 0 {
         None
     } else {
         let ms = timeout_i as u64;
-        Some(crate::task::scheduler::ticks().saturating_add((ms.saturating_add(9)) / 10))
+        Some(
+            crate::task::scheduler::ticks()
+                .saturating_add(crate::arch::x86_64::apic::ms_to_ticks(ms)),
+        )
     };
 
     loop {
@@ -236,11 +241,11 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
     let result = crate::task::compat::with_current_compat(|cs| {
         match cs.fds.lock().get(fd as u32) {
             None => EPOLLERR,
-            // AF_INET-сокеты: сообщать оба направления; curl перепроверяет через send/recv.
-            Some(OpenObject::InetTcp(_)) | Some(OpenObject::InetUdp(_)) => EPOLLIN | EPOLLOUT,
+            Some(OpenObject::InetTcp(t)) => t.readiness(events),
+            Some(OpenObject::InetUdp(u)) => u.readiness(events),
             Some(OpenObject::Stdin) => {
                 // Сообщать читаемость, только когда чтение реально может
-                if events & EPOLLIN != 0 && super::io_sys::stdin_input_available() {
+                if events & EPOLLIN != 0 && super::io_sys::stdin_ready(cs.raw_mode) {
                     EPOLLIN
                 } else {
                     0
@@ -323,6 +328,9 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
                 }
             }
             Some(OpenObject::File { node, .. }) => {
+                if let Some(q) = node.notifications() {
+                    return if q.ready() { events & EPOLLIN } else { 0 };
+                }
                 // evdev: IN только при непустой очереди; fbdev: OUT всегда;
                 if node.is_evdev() {
                     if events & EPOLLIN != 0 && crate::drivers::evdev::has_events() {
