@@ -42,7 +42,7 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `stat.rs` | Кодирование `struct stat` (`LinuxStat`) для `stat`/`fstat`/`newfstatat` |
 | `dirent.rs` | Чистая упаковка `linux_dirent64` для `getdents64` |
 | `epoll_sys.rs` | `clock_getres`, `eventfd2`, `epoll_create1/ctl/wait` |
-| `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, семейство futex |
+| `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, `fork` (nr 57, тот же COW-путь без аргументов), семейство futex |
 | `unix_sock.rs` | AF_UNIX stream-сокеты: socket/connect/accept/bind/listen/socketpair; реестр слушателей по пути, байтовые очереди; `endpoint_wait_verdict` — пробуждение блокирующего ЧТЕНИЯ (`EBADF`/EOF), `endpoint_write_verdict` — блокирующей ЗАПИСИ (закрытый пишущий fd → `EBADF`); `sys_shutdown` (nr 48) — полузакрытие направления |
 | `inet_sock.rs` | AF_INET TCP/UDP поверх собственного стека (`net::`) — curl, glibc resolver/DNS; `tcp_apply_shutdown` — `shutdown(SHUT_WR)` шлёт FIN, оставляя сокет принимающим; `bind`/`listen` с порт-гейтом (`< 1024` — только root, `EACCES`) и raw-гейтом `SOCK_RAW` (`EPERM`); резервирование порта в таблице стека (`EADDRINUSE`) |
 | `sock_shutdown.rs` | Чистая политика `shutdown(2)` (nr 48): порядок отказов (`EBADF` → `ENOTSOCK` → `EINVAL` → `ENOTCONN`) и что значит каждый флаг направления для read/write/poll (хост-тестируемая, свойство `p60`) |

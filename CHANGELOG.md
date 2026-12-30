@@ -4,6 +4,11 @@
 
 ## Unreleased (dev 2.25.0)
 
+* **`fork(2)`.** Прямой syscall 57 использует существующий COW-путь `clone`:
+  родитель получает pid ребёнка, ребёнок — 0 и исходный пользовательский стек.
+  Аргументы регистров игнорируются. Проверка `LXSELFTEST fork` исполняет оба
+  процесса в ring 3, ждёт ребёнка через `wait4` и проверяет изоляцию стека и данных.
+
 * **UTF-8 terminal input.** `/dev/vtinput` and `/dev/vtinputN` retain valid
   pasted UTF-8 as per-session text events for the shell line editor and cooked
   Linux stdin. Invalid byte sequences become U+FFFD. ASCII/control behavior,

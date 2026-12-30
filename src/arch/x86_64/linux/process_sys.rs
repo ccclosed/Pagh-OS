@@ -402,6 +402,13 @@ const CLONE_VFORK: u64 = 0x4000;
 const FORK_SUPPORTED: u64 = 0xff | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
 /// vfork/`posix_spawn` (`CLONE_VM|CLONE_VFORK`, без CLONE_THREAD) использует
 const VFORK_SUPPORTED: u64 = FORK_SUPPORTED | CLONE_VM | CLONE_VFORK;
+
+/// `fork(2)` не принимает аргументов: тот же COW-путь, что `clone(SIGCHLD, 0)`.
+/// Нулевой child_stack сохраняет user RSP из слота кадра по +120.
+pub fn sys_fork(regs: &SavedRegs) -> Result<u64, Errno> {
+    sys_clone(regs, super::signal_frame::SIGCHLD as u64, 0, 0, 0, 0)
+}
+
 /// `clone` поддерживает три формы, встречающиеся в compat-бинарях:
 pub fn sys_clone(
     regs: &SavedRegs,
