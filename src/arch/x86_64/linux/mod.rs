@@ -141,7 +141,12 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::WRITEV => io_sys::sys_writev(a[0], a[1], a[2]),
         sysno::OPEN => io_sys::sys_open(a[0], a[1], a[2]),
         sysno::OPENAT => io_sys::sys_openat(a[0], a[1], a[2], a[3]),
+        sysno::LINK => io_sys::sys_link(a[0], a[1]),
+        sysno::SYMLINK => io_sys::sys_symlink(a[0], a[1]),
+        sysno::LINKAT => io_sys::sys_linkat(a[0], a[1], a[2], a[3], a[4]),
+        sysno::SYMLINKAT => io_sys::sys_symlinkat(a[0], a[1], a[2]),
         sysno::CLOSE => io_sys::sys_close(a[0]),
+        sysno::CLOSE_RANGE => io_sys::sys_close_range(a[0], a[1], a[2]),
         sysno::LSEEK => io_sys::sys_lseek(a[0], a[1], a[2]),
         sysno::PREAD64 => io_sys::sys_pread64(a[0], a[1], a[2], a[3]),
         sysno::PWRITE64 => io_sys::sys_pwrite64(a[0], a[1], a[2], a[3]),
@@ -170,8 +175,10 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::UTIMENSAT => io_sys::sys_utimensat(a[0], a[1], a[2], a[3]),
         sysno::CHMOD => io_sys::sys_chmod(a[0], a[1]),
         sysno::FCHMOD => io_sys::sys_fchmod(a[0], a[1]),
-        sysno::FCHMODAT => io_sys::sys_fchmodat(a[0], a[1], a[2], a[3]),
-        sysno::FACCESSAT => io_sys::sys_faccessat(a[0], a[1], a[2], a[3]),
+        // Оба исходных syscall на x86-64 трёхаргументные, даже когда у
+        // обёртки libc есть flags. В r10 может остаться, например, mode.
+        sysno::FCHMODAT => io_sys::sys_fchmodat(a[0], a[1], a[2]),
+        sysno::FACCESSAT => io_sys::sys_faccessat(a[0], a[1], a[2], 0),
         sysno::CHOWN => io_sys::sys_chown(a[0], a[1], a[2]),
         sysno::FCHOWN => io_sys::sys_fchown(a[0], a[1], a[2]),
         sysno::POLL => io_sys::sys_poll(a[0], a[1], a[2]),
@@ -589,9 +596,7 @@ pub extern "C" fn linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64) -> 
         if reentry_allowed & (INT80_ENTRY | REENTRY_ALLOWED) != REENTRY_ALLOWED {
             Err(Errno::ENOSYS)
         } else if nr == sysno::FORK {
-            // fork(2) не принимает аргументов. Нулевой child_stack наследует
-            // RSP; без CLONE_VM clone создаёт процесс с COW и своей таблицей fd.
-            process_sys::sys_clone(r, signal_frame::SIGCHLD, 0, 0, 0, 0)
+            process_sys::sys_fork(r)
         } else {
             process_sys::sys_vfork(r)
         }

@@ -8,11 +8,13 @@
 |---|---|
 | `build.py` | Кроссплатформенный build/link/stage/run драйвер (бэкенд Makefile) |
 | `limine.py` | Версионно-независимый локатор/установщик `BOOTX64.EFI`: ищет любой локальный `limine*/` (или `LIMINE_EFI`/`LIMINE_DIR`), иначе качает последний бинарный релиз Limine (`limine-binary.zip`) в `limine/`; путь на stdout, прогресс на stderr |
-| `host_tests.py` | Обёртка: определяет host triple через `rustc -vV`, запускает `cargo test --locked --target <host>` в `host-tests/` |
+| `host_tests.py` | Определяет host triple, запускает общие property-тесты и userspace-тесты HTTP/TLS/ppkg, затем отдельные процессы production/test-ppkg против подписанного mini-repo |
+| `build-ppkg.py` | Собирает static musl ELF через rust-lld, проверяет x86-64 и отсутствие `PT_INTERP`; `--test-repo` пишет отдельный `ppkg-test` |
+| `test_ppkg_userspace.py` | Separate-process update/list/show/install и негативные проверки подписанного mini-repo; `--production-binary` доказывает отказ обычного бинарника от тестового ключа |
+| `../tests/test_ppkg_harness.py` | Регрессионные serial-транскрипты ожидания команды `ppkg-userspace`: только новое приглашение после Enter завершает команду, начальное приглашение и эхо ввода игнорируются; входит в host-гейт |
 | `toolchain.sh` | Guard для `build.sh`/`run.sh`: отказывается собирать ненайтовым (stable/дистрибутивным) `cargo` — тот падает с `-Zjson-target-spec` и не называет настоящую причину. `tools/build.py` его не требует |
 | `check_agents_md.py` | Гейт утверждений `AGENTS.md` против дерева (шесть гейтов, канонические entry points, версия/теги, release-notes) в обе стороны; `--probe` ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку; `--quiet` — только вердикт |
-| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `coreutils`, `opencode`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
-| `build-coreutils.sh` | Opt-in musl-сборка `pagh-coreutils` и staging ссылок `ls`/`cat`/`echo`/`mkdir`/`touch`/`rm`/`cp`/`mv` в `rust-apps/out/coreutils`; не меняет диск и загрузочную консоль |
+| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `ppkg-userspace`, `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `coreutils`, `opencode`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
 | `check_safety.py` | CI-гейт unsafe-политики: сканирует `src/security/`, `src/arch/x86_64/linux/mod.rs`, `src/memory/vmm.rs`, `src/net/tls.rs`, `src/pkg/apt.rs` — каждый `unsafe {` обязан иметь `SAFETY:`-коммент в предыдущих 6 строках, иначе exit 1 |
 | `worktrees.py` | Гигиена worktree по правилу AGENTS.md «после мержа PR ветку удаляют»: таблица всех worktree (state `merged`/`unique`/`dirty`/`detached`, ahead/unique по `git cherry`, число грязных путей), `--prune` (dry-run без `--yes`; не трогает грязные/уникальные/detached и «активные» — тронутые меньше `--min-idle-minutes`, по умолчанию 30), `--self-test` собирает временный репозиторий и проверяет классификатор и правила prune на нём) |
 | `gen_ca_bundle.py` | Генератор trust-anchor бандла TLS-верификатора: скачивает curl/Mozilla CA extract, выбирает корни по subject CN (ISRG Root X1/X2, GTS R1/R4), пишет детерминированный `src/net/ca_bundle.rs` (DER-массивы + метки); сгенерированный файл коммитится, перегенерация — только осознанно |
@@ -22,6 +24,7 @@
 | `pgp_packets.py` | Мини-читалка OpenPGP-пакетов (реестр блоков, MPI, subpacket'ы, v4-фингерпринты) для обоих генераторов выше; только стандартная библиотека |
 | `group_probe.c` | Freestanding x86_64 Linux-проба для режима `e2e.py groups`: raw-сисколлы `getgroups`/`setgroups`/`access`/`open` (без libc), режимы `root`/`drop`/`dropvideo`/`file`. Собирается `gcc -static -nostdlib` в `.cache/grpprobe` и инжектится в ext2 через `debugfs`; вывод — строки `GPROBE …`, которые грепает харнесс |
 | `net_probe.c` | Freestanding x86_64 Linux-проба для режима `e2e.py netperms`: raw-сисколлы `socket`/`bind`/`listen` (без libc), режимы `root`/`drop`. Собирается `gcc -static -nostdlib` в `.cache/netprobe`, инжектится в ext2 через `debugfs`; вывод — строки `NPROBE …` (bind :80/:8080, `EADDRINUSE`, `EACCES`, raw-гейт), которые грепает харнесс |
+| `ppkg_probe.c` | Freestanding ring-3 проба dirfd/no-follow, symlink/hardlink, inode/mode/stat, fsync, protected-hardlink policy и UDP recvmsg (scatter/truncation/address bounds/MSG_DONTWAIT); `ppkg-userspace` доставляет её как подписанный тестовый пакет в приватном mini-repo |
 | `sh_probe.c` | Freestanding-супервизор для `e2e.py pagh-sh`: запускает настоящий musl shell, проверяет PATH/argv/cwd/stdin/статусы/ошибки exec. Супервизор использует `clone(SIGCHLD, 0)` без зависимости от `fork(2)`; сам shell — `std::process::Command`. Маркеры `SPROBE …`; проверка reaping идёт отдельным Rust-примером из самого родителя |
 | `usb_probe.c` | Freestanding x86_64 Linux-проба для USB mass storage S1: старые режимы `mount`/`umount`/`hold`/`busy` для ext2 сохраняются, а `ro-fat` дополнительно делает raw `mount(2)` с `vfat` + `MS_RDONLY`, читает `/dev/uevent` + `PUEV_IOC_SNAPSHOT`, сравнивает известный файл, проверяет `statfs`/`EROFS` и снимает mount; вывод — строки `UPROBE …` |
 | `usb_fat32.py` | Стандартная библиотека генерирует реалистичный FAT32-том с MBR, двумя FAT, FSInfo, backup boot sector и известным `/E2E.TXT`; `python3 tests/test_usb_storage_image.py` проверяет его структуру, режим `e2e.py usb-storage` пишет его только во временный путь и сверяет SHA-256 до/после QEMU |
@@ -33,6 +36,9 @@
 | `qemu_shot.py` | Драйвер живого QEMU через monitor: `screendump` (PNG фреймбуфера — консоль, `nano`, курсор, статус-бар) и `sendkey` (ввод в гостя; shell читает **PS/2**, а не serial). `send_key`/`--key` шлёт клавиши без символа (стрелки, Enter, Esc) — `send_keys`/`--keys` печатают текст. Умеет сам поднять headless-инстанс, ответить `n` на вопрос про python3 и дождаться промпта |
 | `build-rust-app.sh` | Сборка userland-приложений (`rust-apps/`) под `x86_64-unknown-linux-musl` |
 | `e2e_shell_tools.script` | Сценарий `e2e.py shell` для shell-команд (`free`, `date`, `head`/`tail`/`wc`/`grep`, `ls -l/-la/--`, `chmod`/`chown`), POSIX-форм getopt (`id -u/-un`, `df -H`, `ps -ef`, `nano --settings`, неизвестные опции) и PATH-поиска (`fastfetch`, `rustc`, `paint`, `lxrun nano`, not-found со списком каталогов), включая алиас `rust`: без сети |
+| `e2e_curl_install.script` | Настоящий Debian curl: версия libc/libcurl, DNS из гостевого resolv.conf, HTTPS с CA-проверкой, загрузка установщика и `curl … \| bash -s -- --help`; не устанавливает CLI |
+| `e2e_pipeline.script` | Потоки внешних ELF: bash читает stdin, >64 КиБ через три стадии, ранний close/EPIPE, stderr отдельно, ошибочные стадии и живая следующая команда shell |
+| `e2e_opencode_install.script` | Живой `curl -fsSL https://opencode.ai/v2/install \| bash`, два exit=0, установленный executable, настоящий `--version` через pipe и возврат shell; только отдельный disposable-диск, не доказательство TUI/провайдера |
 | `e2e_local_mirror.ps1` | Детерминированный apt E2E: release-сборка c `--features lx_selftest`, stage, serve mini_repo, QEMU, assert serial-маркеров |
 | `e2e_live_update.ps1` | Live `ppkg update` против `deb.debian.org` (`--features lx_livetest`) **по HTTPS** (issue #19 закрыт: живой путь идёт аутентифицированным транспортом, харнесс отказывается стартовать на cleartext-конфиге); assert `LIVE_APT_UPDATE: count=N`, N ≥ 50000; тайминги soft |
 | `e2e_bigindex.ps1` | Репро parse-краша #14 (`--features lx_bigindex`, `-InRam` добавляет `lx_bigindex_inram`); скан serial на `[EXC #14]` |
@@ -47,6 +53,17 @@
 - `stage`: чистка + пересборка `iso_root/` — `pagh.elf` в корень, `EFI/BOOT/BOOTX64.EFI`
   через `limine.py` (любая локальная `limine*/`-дерево, иначе автоскачивание),
   `boot/limine.conf` записывается в двух местах (корень ISO + `EFI/BOOT/`).
+  Также собирается production `ppkg` (`rustup target add x86_64-unknown-linux-musl`)
+  и добавляется Limine-модулем `/ppkg`. `mkimage.py` переносит этот ELF на носитель.
+- `python3 tools/e2e.py ppkg-userspace` — обычное ядро без reference-фич и отдельный
+  userspace ELF с явным `test-repo`: форматируется только приватный временный диск,
+  затем ring-3 процессы выполняют `setmirror`, `update`, `show`, `install` и запускают
+  установленные `hello-pagh` и `ppkg-probe` (файловые ABI/права и UDP recvmsg
+  с локальным echo-сервером). BOOTID обязателен;
+  пользовательский `--disk` отвергается. Нужен gcc или clang для сборки пробы.
+  `--live` выбирает production-бинарник и настоящий Debian HTTPS-индекс (≥50 000
+  пакетов), затем устанавливает и запускает `busybox-static`; `--kernel-selftest`
+  дополнительно запускает kernel-selftest после пакетных операций.
 - `run`: stage + QEMU (`-cpu max` по умолчанию, `-bios <OVMF>`, `fat:rw:iso_root`, virtio-blk `disk.img`, e1000 NIC
   с hostfwd `tcp/udp 5555->7`, `-m 1024M`, `-serial stdio`, debug-трейс в `qemu_debug.log`).
   По умолчанию `-cpu max`: TLS-путь требует RDSEED/RDRAND, которых у дефолтного `qemu64`
@@ -114,6 +131,9 @@
   консоль. Требует Cargo/rust-src, QEMU/OVMF, `debugfs`, gcc или clang;
   пользовательские `--disk`/`--nvme` не принимает, `disk.img` не трогает.
   Подробный контракт и ограничения — `rust-apps/pagh-sh/README.md`.
+- `python3 tools/e2e.py opencode --fetch` — [OpenCode 2.6.6](../docs/opencode-native.md):
+  клавиатура, мышь и восстановление сессии SQLite после холодного старта на том же
+  временном диске. Повторный запуск с проверенными архивами не требует `--fetch`.
 - `python3 tools/e2e.py coreutils` — static musl `pagh-coreutils` и `pagh-sh`
   на временном ext2: восемь внешних команд через PATH, байтовый stdin/stdout,
   exit status/stderr, содержимое файлов, ссылки и отказ копирования в себя.
@@ -122,9 +142,6 @@
   трогает, `--disk`/`--nvme`/`--reuse-scratch-disk` не принимает. Сборка и
   ограничения — `rust-apps/pagh-coreutils/README.md`, staging —
   `bash tools/build-coreutils.sh` (без установки на диск).
-- `python3 tools/e2e.py opencode --fetch` — [OpenCode 2.6.6](../docs/opencode-native.md):
-  два запуска QEMU с одним временным диском, проверка клавиатуры и мыши по снимкам TUI
-  и восстановление сообщения из SQLite. После загрузки архивов `--fetch` можно опустить.
 - `python3 tools/e2e.py usb-storage` — приёмка **USB mass storage S1**: харнесс создаёт
   два независимых временных образа (системный ext2 и отдельный FAT32 с MBR), подключает
   FAT32 через `qemu-xhci`/`usb-storage`, ждёт `usb0p1`, а затем запускает инжектированную

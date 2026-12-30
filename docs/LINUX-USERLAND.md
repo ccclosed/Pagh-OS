@@ -37,8 +37,9 @@ full-screen TUIs such as `nvim`.
 - The `python`/`python3` shell commands find the installed CPython (any `python3*`
   under `/mnt/usr/bin`, preferring the most specific version) and run it with a proper
   `PYTHONHOME`/`PYTHONPATH` environment (`PYTHON_BASIC_REPL=1`).
-- `fork`/`clone`: `clone` handles the thread, fork and vfork/`posix_spawn` paths; a fork
-  creates a real child with a copied address space (`fork_linux_process`). Threads via
+- `fork`/`clone`: direct `fork(2)` (nr 57) and `clone(SIGCHLD, 0)` create a real child
+  with a COW address space (`fork_linux_process`). `fork` returns the child pid to the
+  parent and 0 to the child, preserving the caller's user stack. Threads via
   `CLONE_VM|CLONE_THREAD` share the address space (musl's `CLONE_DETACHED` is accepted);
   glibc/musl `pthread_create` works. `clone(CLONE_VM|CLONE_VFORK)` is implemented as a
   COW fork with the caller-provided `child_stack` plus a parent wait until the child

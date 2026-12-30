@@ -491,10 +491,22 @@ pub fn run_linux_binary(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<u6
 
 /// [`run_linux_binary`] с явной идентичностью запускаемого процесса.
 pub fn run_linux_binary_as(
+    creds: Creds,
+    path: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<u64, RunError> {
+    run_linux_binary_with_fds(creds, path, argv, envp, FdTable::with_standard_streams())
+}
+
+/// Те же проверки пути и учётных данных для запуска с перенаправлением
+/// потоков. Таблица принадлежит процессу уже при публикации CompatState.
+pub(crate) fn run_linux_binary_with_fds(
     mut creds: Creds,
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    fds: FdTable,
 ) -> Result<u64, RunError> {
     // Разрешить путь один раз: узел нужен и для проверок не-root сессии, и для
     let resolved = resolve_exec_path(path);
@@ -516,7 +528,7 @@ pub fn run_linux_binary_as(
     if let Some(node) = node {
         creds = creds.exec_setid(node.mode(), node.owner());
     }
-    run_linux_binary_inner(creds, path, argv, envp)
+    run_linux_binary_inner(creds, path, argv, envp, fds)
 }
 
 fn run_linux_binary_inner(
@@ -524,6 +536,7 @@ fn run_linux_binary_inner(
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    fds: FdTable,
 ) -> Result<u64, RunError> {
     // ── 1. Гейт аргументов (R7.5) ────────────────────────────────────────────
     if !arg_gate(argv) {
@@ -575,7 +588,7 @@ fn run_linux_binary_inner(
         let kstack_top = setup_task_kernel_stack(pid).map_err(RunError::LoadFailed)?;
 
         let mut state = CompatState::new(
-            FdTable::with_standard_streams(),
+            fds,
             Arc::new(crate::sync::spinlock::Spinlock::new(VmRegionSet::new(
                 elf.initial_brk,
                 USER_MMAP_BASE,

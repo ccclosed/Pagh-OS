@@ -23,6 +23,24 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 
 ## `linux/` — Linux compat
 
+Для userspace-установщика добавлены `link`/`symlink`/`linkat`/`symlinkat`.
+`openat`, `mkdirat`, `unlinkat`, `readlinkat`, `newfstatat` принимают живой dirfd;
+одно-компонентный относительный путь обращается прямо к закреплённому узлу.
+Именно так установщик обходит каждый компонент с `O_NOFOLLOW`. Общие составные
+пути и следование по symlink пока используют сохранённый абсолютный путь, поэтому
+полная Linux-семантика таких обращений после rename каталога не заявляется.
+Проверки прав остаются в syscall-слое; `linkat` также проверяет владельца источника
+и принадлежность обоих узлов одной ФС. `fsync` работает с закреплённым узлом,
+`fstat` каталога отдаёт его реальные метаданные.
+Обычный `open` также сохраняет проверенный узел до выделения fd: повторного
+обхода после проверки `O_NOFOLLOW` и прав нет. Пустые пути дают `ENOENT`, кроме
+`newfstatat(AT_EMPTY_PATH)`, который описывает сам fd (или cwd для `AT_FDCWD`).
+
+`recvmsg` обслуживает AF_INET TCP/UDP для musl DNS: scatter по iovec,
+`MSG_DONTWAIT`, sender address с ограничением `msg_namelen` и `MSG_TRUNC` на
+коротком UDP-буфере. Ancillary data остаются только у AF_UNIX. Короткий UDP iovec
+потребляет целую датаграмму; предел очереди стека — 2048 байт на датаграмму.
+
 | Файл | Роль |
 |---|---|
 | `mod.rs` | Корень; `linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64)` — главный вход (бит 0 `REENTRY_ALLOWED` разрешает размаскировать IF: его передают оба входных стаба, boot-selftest передаёт 0; бит 1 `INT80_ENTRY` помечает вход через `int 0x80`, см. инвариант 2); `check_user_ptr` (диапазон + PRESENT/`USER_ACCESSIBLE` на каждой странице), `check_user_ptr_writable` (плюс право записи) и `check_user_ptr_bounds` (только диапазон, без PTE — для путей, копирующих `min(count, доступное)`); гейт набора `abi::SUPPORTED_SYSCALLS`; watchdog зависших syscall'ов |
@@ -34,7 +52,7 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `tty.rs` | Чистая модель управления терминалом (job control): foreground-pgid + `TOSTOP`, вердикт доступа (`SIGTTIN` на фоновое чтение, `SIGTTOU` на фоновую запись при `TOSTOP`), декодирование `int`-аргумента `TIOCSPGRP` (отрицательный → `EINVAL`) и `may_set_foreground` (живая группа / текущая / группа shell; иначе `EPERM`), константы `TIOCGPGRP` 0x540F / `TIOCSPGRP` 0x5410 и `TOSTOP`; `struct winsize` (`Winsize`, `encode/decode_winsize`, `surface_winsize`, `TIOCGWINSZ` 0x5413 / `TIOCSWINSZ` 0x5414, `winsize_changed`) — хост-тестируемая, свойство `tty_job`; состояние (на каждую сессию) — в `drivers/tty.rs` |
 | `cred.rs` | Чистая модель креденшелов: `Creds` (6 id + до 32 дополнительных групп, `GROUPS_CAP`), `Access`, POSIX `may` (owner/group/other; group-класс по `egid` **или любому** supplementary gid; root bypass r/w, execute требует x), `in_group`/`with_groups`/`setgroups` (root-only), `with_real_ids` для `access(2)`, переходы setuid/setgid/setreuid/setregid/setresuid/setresgid, `may_chmod`/`may_chown`, константы gid (tty/disk/wheel/video/input/net) (хост-тестируемая, свойство P56) |
 | `errno.rs` | Модель errno; ядро складывает `Err(e)` в rax как `-errno` (`-4095..=-1`) |
-| `io.rs` | Чистое планирование `read`/`lseek` |
+| `io.rs` | Чистое планирование `read`/`lseek`/`close_range` |
 | `io_sys.rs` | Эффектные обработчики файлового I/O (FdTable, консоль, VFS/ext2) |
 | `mem.rs` | Чистое планирование `brk`/`mmap`/`munmap`, `prot_to_flags` |
 | `mem_sys.rs` | Эффектные memory-syscall'ы: `handle_user_page_fault` (demand paging для anon mmap/brk), VmRegionSet + VMM/PMM |
@@ -42,10 +60,9 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `stat.rs` | Кодирование `struct stat` (`LinuxStat`) для `stat`/`fstat`/`newfstatat` |
 | `dirent.rs` | Чистая упаковка `linux_dirent64` для `getdents64` |
 | `epoll_sys.rs` | `clock_getres`, `eventfd2`, `epoll_create1/ctl/wait` |
-| `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, `fork` (nr 57 через `clone(SIGCHLD)` с COW), `vfork`, семейство futex. Для `fork`/`vfork` нужен кадр `syscall_entry` с сохранённым RSP. |
+| `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, `fork` (nr 57, тот же COW-путь без аргументов), семейство futex |
 | `unix_sock.rs` | AF_UNIX stream-сокеты: socket/connect/accept/bind/listen/socketpair; реестр слушателей по пути, байтовые очереди; `endpoint_wait_verdict` — пробуждение блокирующего ЧТЕНИЯ (`EBADF`/EOF), `endpoint_write_verdict` — блокирующей ЗАПИСИ (закрытый пишущий fd → `EBADF`); `sys_shutdown` (nr 48) — полузакрытие направления |
 | `inet_sock.rs` | AF_INET TCP/UDP поверх собственного стека (`net::`) — curl, glibc resolver/DNS; `tcp_apply_shutdown` — `shutdown(SHUT_WR)` шлёт FIN, оставляя сокет принимающим; `bind`/`listen` с порт-гейтом (`< 1024` — только root, `EACCES`) и raw-гейтом `SOCK_RAW` (`EPERM`); резервирование порта в таблице стека (`EADDRINUSE`) |
-| `inet_loopback.rs` | Локальные TCP-соединения на `127.0.0.1`: очередь `accept`, два однонаправленных канала и проверка готовности. Порт занят до закрытия последней копии fd. Этот путь работает и без сетевой карты. |
 | `sock_shutdown.rs` | Чистая политика `shutdown(2)` (nr 48): порядок отказов (`EBADF` → `ENOTSOCK` → `EINVAL` → `ENOTCONN`) и что значит каждый флаг направления для read/write/poll (хост-тестируемая, свойство `p60`) |
 | `rtc.rs` | Чтение CMOS RTC (порты 0x70/0x71) |
 | `timeconv.rs` | Чистый BCD-декод и civil-date → Unix-seconds (хост-тестируемый) |
@@ -60,12 +77,27 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 
 `utimensat` (280) и `futimesat` (261) обновляют времена по абсолютному или
 cwd-относительному пути либо по открытому fd. `utimensat` понимает `UTIME_NOW`,
-`UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW` и `AT_EMPTY_PATH`. Относительный путь с
-явным dirfd пока возвращает `EOPNOTSUPP`: текущий VFS начинает обход от корня.
+`UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW` и `AT_EMPTY_PATH`. Для относительного пути с
+явным dirfd сверяется идентичность каталога по сохранённому пути.
 `tkill` (200) проверяет права на конкретный tid и ставит сигнал в очередь;
 musl `raise()` получит его после восстановления маски.
 
+Для сокетов `fstat` возвращает `S_IFSOCK` в 144-байтном `struct stat`,
+`statx(AT_EMPTY_PATH)` — в 256-байтном `struct statx`. Проба `ppkg-userspace`
+проверяет оба смещения режима и границу выходного буфера `fstat` на UDP-сокете.
+
+`recvmsg` поддерживает UDP, TCP и AF_UNIX. Для UDP адрес и `MSG_TRUNC`
+относятся к одной снятой датаграмме. На сокете AF_INET6 IPv4-адрес
+отправителя возвращается как IPv4-mapped IPv6, в том числе для DNS musl.
+
 ## Ключевые символы
+
+`close_range(2)` (436) закрывает включительный диапазон fd, пропуская дырки;
+`last = UINT_MAX` ограничивается размером fd-таблицы. `CLOSE_RANGE_CLOEXEC` (4)
+выставляет `FD_CLOEXEC`, `CLOSE_RANGE_UNSHARE` (2) отделяет таблицу,
+разделяемую после `CLONE_FILES`, до изменения любого дескриптора. Неизвестные флаги и `first > last` дают `EINVAL` до изменений.
+Закрытие использует `sys_close` с его TCP/VT/uevent-эффектами вне compat-лока.
+Проверки: host-свойство `close_range`, boot-проверка `LXSELFTEST close_range`.
 
 - `cpu`: `enable_sse()`, `halt_loop() -> !`, `enable/disable_interrupts()`, `without_interrupts(f)`.
 - `gdt`: `init()`, `Selectors::{kernel_code, kernel_data, user_code, user_data}`, `set_kernel_stack(rsp0)`, `IST_DOUBLE_FAULT=1`, `IST_PAGE_FAULT=2`.
@@ -91,25 +123,26 @@ musl `raise()` получит его после восстановления м�
   приходит от пользователя (до `COUNT_MAX` = 2 ГиБ), куча ядра фиксирована, а
   неудачная аллокация в `no_std` паникует — `panic = "abort"` останавливает
   машину. Отказ — `ENOMEM`, как нехватка памяти в Linux.
-- Остаток, названный явно: `signalfd`-чтение и `getdents64` сохраняют старую
-  проверку (первый — вне общего пути, второй исполняется под `COMPAT_STATES`, где
-  `handle_user_page_fault` отказывает по реентерабельности).
+- `recvfrom(2)` ограничивает `count` до выделения памяти, подпирает ленивый output
+  и проверяет writable до чтения сокета, затем повторно проверяет перед копией.
+  `sockaddr`/`addrlen` проверяются отдельно; `addr == NULL` игнорирует `addrlen`.
+  Для UDP `FIONREAD` сообщает размер **первой** датаграммы без снятия с очереди,
+  а `poll` отличает пустую очередь от нулевой датаграммы. Это контракт glibc DNS,
+  чей 64-КиБ receive-буфер может оставаться полностью ленивым до сисколла.
+- `getdents64` собирает ограниченный пакет целых записей (до 64 КиБ) под реестром,
+  затем публикует его через `publish_read` вне лока и только после успеха двигает
+  курсор каталога. Ленивый буфер `readdir` не даёт ложный `EFAULT`; неудачная запись
+  не пропускает имя. `signalfd` остаётся отдельным путём, не общим `publish_read`.
 - `pat`: `init()` — PAT-детект и WC-записи `IA32_PAT`; `memory::pat::{wc_supported, wc_pte_flags, fallback_pte_flags}`.
 
+### Трёхаргументные x86-64 *at-вызовы
+
+`fchmodat(268)` и `faccessat(269)` получают только `dirfd/path/mode`: значение
+`r10` не является flags и может содержать мусор libc. `faccessat2(439)` имеет
+четвёртый аргумент и валидирует его отдельно. Маршрутизация и независимый ABI-список
+проверяются host-свойствами и in-QEMU syscall-регрессией установщика.
+
 ## Как работает
-
-### Общие страницы файлов и уведомления
-
-Для `MAP_SHARED` обычного файла на ext2 `mem_sys.rs` получает у VFS ссылку
-на страницу до установки PTE. Обращения к диску идут вне блокировок таблицы
-fd и карты памяти. Связь с файлом сохраняется в отображении после `close`:
-`msync` может записать изменения и после закрытия исходного дескриптора.
-Блокировки диапазонов `fcntl` имеют отдельное время жизни (см. ниже).
-
-`inotify_init[1]` создаёт fd с очередью `vfs::notify`. `inotify_add_watch`
-привязывает наблюдение к inode. `poll` и `select` показывают готовность,
-когда очередь содержит события. Поддерживаемые события и пределы описаны
-в [VFS](../vfs/README.md).
 
 ### Блокировки диапазонов файлов
 

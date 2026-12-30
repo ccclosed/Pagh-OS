@@ -88,7 +88,7 @@ def make_esp(stage: Path, image: Path) -> None:
         out.truncate(128 * 1024 * 1024)
     subprocess.run(["mformat", "-i", image, "-F", "::"], check=True, timeout=30)
     subprocess.run(["mcopy", "-i", image, "-s", stage / "EFI", stage / "limine.conf",
-                    stage / "pagh.elf", "::"], check=True, timeout=60)
+                    stage / "pagh.elf", stage / "ppkg", "::"], check=True, timeout=60)
 
 
 def debugfs(image: Path, command: str, *, write=False) -> str:
@@ -103,7 +103,11 @@ def debugfs(image: Path, command: str, *, write=False) -> str:
 
 
 def install(image: Path, assets: Path) -> None:
-    for directory in ("/lib", "/usr/bin", "/usr/lib"):
+    # Первая загрузка уже создала /usr/bin для модуля ppkg. Проверить,
+    # что он действительно установлен, прежде чем добавлять CLI в этот каталог.
+    if "Type: regular" not in debugfs(image, "stat /usr/bin/ppkg"):
+        raise Failure("first boot did not provision /usr/bin/ppkg")
+    for directory in ("/lib", "/usr/lib"):
         debugfs(image, f"mkdir {directory}", write=True)
     for name, _, _, member, target, digest in RUNTIME:
         # В APK несколько gzip-потоков. Извлекаем нужный файл в stdout.

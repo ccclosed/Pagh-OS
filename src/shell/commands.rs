@@ -1207,10 +1207,12 @@ pub(super) fn cmd_selftest(_ctx: &mut ShellCtx, args: &[&str]) {
         // Вердикт идемпотентности в ОДНОЙ строке: поздний проход не должен
         let (n0, f0, s0, d0) = results[0];
         let (nl, fl, sl, dl) = *results.last().expect("at least one pass");
-        // Расхождение = любой проход сообщает больше падений или пропусков, чем
+        // Первый проход не задаёт допустимую утечку/число падений для остальных:
+        // каждый обязан вернуть все кадры и пройти без failed checks. Иначе
+        // постоянная утечка (или «прогрев» первого прохода) выглядела бы зелёной.
         let diverged = results
             .iter()
-            .any(|(n, f, sk, d)| *n != n0 || *f > f0 || *sk > s0 || *d > d0);
+            .any(|(n, f, sk, d)| *n != n0 || *f != 0 || *sk != s0 || *d != 0);
         crate::kprintln!(
             "SELFTEST IDEMPOTENCY: passes={} first={} routines/{} failed/{} skipped/{} frames last={} routines/{} failed/{} skipped/{} frames diverged={}",
             passes,
@@ -1794,7 +1796,14 @@ pub(super) fn cmd_pythonc(ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// `pkg <host> <path> [port]`: скачать `.deb` по HTTP и установить его файлы на
-pub(super) fn cmd_pkg(_ctx: &mut ShellCtx, args: &[&str]) {
+pub(super) fn cmd_pkg(_ctx: &mut ShellCtx, _args: &[&str]) {
+    shell_println(
+        "pkg: direct unsigned package installation has been retired; use ppkg install <name>",
+    );
+}
+
+#[cfg(feature = "kernel_pkg_reference")]
+fn cmd_pkg_reference(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.len() < 2 {
         shell_println("usage: pkg <host> <path> [port]");
         shell_println("  downloads a .deb over HTTP and installs it under /mnt");
@@ -1914,7 +1923,7 @@ pub(super) fn cmd_warn(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Дождаться foreground-задания, превращая ^C/^Z в SIGINT/SIGTSTP.
-fn foreground_wait(pid: u64, pgid: u64, command: &str) {
+fn foreground_wait(pid: u64, pgid: u64, members: &[u64]) {
     use crate::arch::x86_64::linux::signal::send_signal_to_pgid_all;
     use crate::arch::x86_64::linux::signal_frame::{SIGINT, SIGTSTP};
 
@@ -1927,12 +1936,17 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
     // Задание владеет терминалом, пока выполняется (также ставится `lxrun`
     crate::drivers::tty::set_foreground_pgid_for(session, pgid);
     let mut parked = false;
-    while crate::task::compat::compat_exists(pid) && !parked {
+    // Лидер часто выходит первым (например, printf | bash). Ждём каждую
+    // запущенную стадию, но не её произвольных фоновых потомков.
+    while !parked
+        && members
+            .iter()
+            .copied()
+            .any(crate::task::compat::compat_exists)
+    {
         // Клавиатура, которую держит клиент окна, адресована ОКНУ, а не этой
         let foreign_keys = crate::drivers::vtinput::client_active()
             && session == crate::drivers::session_route::BOOT_SESSION;
-        // В raw-режиме управляющие байты читает foreground-приложение.
-        // Повторная отправка сигнала из shell прерывает обработку того же нажатия.
         if foreign_keys || crate::task::compat::compat_is_raw(pid) {
             let _ = crate::shell::keys::take_ctrl_c_latch();
             let _ = crate::shell::keys::take_ctrl_z_latch();
@@ -1950,7 +1964,7 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
                 Ok(()) => {
                     shell_println("^Z");
                     // `^Z` мог быть набран уже после того, как сигнал от
-                    crate::shell::jobs::record(pid, pgid, String::from(command), true);
+                    crate::shell::jobs::set_stopped(pid, true);
                     parked = true;
                 }
                 Err(_) => shell_println("^Z: no live foreground job"),
@@ -1975,6 +1989,14 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
     if !parked {
         // Задание вышло: забыть его. Припаркованное задание остаётся в таблице
         crate::shell::jobs::remove(pid);
+        // CompatState::new публикует статус процессов kernel-shell под ppid 1.
+        for &member in members {
+            if let Some((_, code)) = crate::task::compat::reap_child(1, member as i64) {
+                if members.len() > 1 {
+                    crate::info!("[pipeline] pid={} exit={}", member, code);
+                }
+            }
+        }
     }
     // Вернуть терминал shell. Остановленное задание возобновляет `fg`,
     crate::drivers::tty::restore_shell_foreground_for(session);
@@ -2002,7 +2024,7 @@ pub(super) fn cmd_jobs(_ctx: &mut ShellCtx, _args: &[&str]) {
 /// `bg`: возобновить самое свежее остановленное задание в фоне.
 pub(super) fn cmd_bg(_ctx: &mut ShellCtx, _args: &[&str]) {
     // Таблица заданий и терминал — текущей консольной сессии.
-    let Some((pid, pgid, command)) = crate::shell::jobs::last() else {
+    let Some((pid, pgid, command, _)) = crate::shell::jobs::last() else {
         shell_println("bg: no jobs");
         return;
     };
@@ -2017,7 +2039,7 @@ pub(super) fn cmd_bg(_ctx: &mut ShellCtx, _args: &[&str]) {
 
 /// `fg`: возобновить самое свежее остановленное задание и дождаться его.
 pub(super) fn cmd_fg(_ctx: &mut ShellCtx, _args: &[&str]) {
-    let Some((pid, pgid, command)) = crate::shell::jobs::last() else {
+    let Some((pid, pgid, command, members)) = crate::shell::jobs::last() else {
         shell_println("fg: no jobs");
         return;
     };
@@ -2030,7 +2052,7 @@ pub(super) fn cmd_fg(_ctx: &mut ShellCtx, _args: &[&str]) {
     );
     crate::shell::jobs::set_stopped(pid, false);
     shell_println(&format!("fg: [{}] {}", pid, command));
-    foreground_wait(pid, pgid, &command);
+    foreground_wait(pid, pgid, &members);
 }
 
 /// Окружение, с которым `lxrun` запускает Linux-программу.
@@ -2136,6 +2158,89 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
     run_lxrun_with_env(&path, args, &env);
 }
 
+/// Все стадии — внешние ELF, даже если одноимённая встроенная команда
+/// печатает прямо на консоль. Сначала разрешаем имена всей цепочки.
+pub(super) fn run_pipeline(stages: &super::pipeline::Pipeline) {
+    use crate::task::fd::{FdTable, PipeEndpoint};
+    use crate::task::{compat, process, scheduler};
+
+    let mut programs = Vec::with_capacity(stages.len());
+    let mut names = Vec::new();
+    for words in stages {
+        let args: Vec<_> = words.iter().map(String::as_str).collect();
+        let (env, argv) = match args.strip_prefix(&["lxrun"]) {
+            Some(rest) => super::lxpath::launch_env(&lxrun_env(), rest),
+            None => (lxrun_env().to_vec(), args.as_slice()),
+        };
+        let Some(&name) = argv.first() else {
+            shell_println("pipeline: lxrun needs a program");
+            return;
+        };
+        let path = if super::lxpath::is_bare_name(name) {
+            let dirs = super::lxpath::search_dirs(env_path(&env));
+            let Some(path) = find_path_program(name, &dirs) else {
+                shell_println(&format!(
+                    "pipeline: {}: external program not found in PATH",
+                    name
+                ));
+                return;
+            };
+            path
+        } else {
+            resolve_arg(name)
+        };
+        names.push(name);
+        let argv: Vec<_> = argv.iter().map(|s| s.as_bytes()).collect();
+        programs.push((path, argv, env));
+    }
+
+    let session = crate::drivers::session::current();
+    let creds = crate::shell::identity::current();
+    crate::drivers::vt::ensure();
+    let mut members = Vec::with_capacity(programs.len());
+    // Один CPU. До первого тика каждый процесс должен получить свою таблицу,
+    // сессию и общий pgid. Ошибка загрузки отменяет ещё не запущенные задачи.
+    let result = crate::arch::cpu::without_interrupts(|| {
+        let mut input = None;
+        for (i, (path, argv, env)) in programs.iter().enumerate() {
+            let (next, output) = if i + 1 < programs.len() {
+                let (r, w) = PipeEndpoint::pair(false);
+                (Some(r), Some(w))
+            } else {
+                (None, None)
+            };
+            let fds = FdTable::with_pipes(input, output);
+            let pid = match process::run_linux_binary_with_fds(creds, path, argv, env, fds) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    for &pid in &members {
+                        crate::drivers::session::unbind(pid);
+                        scheduler::request_exit(pid);
+                    }
+                    return Err((path, e));
+                }
+            };
+            input = next;
+            members.push(pid);
+            crate::drivers::session::bind(pid, session);
+            compat::set_pgid(pid, members[0]);
+            compat::mark_tty_job(pid);
+        }
+        let leader = members[0];
+        crate::drivers::tty::set_foreground_pgid_for(session, leader);
+        crate::drivers::ps2_kbd::set_fg_pid(session, leader);
+        crate::drivers::vt::cursor_from_console();
+        Ok(leader)
+    });
+    match result {
+        Ok(leader) => {
+            super::jobs::record(leader, leader, names.join(" | "), members.clone());
+            foreground_wait(leader, leader, &members);
+        }
+        Err((path, e)) => shell_println(&format!("pipeline: {}: {:?}", path, e)),
+    }
+}
+
 /// Общий запуск Linux-программы для `lxrun` и shell-fallback'а диспетчера.
 pub(super) fn run_lxrun(path: &str, args: &[&str]) {
     run_lxrun_with_env(path, args, &lxrun_env());
@@ -2176,8 +2281,8 @@ fn run_lxrun_with_env(path: &str, args: &[&str], env: &[&[u8]]) {
             // Ожидание foreground: процесс теперь владеет клавиатурой (его stdin
             let command = args.first().copied().unwrap_or("?").into();
             let child_pgid = crate::task::compat::pgid_of(pid).unwrap_or(pid);
-            crate::shell::jobs::record(pid, child_pgid, command, false);
-            foreground_wait(pid, child_pgid, args.first().copied().unwrap_or("?"));
+            crate::shell::jobs::record(pid, child_pgid, command, alloc::vec![pid]);
+            foreground_wait(pid, child_pgid, &[pid]);
         }
         Err(e) => {
             crate::drivers::ps2_kbd::set_fg_pid(session, 0);
@@ -2197,6 +2302,28 @@ fn run_lxrun_with_env(path: &str, args: &[&str], env: &[&[u8]]) {
 
 /// `ppkg <subcommand> ...`: пакетный менеджер по именам.
 pub(super) fn cmd_apt(_ctx: &mut ShellCtx, args: &[&str]) {
+    if !cfg!(feature = "network_packages")
+        && args
+            .first()
+            .is_some_and(|cmd| matches!(*cmd, "update" | "install"))
+    {
+        shell_println("ppkg: network package installation is disabled in this build");
+        return;
+    }
+    const PROGRAM: &str = "/mnt/usr/bin/ppkg";
+    if !is_linux_elf(PROGRAM) {
+        shell_println("ppkg: userspace executable missing: /mnt/usr/bin/ppkg");
+        shell_println("build with python3 tools/build-ppkg.py and include it in the system image");
+        return;
+    }
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(PROGRAM);
+    argv.extend_from_slice(args);
+    run_lxrun(PROGRAM, &argv);
+}
+
+#[cfg(feature = "kernel_pkg_reference")]
+fn cmd_apt_reference(_ctx: &mut ShellCtx, args: &[&str]) {
     if args.is_empty() {
         apt_usage();
         return;
@@ -2215,6 +2342,7 @@ pub(super) fn cmd_apt(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Напечатать сводку usage `ppkg`.
+#[cfg(feature = "kernel_pkg_reference")]
 fn apt_usage() {
     shell_println("usage: ppkg <command> [args]");
     shell_println("  update                  download & parse the package index");
@@ -2241,6 +2369,7 @@ fn apt_usage() {
 }
 
 /// `ppkg update`: обновить in-RAM индекс пакетов.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_update() {
     let cfg = crate::pkg::apt::config();
     if cfg.tls {
@@ -2274,6 +2403,7 @@ fn cmd_apt_update() {
 }
 
 /// Parse the `ppkg install` progress flags.
+#[cfg(feature = "kernel_pkg_reference")]
 fn parse_install_args<'a>(
     args: &'a [&'a str],
 ) -> Option<(super::ppkg_progress::ProgressMode, Vec<&'a str>)> {
@@ -2308,6 +2438,7 @@ fn parse_install_args<'a>(
 }
 
 /// `ppkg install [--quiet] [--progress=ansi|cr|plain] <name> [name2 …]`: разрешить
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_install(args: &[&str]) {
     let Some((mode, names)) = parse_install_args(args) else {
         shell_println(
@@ -2352,6 +2483,7 @@ fn cmd_apt_install(args: &[&str]) {
 }
 
 /// `ppkg show <name>`: напечатать метаданные пакета из индекса.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_show(args: &[&str]) {
     if args.is_empty() {
         shell_println("usage: ppkg show <name>");
@@ -2383,6 +2515,7 @@ fn cmd_apt_show(args: &[&str]) {
 }
 
 /// `ppkg list [substr]`: перечислить (подходящие) имена доступных пакетов с ограничением.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_list(args: &[&str]) {
     let filter = args.first().copied();
     if !crate::pkg::apt::has_index() {
@@ -2408,6 +2541,7 @@ fn cmd_apt_list(args: &[&str]) {
 }
 
 /// `ppkg setmirror <host> [basepath]`: сменить активное зеркало.
+#[cfg(feature = "kernel_pkg_reference")]
 fn cmd_apt_setmirror(args: &[&str]) {
     if args.is_empty() {
         shell_println("usage: ppkg setmirror <host> [basepath]");

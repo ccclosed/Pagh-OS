@@ -44,6 +44,63 @@ fn long_target(len: usize) -> String {
 // ─────────────────────────── the parser's view ───────────────────────────
 
 #[test]
+fn archive_root_directory_is_inert_and_preserves_stream_member_indices() {
+    for root in [".", "./", "/", ".//./."] {
+        let bytes = write_tar_members(
+            &[
+                TarMember::Directory { path: root },
+                TarMember::File {
+                    path: "usr/bin/probe",
+                    content: b"x",
+                },
+            ],
+            TarFormat::UstarPrefix,
+        );
+        let entries = read_tar(&bytes).unwrap();
+        let plan = plan_install(&entries);
+        assert_eq!(plan.skipped_unsafe, 0, "{root}");
+        assert_eq!(plan.skipped_other, 1);
+        assert_eq!(plan.ops.len(), 1);
+        let metadata: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| crate::tar::TarMeta {
+                index,
+                path: effective_path(entry),
+                kind: entry.kind,
+                mode: entry.mode,
+                size: entry.content.len() as u64,
+                link_target: entry.link_target.into(),
+            })
+            .collect();
+        let plan = crate::install::plan_install_meta(&metadata);
+        assert_eq!(plan.skipped_unsafe, 0);
+        assert!(matches!(
+            &plan.ops[..],
+            [crate::install::MetaOp::File { member: 1, .. }]
+        ));
+    }
+}
+
+#[test]
+fn root_files_and_parent_directory_entries_remain_unsafe() {
+    for member in [
+        TarMember::File {
+            path: "./",
+            content: b"x",
+        },
+        TarMember::Directory { path: "../" },
+        TarMember::Directory { path: "./../" },
+    ] {
+        let bytes = write_tar_members(&[member], TarFormat::UstarPrefix);
+        let entries = read_tar(&bytes).unwrap();
+        let plan = plan_install(&entries);
+        assert_eq!(plan.skipped_unsafe, 1);
+        assert!(plan.ops.is_empty());
+    }
+}
+
+#[test]
 fn symlink_and_hardlink_are_distinct_kinds() {
     let members = [
         TarMember::File {

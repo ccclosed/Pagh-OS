@@ -637,7 +637,10 @@ pub fn kernel_thread_spawn_named(entry: fn(), name: &'static str) -> u64 {
         let tcb = Tcb {
             pid,
             kernel_rsp: rsp,
-            cr3: vmm::current_pml4_phys(),
+            // Ядерный поток не привязан к пользовательскому адресному
+            // пространству: даже если spawn вызван под временным CR3
+            // (`with_user_space`), Tcb.cr3 должен быть PML4 ядра.
+            cr3: vmm::kernel_pml4_phys(),
         };
         spawn(tcb);
         pid

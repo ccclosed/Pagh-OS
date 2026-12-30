@@ -702,12 +702,12 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
         check_user_ptr_writable(oldact, 32)?;
     }
     let next = if act != 0 {
-        check_user_ptr(act, 32)?;
-        let mut b = [0u8; 32];
-        // SAFETY: диапазон проверен выше.
-        unsafe {
-            core::ptr::copy_nonoverlapping(act as *const u8, b.as_mut_ptr(), 32);
-        }
+        let b = crate::arch::cpu::without_interrupts(|| -> Result<_, Errno> {
+            check_user_ptr(act, 32)?;
+            // SAFETY: проверка и чтение всех 32 байт неразрывны относительно
+            // munmap из соседнего потока, адрес может быть невыровнен.
+            Ok(unsafe { core::ptr::read_unaligned(act as *const [u8; 32]) })
+        })?;
         let handler = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let flags = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let restorer = u64::from_le_bytes(b[16..24].try_into().unwrap());
@@ -748,7 +748,7 @@ pub fn sys_rt_sigaction(sig: u64, act: u64, oldact: u64, sigsetsize: u64) -> Res
         b[8..16].copy_from_slice(&cur.flags.to_le_bytes());
         b[16..24].copy_from_slice(&cur.restorer.to_le_bytes());
         b[24..32].copy_from_slice(&cur.mask.to_le_bytes());
-        super::io_sys::copy_out_checked(oldact, &b)?;
+        crate::arch::cpu::without_interrupts(|| super::io_sys::copy_out_checked(oldact, &b))?;
     }
     Ok(0)
 }

@@ -100,6 +100,11 @@ pub trait VfsNode: Send + Sync {
     }
     fn name(&self) -> &str;
     fn is_directory(&self) -> bool;
+    /// Identity of the owning filesystem instance for hard-link boundaries.
+    /// Zero means this node does not support cross-node hard links.
+    fn fs_identity(&self) -> u64 {
+        0
+    }
     /// Является ли файловая система этого узла read-only.
     fn is_read_only(&self) -> bool {
         false
@@ -499,6 +504,9 @@ impl VfsNode for MountNode {
     fn watch_key(&self) -> Option<notify::Key> {
         self.inner.watch_key()
     }
+    fn fs_identity(&self) -> u64 {
+        self.inner.fs_identity()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -708,6 +716,27 @@ pub fn mount_snapshot() -> Vec<MountInfo> {
     let mut out = MOUNTS.lock().clone().unwrap_or_default();
     out.sort_by(|a, b| a.point.cmp(&b.point));
     out
+}
+
+/// Идентификатор из mountinfo в пределах одного снимка. Учитываем границы
+/// компонентов: `/tmpfile` не принадлежит точке `/tmp`.
+pub(crate) fn mount_id_for_path(mounts: &[MountInfo], path: &str) -> u64 {
+    if path.starts_with("/memfd:") {
+        return 0;
+    }
+    mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let point = entry.point.as_str();
+            point == "/"
+                || path == point
+                || path
+                    .strip_prefix(point)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|(_, entry)| entry.point.len())
+        .map_or(0, |(index, _)| index as u64 + 1)
 }
 
 pub fn init() {

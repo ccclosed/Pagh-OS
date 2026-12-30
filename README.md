@@ -26,9 +26,15 @@
 - **Терминал** принимает UTF-8 при вставке в shell и выводит текст в VT. Широкие символы
   занимают две клетки. Составные графемы пока не поддерживаются.
 - **Сеть:** TCP/IP поверх e1000 или USB-RNDIS: DHCP/ARP/TCP/UDP, `/proc/net/dev`, `SIOCGIF*`.
-- **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`.
+- **Процессы:** вытесняющий планировщик ~1 кГц, ring-3 процессы, `SYSCALL`/`int 0x80`,
+  `clone` и прямой `fork(2)` с copy-on-write.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
-  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs.
+  с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs,
+  `close_range(2)` с `CLOEXEC`/`UNSHARE` (разделение таблицы при `CLONE_FILES`).
+- **Пакетный менеджер в userspace:** `ppkg`, HTTP/TLS, OpenPGP, парсеры и
+  декомпрессоры выполняются в ring 3; обычная сборка ядра их не включает.
+  Конфигурация и проверенный индекс сохраняются между запусками. См.
+  [`docs/ppkg-userspace.md`](docs/ppkg-userspace.md).
 - **Гибридный IPC:** схемы как capability (`NAME:NUMBER` через namespace), SQE/CQE,
   zero-copy `capture_user` страниц клиента в сервера, пиннинг с отложенным освобождением,
   fmap с разделением кадров.
@@ -98,9 +104,14 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 
 ## Ограничения сборки
 
-В Pagh под QEMU работает TUI OpenCode 2.6.6 (Linux x64 baseline musl).
-[Гостевой тест](docs/opencode-native.md) проверяет `Ctrl+P`, щелчок по `Switch model`,
-ввод, возврат в оболочку и восстановление сессии из SQLite после перезапуска QEMU.
+Нативный OpenCode остаётся на этапе bring-up. В QEMU/KVM проверены сетевая
+установка **2.7.0** командой `curl -fsSL https://opencode.ai/v2/install | bash`
+и `--version`/`--help` после повторной загрузки того же диска (4 ГиБ RAM,
+подготовленный Debian-userland). Установщик не настроил PATH.
+Отдельно на **2.6.6** проверены TUI, мышь и восстановление сессии SQLite после
+перезагрузки. Запрос к внешней модели в эти тесты не входит.
+Лимит ELF остаётся 320 МиБ. Причины исправлений, регрессии, serial-доказательства
+и ограничения — [`docs/opencode-native.md`](docs/opencode-native.md).
 
 Обязательны и сохраняются по всей кодовой базе:
 

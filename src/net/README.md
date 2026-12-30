@@ -1,5 +1,11 @@
 # `src/net/` — собственный TCP/IP-стек
 
+В обычном ядре остаются сетевые пакеты и TCP/UDP-сокеты. HTTP/TLS, DNS-клиент
+reference-конвейера, X.509, CA-бандл и криптографические верификаторы компилируются
+в ядро только с `kernel_pkg_reference`. Обычный `ppkg` использует musl resolver и
+userspace-сокеты; `crates/pagh-http` подключает чистые HTTP/X.509/TLS-алгоритмы и
+тот же CA-бандл через `#[path]`. Описание kernel-fetch ниже относится к reference.
+
 Полностью своя реализация (без сетевых крейтов): IPv4/IPv6, ARP/NDP, ICMP/ICMPv6, DHCP,
 TCP с window scaling/SACK/Reno, UDP, DNS, HTTP(S). Канал — `e1000` или USB-RNDIS
 (`link.rs`), стек не знает, какой драйвер его обслуживает. Всё изменяемое — в одном
@@ -51,13 +57,12 @@ net-поток или bounded locked-step помпы); из IRQ-контекст
 - TCP: `tcp_connect / tcp_connect_buffered / tcp_established / tcp_send_chunk / tcp_recv_chunk /
   tcp_rx_at_eof / tcp_close`.
 - UDP: `udp_open / udp_sendto / udp_recvfrom / udp_remove`; эфемерные порты 49152..=65535.
-  `udp_next_len` возвращает размер первой датаграммы без извлечения: `Some(0)`
-  означает пустую датаграмму, `None` — пустую очередь. `udp_recvfrom` отдаёт
-  целую датаграмму с адресом источника, поэтому Linux-слой знает исходную
-  длину даже при усечении до размера буфера пользователя (`MSG_TRUNC`).
-- `tcp_status` даёт снимок состояния соединения для `poll`/`epoll`,
-  `tcp_peek_chunk` читает без снятия байтов с очереди (`MSG_PEEK`). Локальные
-  соединения на `127.0.0.1` обслуживает [Linux-слой](../arch/README.md).
+  `udp_next_len` подсматривает длину первой датаграммы, не снимая её (включая
+  `Some(0)` для пустого пакета); compat-слой использует его для `FIONREAD`/`poll`.
+  `udp_recvfrom` отдаёт целую датаграмму с адресом источника. При усечении
+  `recvmsg` может вернуть полную длину по входному флагу `MSG_TRUNC`.
+  Последний `InetUdp::drop` закрывает handle, поэтому DNS-запросы не оставляют
+  эфемерные сокеты после close/dup/выхода потока.
 - `resolve(hostname) -> Option<IpAddr>` — литералы сразу; затем **A первым, AAAA фоллбэк**
   (slirp отвечает AAAA, но не роутит v6 — регрессионный фикс); ретрансмит 100 мс, дедлайн ~700 мс.
 - `ping(addr) -> Option<u64>`, `nc_echo(remote, payload)`, `udp_echo_enable(port)`,

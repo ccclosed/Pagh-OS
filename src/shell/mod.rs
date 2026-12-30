@@ -21,9 +21,11 @@ pub(crate) mod lxpath;
 pub(crate) mod nano;
 pub(crate) mod nano_config;
 pub(crate) mod path;
+mod pipeline;
 pub(crate) mod shadow;
 // Pure `ppkg install` progress model/renderers (host-tested in
 pub(crate) mod ppkg_progress;
+#[cfg(feature = "kernel_pkg_reference")]
 mod progress;
 pub(crate) mod registry;
 pub(crate) mod render;
@@ -116,6 +118,22 @@ fn list_candidates(
 
 /// Выполнить строку команды через диспетчеризацию по реестру команд.
 fn execute_command(cmd: &str) {
+    if cmd.contains('|') {
+        match pipeline::parse(cmd) {
+            Err(e) => render::error_line(&format!("pipeline: {}", e)),
+            Ok(commands) => {
+                for stages in commands {
+                    if stages.len() == 1 {
+                        let parts: Vec<_> = stages[0].iter().map(String::as_str).collect();
+                        execute_words(&parts);
+                    } else {
+                        commands::run_pipeline(&stages);
+                    }
+                }
+            }
+        }
+        return;
+    }
     // Минимальная цепочка `&&`: выполнять части последовательно, останавливаясь
     if cmd.contains("&&") {
         for part in cmd.split("&&") {
@@ -126,6 +144,10 @@ fn execute_command(cmd: &str) {
         return;
     }
     let parts: Vec<&str> = cmd.trim().split_whitespace().collect();
+    execute_words(&parts);
+}
+
+fn execute_words(parts: &[&str]) {
     if parts.is_empty() {
         return;
     }
@@ -142,7 +164,7 @@ fn execute_command(cmd: &str) {
             session, name
         ));
     }
-    dispatch_command(name, args, &parts);
+    dispatch_command(name, args, parts);
     if window {
         crate::drivers::serial::diag_line(&format!(
             "[DIAG] window session={} done={}",

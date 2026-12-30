@@ -138,6 +138,8 @@ pub mod identity_db;
 // компилирует ядро; проба VFS живёт в `shell/commands.rs`.
 #[path = "../../src/shell/lxpath.rs"]
 pub mod lxpath;
+#[path = "../../src/shell/pipeline.rs"]
+pub mod pipeline;
 
 // `getopt` — чистый POSIX/GNU-парсер опций: группировка `-la`, `--`, длинные
 // опции, опция с аргументом (`-n5`/`-n 5`), честная ошибка на неизвестную
@@ -674,6 +676,8 @@ mod properties {
     mod chain_der;
     mod madvise;
     mod record_locks;
+    // close_range: включительные границы, UINT_MAX и Linux-флаги.
+    mod close_range;
     mod p01;
     mod p02;
     mod p03;
@@ -847,6 +851,7 @@ mod properties {
     // `dir/name`, отсутствие поиска для путей со `/`, и префиксный ELF-тест,
     // которым поиск отбирает кандидата (сверен с `classify_elf`).
     mod lxpath_paths;
+    mod pipeline;
     // POSIX/GNU getopt: эквивалентность кластера и отдельных флагов, `--`,
     // длинные опции, аргументы опций, неизвестные опции и отсутствие паники на
     // произвольных строках.

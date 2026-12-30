@@ -894,12 +894,12 @@ pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
     }
 }
 
-/// `recvmsg` (47): AF_UNIX stream с `SCM_RIGHTS` либо одна UDP-датаграмма
-/// с адресом отправителя и признаком усечения.
+/// `recvmsg` (47): AF_UNIX с `SCM_RIGHTS`, TCP или одна UDP-датаграмма.
 pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     enum Receiver {
         Unix(Arc<PipeEndpoint>),
         Udp(Arc<super::inet_sock::InetUdp>),
+        Tcp,
     }
     if flags & !(RECVMSG_FLAGS | cmsg::MSG_TRUNC as u64) != 0 {
         return Err(Errno::EINVAL);
@@ -916,6 +916,7 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
         None => Err(Errno::EBADF),
         Some(OpenObject::Socket { rx, .. }) => Ok(Receiver::Unix(Arc::clone(rx))),
         Some(OpenObject::InetUdp(sock)) => Ok(Receiver::Udp(Arc::clone(sock))),
+        Some(OpenObject::InetTcp(_)) => Ok(Receiver::Tcp),
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
             Err(Errno::ENOTCONN)
         }
@@ -950,7 +951,22 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                 n
             } as u64);
         }
-        Receiver::Unix(_) if flags & !RECVMSG_FLAGS != 0 => return Err(Errno::EINVAL),
+        Receiver::Unix(_) | Receiver::Tcp if flags & !RECVMSG_FLAGS != 0 => {
+            return Err(Errno::EINVAL)
+        }
+        Receiver::Tcp => {
+            check_user_ptr_writable(msg_addr, cmsg::MSGHDR_SIZE as u64)?;
+            if cap == 0 {
+                write_msghdr_out(msg_addr, 0, 0, 0)?;
+                return Ok(0);
+            }
+            let dontwait = flags & cmsg::MSG_DONTWAIT as u64 != 0;
+            let mut bytes = super::io_sys::try_user_buf(cap)?;
+            let n = super::inet_sock::tcp_recv(fd, &mut bytes, dontwait, false)?;
+            scatter_iovecs(hdr.iov, hdr.iovlen, &bytes[..n])?;
+            write_msghdr_out(msg_addr, 0, 0, 0)?;
+            return Ok(n as u64);
+        }
         Receiver::Unix(rx) => rx,
     };
     if cap == 0 {
