@@ -39,18 +39,16 @@
    git tag -a vX.Y.Z-rc.1 -m "pagh X.Y.Z-rc.1"
    git push origin vX.Y.Z-rc.1
    ```
-4. Следить за workflow `release`: он отвергает тег, если тот недостижим из `dev` **и не** достижим из `main`, проверяет базовую версию, собирает релизное ядро, пишет `.sha256`-файлы и публикует GitHub **Pre-release**.
+4. Следить за workflow `release`. Тег обязан быть достижим из `dev` и ещё не входить в `main`. Workflow сверяет базовую версию, собирает ядро и production `ppkg`, пишет `.sha256`-файлы и публикует GitHub **Pre-release**.
    Отвергнутый тег остаётся в репозитории, но **не** создаёт запись релиза: удалите его (`git push origin :refs/tags/<tag>`) перед новой попыткой.
 5. Проверить pre-release артефакт. Баги: исправлять в `dev`, тегировать `-rc.2` (никогда не перемещать тег `-rc.1`).
 
 ## Стабильный релиз — из `main`
 
-1. Слить `dev` в `main` (merge commit; на этом шаге код не меняется):
-   ```sh
-   git checkout main && git pull --ff-only
-   git merge --no-ff dev
-   git push origin main
-   ```
+1. Открыть PR в `main` с проверенного коммита `dev` и слить через merge commit
+   после проверок PR. Если нужно обновить строку последней стабильной версии
+   в `AGENTS.md`, создать от этого коммита релизную ветку и внести туда правку.
+   В релизное слияние входят только проверенный код RC и релизные метаданные.
 2. Дождаться зелёного CI на `main`.
 3. Поставить и запушить `vX.Y.Z` на merge-коммит; workflow проверяет, что коммит достижим из `main` и что источник версии совпадает.
 4. Проверить в **Releases**: новая запись — полный релиз с версионным артефактом ядра и соответствующим `.sha256` (см. *Артефакты* ниже). GitHub помечает новейший stable как **Latest**.
@@ -100,6 +98,8 @@ Hotfix'ы ограничены **critical/high verified security findings** ил
 |---|---|
 | `pagh-vX.Y.Z.elf` (или `pagh-vX.Y.Z-rc.N.elf`) | релизное ядро ELF |
 | `pagh-vX.Y.Z.elf.sha256` | его SHA-256-контрольная сумма |
+| `ppkg-vX.Y.Z.elf` (или `ppkg-vX.Y.Z-rc.N.elf`) | статический userspace `ppkg` для модуля Limine |
+| `ppkg-vX.Y.Z.elf.sha256` | его SHA-256-контрольная сумма |
 | `Pagh-OS-vX.Y.Z.tar.gz` | архив исходников (`git archive`, с префиксом тега) |
 | `Pagh-OS-vX.Y.Z.tar.gz.sha256` | его SHA-256-контрольная сумма |
 
@@ -107,7 +107,16 @@ Hotfix'ы ограничены **critical/high verified security findings** ил
 
 ```sh
 sha256sum -c pagh-vX.Y.Z.elf.sha256
+sha256sum -c ppkg-vX.Y.Z.elf.sha256
 ```
+
+При обновлении готового носителя возьмите оба ELF одного тега. Поместите их
+под именами `/pagh.elf` и `/ppkg` на загрузочную файловую систему. В записи
+Limine для ядра добавьте `module_path: boot():/ppkg`. Для носителя с модулем
+`disk.img` сохраните и его запись. При сборке из архива исходников
+`python3 tools/build.py stage --release` настраивает этот путь, а
+`tools/mkimage.py` переносит его на USB или ISO. Provisioning копирует модуль
+в `/mnt/usr/bin/ppkg`, когда на смонтированном диске ещё нет этого файла.
 
 ## Порядок изменения ABI между репозиториями
 
