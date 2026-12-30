@@ -144,6 +144,7 @@ fn dispatch_supported(nr: u64, a: &[u64; 6]) -> Result<u64, Errno> {
         sysno::LINKAT => io_sys::sys_linkat(a[0], a[1], a[2], a[3], a[4]),
         sysno::SYMLINKAT => io_sys::sys_symlinkat(a[0], a[1], a[2]),
         sysno::CLOSE => io_sys::sys_close(a[0]),
+        sysno::CLOSE_RANGE => io_sys::sys_close_range(a[0], a[1], a[2]),
         sysno::LSEEK => io_sys::sys_lseek(a[0], a[1], a[2]),
         sysno::PREAD64 => io_sys::sys_pread64(a[0], a[1], a[2], a[3]),
         sysno::PWRITE64 => io_sys::sys_pwrite64(a[0], a[1], a[2], a[3]),
@@ -613,6 +614,8 @@ pub extern "C" fn linux_dispatch(regs: *mut SavedRegs, reentry_allowed: u64) -> 
         process_sys::sys_execve(r, args[0], args[1], args[2])
     } else if nr == sysno::CLONE {
         process_sys::sys_clone(r, args[0], args[1], args[2], args[3], args[4])
+    } else if nr == sysno::FORK {
+        process_sys::sys_fork(r)
     } else if nr == sysno::RT_SIGRETURN {
         // Нужен сохранённый фрейм (per-task слот user-RSP +120), а не шесть
         signal::sys_rt_sigreturn(r)

@@ -1354,6 +1354,12 @@ fn at_parent(dirfd: u64, path: &str) -> Result<(Arc<dyn VfsNode>, String, String
         return Err(Errno::EINVAL);
     }
     let node = walk(if parent.is_empty() { "/" } else { parent }, true)?;
+    // walk проверяет поиск в предках. Последний каталог ищет имя уже
+    // через прямой lookup, поэтому его собственный бит x проверяем здесь.
+    if !node.is_directory() {
+        return Err(Errno::ENOTDIR);
+    }
+    check_node_access(&node, Access::Execute)?;
     Ok((node, String::from(name), absolute))
 }
 
@@ -1464,6 +1470,31 @@ pub fn sys_close(fd: u64) -> Result<u64, Errno> {
         Some(Err(e)) => Err(e),
         None => Err(Errno::EBADF),
     }
+}
+
+/// `close_range` (436): закрыть `first..=last`, пропуская незанятые слоты.
+/// У каждого `CompatState` своя fd-таблица (включая clone), поэтому UNSHARE
+/// уже выполнен. Закрытие идёт через `sys_close` вне лока реестра: сохраняются
+/// TCP/VT/uevent-эффекты и запрет блокирующей работы под `COMPAT_STATES`.
+pub fn sys_close_range(first: u64, last: u64, flags: u64) -> Result<u64, Errno> {
+    let capacity = compat::with_current_compat(|cs| cs.fds.capacity()).ok_or(Errno::EBADF)?;
+    // Linux принимает три unsigned int: старшие половины регистров игнорируются.
+    let plan = super::io::plan_close_range(first as u32, last as u32, flags as u32, capacity)?;
+    if plan.cloexec {
+        compat::with_current_compat(|cs| {
+            for fd in plan.fds {
+                if cs.fds.get(fd as u32).is_some() {
+                    cs.fds.set_cloexec(fd as u32, true);
+                }
+            }
+        });
+    } else {
+        for fd in plan.fds {
+            // close_range игнорирует ошибки закрытия отдельных дескрипторов.
+            let _ = sys_close(fd as u64);
+        }
+    }
+    Ok(0)
 }
 
 /// `lseek` (8): переместить смещение дескриптора по `whence`/`offset`,

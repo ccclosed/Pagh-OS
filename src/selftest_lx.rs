@@ -39,6 +39,7 @@ pub fn run() {
     check_open_absent();
     check_out_writable();
     check_fd_table_limit();
+    check_close_range();
     check_arch_prctl_uname_tid();
     check_register_preservation();
     check_oom_rollback();
@@ -179,6 +180,7 @@ pub fn run_tls_big_check() {
 
 /// Run the post-network self-tests sequentially on one thread.
 pub fn run_post_net_checks() {
+    check_fork();
     // Issue #12 / t9 FIRST, and here rather than in `run()`: this check waits on
     // First, because it needs no network and it spawns/kills a process that must
     check_thread_task_dir();
@@ -1499,6 +1501,110 @@ fn build_rwx_static_elf(code: &[u8], data: &[u8], memsz: u64) -> StaticElf {
     }
 }
 
+/// Прямой fork(57): ребёнок получает 0 и исходный RSP, родитель — pid ребёнка.
+/// Запись ребёнка в стек и данные не должна менять страницы родителя (COW).
+fn build_fork_test_elf() -> Vec<u8> {
+    fn branch(code: &mut Vec<u8>, condition: u8) -> usize {
+        code.extend_from_slice(&[0x0F, condition]);
+        let displacement = code.len();
+        code.extend_from_slice(&[0; 4]);
+        displacement
+    }
+    fn patch_branch(code: &mut [u8], displacement: usize, target: usize) {
+        let relative = target as i32 - (displacement + 4) as i32;
+        code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+    }
+
+    let mut code = Vec::new();
+    let mut failures = Vec::new();
+    code.extend_from_slice(&[0x49, 0x89, 0xE4]); // mov r12, rsp
+    code.extend_from_slice(&[0x68, 0x34, 0x12, 0, 0]); // push 0x1234
+    code.extend_from_slice(&[0x41, 0xBD]); // mov r13d, scratch
+    code.extend_from_slice(&((FIXTURE_VBASE + 0x2000) as u32).to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xC7, 0x45, 0, 0x34, 0x12, 0, 0]); // mov dword [r13], 0x1234
+
+    // fork не принимает аргументов: ненулевые rdi/rsi не задают flags/child_stack.
+    code.extend_from_slice(&[0xBF, 0xFF, 0xFF, 0xFF, 0xFF]); // mov edi, -1
+    code.extend_from_slice(&[0xBE, 0xFF, 0xFF, 0xFF, 0xFF]); // mov esi, -1
+    code.extend_from_slice(&[0xB8, 57, 0, 0, 0, 0x0F, 0x05]); // fork()
+    code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+    failures.push(branch(&mut code, 0x88)); // js fail
+    let child_branch = branch(&mut code, 0x84); // jz child
+
+    // Родитель ждёт именно своего ребёнка и проверяет его код завершения.
+    code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+    code.extend_from_slice(&[0x49, 0x8D, 0x75, 4]); // lea rsi, [r13+4]
+    code.extend_from_slice(&[0x31, 0xD2, 0x45, 0x31, 0xD2]); // xor edx, edx; xor r10d, r10d
+    code.extend_from_slice(&[0xB8, 61, 0, 0, 0, 0x0F, 0x05]); // wait4(child, status, 0, 0)
+    code.extend_from_slice(&[0x4C, 0x39, 0xF0]); // cmp rax, r14
+    failures.push(branch(&mut code, 0x85)); // jne fail
+    code.extend_from_slice(&[0x41, 0x81, 0x7D, 4, 0, 42, 0, 0]); // cmp dword [r13+4], 42 << 8
+    failures.push(branch(&mut code, 0x85));
+    code.extend_from_slice(&[0x41, 0x81, 0x7D, 0, 0x34, 0x12, 0, 0]); // cmp dword [r13], 0x1234
+    failures.push(branch(&mut code, 0x85));
+    code.extend_from_slice(&[0x48, 0x81, 0x3C, 0x24, 0x34, 0x12, 0, 0]); // cmp qword [rsp], 0x1234
+    failures.push(branch(&mut code, 0x85));
+    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+    code.extend_from_slice(&[0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B]); // exit(0); ud2
+
+    let child = code.len();
+    patch_branch(&mut code, child_branch, child);
+    code.extend_from_slice(&[0x48, 0x8D, 0x44, 0x24, 8]); // lea rax, [rsp+8]
+    code.extend_from_slice(&[0x4C, 0x39, 0xE0]); // cmp rax, r12
+    failures.push(branch(&mut code, 0x85));
+    code.extend_from_slice(&[0x48, 0x81, 0x3C, 0x24, 0x34, 0x12, 0, 0]); // cmp qword [rsp], 0x1234
+    failures.push(branch(&mut code, 0x85));
+    code.extend_from_slice(&[0x41, 0xC7, 0x45, 0, 0x78, 0x56, 0, 0]); // mov dword [r13], 0x5678
+    code.extend_from_slice(&[0x48, 0xC7, 0x04, 0x24, 0x78, 0x56, 0, 0]); // mov qword [rsp], 0x5678
+    code.extend_from_slice(&[0xBF, 42, 0, 0, 0]); // mov edi, 42
+    code.extend_from_slice(&[0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B]); // exit(42); ud2
+
+    let failure = code.len();
+    for displacement in failures {
+        patch_branch(&mut code, displacement, failure);
+    }
+    code.extend_from_slice(&[0xBF, 1, 0, 0, 0]); // mov edi, 1
+    code.extend_from_slice(&[0xB8, 60, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B]); // exit(1); ud2
+    build_rwx_static_elf(&code, &[], FIXTURE_MEMSZ).bytes
+}
+
+/// Проверяет реальный syscall-вход и оба возврата fork, без boot-time подмены CS.
+fn check_fork() {
+    let name = "fork";
+    if let Err(detail) = write_mnt_file("lxfork", &build_fork_test_elf()) {
+        return fail(name, detail);
+    }
+    let result = run_linux_binary("/mnt/lxfork", &[b"lxfork"], &[]);
+    // Образ уже загружен; временный файл не нужен ни родителю, ни ребёнку.
+    if let Ok(dir) = vfs::lookup_path("/mnt") {
+        let _ = dir.remove("lxfork");
+    }
+    let pid = match result {
+        Ok(pid) => pid,
+        Err(_) => return fail(name, "could not launch the fork fixture"),
+    };
+    let deadline = scheduler::ticks() + 5 * crate::arch::x86_64::apic::TICK_HZ;
+    while scheduler::ticks() < deadline {
+        // kernel-лаунчер назначает ppid=1, запись exit нужна только этой проверке.
+        if let Some((_, status)) = compat::reap_child(1, pid as i64) {
+            return if status == 0 {
+                pass(name)
+            } else {
+                fail(name, &alloc::format!("fork fixture exited with {status}"))
+            };
+        }
+        scheduler::sleep_ticks(1);
+    }
+    let _ = crate::arch::x86_64::linux::signal::send_signal(
+        pid,
+        crate::arch::x86_64::linux::signal_frame::SIGKILL,
+    );
+    compat::with_pid_compat(pid, |cs| cs.waitable = false);
+    compat::reap_child(1, pid as i64);
+    fail(name, "fork fixture timed out");
+}
+
 /// Static guest ELF for [`check_thread_task_dir`]: a thread clone, both threads
 fn build_thread_test_elf() -> Vec<u8> {
     let mut code: Vec<u8> = Vec::with_capacity(29);
@@ -2337,6 +2443,93 @@ fn check_fd_table_limit() {
             Ok(())
         });
     unmap_scratch();
+    match result {
+        Ok(()) => pass(name),
+        Err(d) => fail(name, d),
+    }
+}
+
+/// `close_range` через диспетчер: границы, дырки, CLOEXEC, UNSHARE и uint-ABI.
+fn check_close_range() {
+    let name = "close_range";
+    fn call(first: u64, last: u64, flags: u64) -> u64 {
+        let mut regs = SavedRegs {
+            rax: 436,
+            rdi: first,
+            rsi: last,
+            rdx: flags,
+            ..SavedRegs::default()
+        };
+        linux_dispatch(&mut regs, 0)
+    }
+
+    let result: Result<(), &'static str> =
+        with_synth_compat(0x40_0000, scheduler::current_pid(), || {
+            for expected in 3..=7 {
+                if io_sys::sys_dup(0) != Ok(expected) {
+                    return Err("could not allocate test descriptors");
+                }
+            }
+            if io_sys::sys_close(4) != Ok(0) {
+                return Err("could not create a hole in the range");
+            }
+            let einval = crate::arch::x86_64::linux::errno::encode_errno(Errno::EINVAL);
+            if call(7, 3, 0) != einval || call(3, 7, 1) != einval {
+                return Err("invalid range/flags did not return EINVAL");
+            }
+            if !compat::with_current_compat(|cs| {
+                (3..=7).all(|fd| fd == 4 || cs.fds.get(fd).is_some())
+            })
+            .unwrap_or(false)
+            {
+                return Err("invalid request changed the fd table");
+            }
+            if call(4, 6, 0) != 0 || call(4, 6, 0) != 0 {
+                return Err("close over holes was not idempotent");
+            }
+            if !compat::with_current_compat(|cs| {
+                cs.fds.get(3).is_some()
+                    && cs.fds.get(7).is_some()
+                    && (4..=6).all(|fd| cs.fds.get(fd).is_none())
+            })
+            .unwrap_or(false)
+            {
+                return Err("close did not respect inclusive range boundaries");
+            }
+            if io_sys::sys_dup(0) != Ok(4) || io_sys::sys_dup(0) != Ok(5) {
+                return Err("closed slots were not reusable");
+            }
+            // Старшие 32 бита аргументов игнорируются, младшие flags = 2|4.
+            if call((1u64 << 32) | 4, u64::MAX, (1u64 << 32) | 6) != 0 {
+                return Err("UNSHARE|CLOEXEC or unsigned-int argument decoding failed");
+            }
+            if !compat::with_current_compat(|cs| {
+                cs.fds.get(3).is_some()
+                    && !cs.fds.is_cloexec(3)
+                    && [4, 5, 7]
+                        .iter()
+                        .all(|&fd| cs.fds.get(fd).is_some() && cs.fds.is_cloexec(fd))
+            })
+            .unwrap_or(false)
+            {
+                return Err("CLOEXEC closed descriptors or marked a descriptor below first");
+            }
+            compat::with_current_compat(|cs| cs.fds.close_cloexec());
+            if !compat::with_current_compat(|cs| {
+                cs.fds.get(3).is_some() && (4..=7).all(|fd| cs.fds.get(fd).is_none())
+            })
+            .unwrap_or(false)
+            {
+                return Err("exec cleanup did not close the marked descriptors");
+            }
+            if call(3, u32::MAX as u64, 2) != 0
+                || call(u32::MAX as u64, u32::MAX as u64, 0) != 0
+                || compat::with_current_compat(|cs| cs.fds.get(3).is_some()).unwrap_or(true)
+            {
+                return Err("UNSHARE or UINT_MAX range failed");
+            }
+            Ok(())
+        });
     match result {
         Ok(()) => pass(name),
         Err(d) => fail(name, d),
@@ -3651,6 +3844,8 @@ fn split_parent(path: &str) -> Result<(&str, &str), &'static str> {
 
 /// 18.5 / issue #18 — symbolic links end to end through the real syscall layer.
 fn check_links() {
+    use crate::arch::x86_64::linux::stat::S_IFDIR;
+
     let name = "ext2_links";
     // Same boot-time invariant as `check_tar_links`: the scratch page is unmapped
     // again and every scratch entry removed, so the PMM must be back where it
@@ -3664,7 +3859,6 @@ fn check_links() {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const S_IFMT: u32 = 0o170000;
     const S_IFREG: u32 = 0o100000;
-    const S_IFDIR: u32 = 0o040000;
     const S_IFLNK: u32 = 0o120000;
 
     let mnt = match vfs::lookup_path("/mnt") {

@@ -115,8 +115,13 @@ __attribute__((used)) static i64 probe(void) {
     REQUIRE(sc(267, dir, PTR("alias"), PTR(target), sizeof(target), 0, 0) == -2);
     SUCCESS(sc(74, dir, 0, 0, 0, 0, 0));
     SUCCESS(sc(91, dir, 0777, 0, 0, 0, 0));
+    /* A compound *at path must check search permission on its final directory. */
+    SUCCESS(sc(258, dir, PTR("private"), 0700, 0, 0, 0));
+    SUCCESS(sc(266, PTR("../file"), dir, PTR("private/link"), 0, 0, 0));
     SUCCESS(sc(106, 1000, 0, 0, 0, 0, 0));
     SUCCESS(sc(105, 1000, 0, 0, 0, 0, 0));
+    REQUIRE(sc(262, dir, PTR("private/link"), PTR(&second), 0x100, 0, 0) == -13);
+    REQUIRE(sc(267, dir, PTR("private/link"), PTR(target), sizeof(target), 0, 0) == -13);
     REQUIRE(sc(265, dir, PTR("file"), dir, PTR("forbidden"), 0, 0) == -1);
     i64 own = sc(257, dir, PTR("own"), CREATE_FLAGS, 0600, 0, 0);
     REQUIRE(own >= 0);

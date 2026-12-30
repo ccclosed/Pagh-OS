@@ -77,6 +77,22 @@ proptest! {
             Err(_) => {}
         }
     }
+
+    /// Некорректная длина отвергается и после валидного cmsg: декодер
+    /// проверяет остаток буфера относительно текущего смещения.
+    #[test]
+    fn decode_rejects_bad_length_after_valid_prefix(
+        fds in proptest::collection::vec(any::<i32>(), 0..=cmsg::SCM_MAX_FD),
+        length in prop_oneof![0u64..16, 25u64..=u64::MAX],
+    ) {
+        let offset = cmsg::cmsg_space(4 * fds.len());
+        let mut control = vec![0u8; offset + 24];
+        cmsg::encode_rights(&mut control[..offset], &fds).unwrap();
+        control[offset..offset + 8].copy_from_slice(&length.to_ne_bytes());
+        control[offset + 8..offset + 12].copy_from_slice(&(cmsg::SOL_SOCKET as u32).to_ne_bytes());
+        control[offset + 12..offset + 16].copy_from_slice(&(cmsg::SCM_RIGHTS as u32).to_ne_bytes());
+        prop_assert_eq!(cmsg::decode_send_control(&control), Err(cmsg::ControlError::Malformed));
+    }
 }
 
 /// A hand-built control buffer must be decoded exactly as the C `for_each_cmsghdr`

@@ -660,6 +660,8 @@ mod properties {
     // Shared DER chain-building helpers moved out of P47 (same reuse policy):
     // P47+ build synthetic certificates through this one implementation.
     mod chain_der;
+    // close_range: включительные границы, UINT_MAX и Linux-флаги.
+    mod close_range;
     mod p01;
     mod p02;
     mod p03;
