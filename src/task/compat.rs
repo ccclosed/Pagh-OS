@@ -23,8 +23,9 @@ use super::fd::FdTable;
 /// Всё состояние совместимости с Linux, привязанное к `Compat_Process`.
 #[derive(Clone)]
 pub struct CompatState {
-    /// Открытые дескрипторы процесса (0/1/2 заранее привязаны к std-потокам).
-    pub fds: FdTable,
+    /// Таблица разделяется только при CLONE_FILES. Порядок локов:
+    /// COMPAT_STATES -> fds; ни один из них не держится через I/O/yield.
+    pub fds: Arc<Spinlock<FdTable>>,
     /// Program break + учёт регионов анонимных `mmap`.
     pub vm: Arc<Spinlock<VmRegionSet>>,
     /// Физический адрес PML4, на котором исполняется процесс (`0` — слот не
@@ -91,6 +92,8 @@ pub struct CompatState {
     pub sig_pending: u64,
     /// Маска заблокированных сигналов потока (`rt_sigprocmask`). Биты
     pub sig_blocked: u64,
+    /// Исходная маска для rt_sigreturn после sigsuspend.
+    pub suspend_mask: Option<u64>,
     /// Альтернативный стек сигналов, зарегистрированный `sigaltstack(2)`.
     pub sig_altstack: SigAltStack,
     /// Ставится, когда процесс замечен входящим в syscall через гейт `int 0x80`
@@ -119,7 +122,7 @@ impl CompatState {
         ppid: u64,
     ) -> Self {
         Self {
-            fds,
+            fds: Arc::new(Spinlock::new(fds)),
             vm,
             pml4: 0,
             ipc_window: Arc::new(Spinlock::new(
@@ -158,6 +161,7 @@ impl CompatState {
             })),
             sig_pending: 0,
             sig_blocked: 0,
+            suspend_mask: None,
             sig_altstack: SigAltStack::default(),
             int80_entry: false,
             int80_refused_logged: false,
@@ -200,7 +204,10 @@ pub fn compat_is_raw(pid: u64) -> bool {
 }
 
 pub fn remove_compat(pid: u64) -> Option<CompatState> {
-    COMPAT_STATES.lock().remove(&pid)
+    let state = COMPAT_STATES.lock().remove(&pid);
+    // exit_group может снять чужой поток прямо из ожидания F_SETLKW.
+    crate::arch::x86_64::linux::lock_sys::cancel_wait(pid);
+    state
 }
 
 /// Опубликованное адресное пространство compat-процесса `pid` (гибридный IPC, S3).
@@ -285,7 +292,7 @@ pub fn finish_compat_exit(pid: u64) {
     });
     // Уведомление и Drop fd/VM могут делать существенно больше работы:
     // ни лок реестра, ни дополнительная маскировка IF на них не распространяются.
-    if let Some(state) = state {
+    if let Some(state) = state.filter(|s| s.waitable) {
         notify_parent_sigchld(state.ppid);
     }
 }
@@ -331,7 +338,7 @@ pub fn has_child(parent: u64, wanted: i64) -> bool {
     if COMPAT_STATES
         .lock()
         .iter()
-        .any(|(p, s)| s.ppid == parent && child_matches(wanted, *p))
+        .any(|(p, s)| s.waitable && s.ppid == parent && child_matches(wanted, *p))
     {
         return true;
     }
@@ -446,6 +453,17 @@ pub fn clone_current_compat(
     clear_child_tid: u64,
     active_pml4: u64,
 ) -> bool {
+    clone_current_compat_with_files(child, tls, clear_child_tid, active_pml4, true)
+}
+
+/// clone(CLONE_VM): память общая, но таблица fd общая только с CLONE_FILES.
+pub fn clone_current_compat_with_files(
+    child: u64,
+    tls: Option<u64>,
+    clear_child_tid: u64,
+    active_pml4: u64,
+    share_files: bool,
+) -> bool {
     let parent = super::scheduler::current_pid();
     let mut states = COMPAT_STATES.lock();
     let Some(mut child_state) = states.get(&parent).cloned() else {
@@ -456,6 +474,13 @@ pub fn clone_current_compat(
     };
     // Общий PML4 потока: тот же адрес, что у родителя, и (когда родитель
     child_state.pml4 = child_space;
+    // Linux clone(CLONE_VM) без CLONE_VFORK отключает altstack: иначе
+    // одновременно доставленные сигналы пишут один и тот же rt_sigframe.
+    child_state.sig_altstack = SigAltStack::default();
+    if !share_files {
+        let copied = child_state.fds.lock().clone();
+        child_state.fds = Arc::new(Spinlock::new(copied));
+    }
     child_state.tid = child;
 
     child_state.ppid = parent;
@@ -477,6 +502,15 @@ pub fn clone_current_compat(
 /// Клонировать полное compat-состояние родителя для форкнутого ребёнка.
 /// поставит ребёнка в очередь. Слот ребёнка обязан смениться на него
 pub fn fork_current_compat(child: u64, clear_child_tid: u64, child_pml4: u64) -> bool {
+    fork_current_compat_with_files(child, clear_child_tid, child_pml4, false)
+}
+
+pub fn fork_current_compat_with_files(
+    child: u64,
+    clear_child_tid: u64,
+    child_pml4: u64,
+    share_files: bool,
+) -> bool {
     let parent = super::scheduler::current_pid();
     let mut states = COMPAT_STATES.lock();
     let Some(parent_state) = states.get(&parent) else {
@@ -488,6 +522,11 @@ pub fn fork_current_compat(child: u64, clear_child_tid: u64, child_pml4: u64) ->
     };
     let mut child_state = parent_state.clone();
     child_state.pml4 = child_space;
+    // fork наследует отдельную таблицу: open/close ребёнка не меняют родителя.
+    if !share_files {
+        let copied_fds = parent_state.fds.lock().clone();
+        child_state.fds = Arc::new(Spinlock::new(copied_fds));
+    }
 
     // Fork: ребёнок владеет приватным адресным пространством (глубоко
     {
@@ -581,7 +620,7 @@ pub fn fds_open_under(prefix: &str) -> bool {
     };
     for state in states.values() {
         for fd in 0..crate::task::fd_alloc::FD_TABLE_LIMIT {
-            match state.fds.get(fd as u32) {
+            match state.fds.lock().get(fd as u32) {
                 Some(crate::task::fd::OpenObject::File { path, .. })
                 | Some(crate::task::fd::OpenObject::Dir { path, .. }) => {
                     if under(path) {

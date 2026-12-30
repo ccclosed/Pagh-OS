@@ -20,11 +20,11 @@
 
 ## 0. Быстрые победы
 
-- [ ] **Недостающие базовые сисколлы: `link`, `linkat`, `symlink`, `symlinkat`, `mknod`, `mknodat`** (P0, S).
-  Сейчас `SUPPORTED_SYSCALLS` не содержит ни одного из них: userspace не может
-  создать жёсткую/символическую ссылку или узел устройства, хотя VFS это умеет
-  внутри (`src/arch/x86_64/linux/abi.rs`, `src/vfs/mod.rs`). Нужны ветки
-  диспетчера, проверки прав на родительский каталог, хост-свойства на политику.
+- [x] **`link`, `linkat`, `symlink`, `symlinkat`** (P0, S).
+  Включены для userspace `ppkg`; проверки dirfd и прав — `tools/ppkg_probe.c`.
+
+- [ ] **`mknod`, `mknodat`** (P0, S).
+  Нужны ABI, проверка прав на создание специальных файлов и тесты политики.
 
 - [ ] **`prctl(2)`** (P0, S).
   Нет ни номера, ни обработчика. Минимум: `PR_SET_NAME`/`PR_GET_NAME`,
@@ -33,13 +33,12 @@
   setuid-модели (`SECURITY.md`), а имя процесса полезно `ps`/`/proc`.
   `src/arch/x86_64/linux/abi.rs`, `src/task/compat.rs`.
 
-- [ ] **`utimensat`/`futimens`** (P0, S).
-  `touch`, `tar`, `cp -p` не могут выставить mtime/atime. ext2 уже хранит
-  метаданные inode, нужна только обвязка `AT_SYMLINK_NOFOLLOW`/`UTIME_NOW`.
+- [x] **`utimensat`/`futimens`** (P0, S).
+  ext2 и ramfs хранят секунды. Изменение времён проверяет `tools/e2e.py coreutils`.
 
 - [x] **`close_range(2)`** (P0, S).
   Включительный диапазон, пропуск дырок, `UINT_MAX`, `CLOSE_RANGE_CLOEXEC` и
-  `CLOSE_RANGE_UNSHARE` (fd-таблица уже частная для потока). Host-свойство
+  `CLOSE_RANGE_UNSHARE` (отделяет общую таблицу fd). Host-свойство
   `close_range` и `LXSELFTEST close_range` проверяют границы, флаги и эффект.
 
 - [ ] **`waitid`, `pidfd_open`, `pidfd_send_signal`** (P0, S/M).
@@ -429,16 +428,16 @@
   Прямой syscall 57 использует COW-путь `clone`; проверены оба возврата,
   исходный стек ребёнка, `wait4` и изоляция записи в стек/данные.
 
-- [ ] **`vfork`** (P1, S).
-  Отдельного syscall 58 пока нет: нужны общее адресное пространство и ожидание
-  родителем `exec`/exit ребёнка; подмена обычным `fork` не даёт этот контракт.
+- [ ] **Общее адресное пространство `vfork`** (P1, S).
+  Syscall 58 ждёт `exec`/exit ребёнка, но пока использует COW. Записи ребёнка
+  до `exec` не видны родителю (см. `src/task/README.md`).
 
 - [ ] **xattr-семейство: `setxattr`, `lsetxattr`, `fsetxattr`, `getxattr`, `listxattr`, `removexattr`** (P1, M).
   Вместе с хранением xattr в ФС (раздел 3).
 
-- [ ] **inotify/fanotify** (P1, M).
-  Вместе с файловыми уведомлениями из раздела 3; отдельно нужны ABI-структуры,
-  очереди событий и интеграция с epoll.
+- [ ] **Полный inotify/fanotify** (P1, M).
+  Есть базовые наблюдения inotify и очереди событий (`src/vfs/notify.rs`).
+  Остаются полное покрытие событий Linux и fanotify.
 
 - [ ] **POSIX timers: `timer_create`, `timer_settime`, `timer_gettime`, `timer_delete`** (P1, M).
   `timerfd` есть, классических таймеров с сигналом нет.
@@ -522,8 +521,8 @@
 
 ## 9. Предлагаемая последовательность
 
-1. **Дешёвые дыры ABI и платформы:** link/symlink/mknod, prctl, utimensat,
-   waitid/close_range/pidfd, mlock/mincore, `/proc/<pid>/task`, ACPI poweroff,
+1. **Дешёвые дыры ABI и платформы:** mknod, prctl,
+   waitid/pidfd, mlock/mincore, `/proc/<pid>/task`, ACPI poweroff,
    user ASLR, микрокод, init_on_alloc.
 2. **Драйверная опора:** PCIe ECAM + MSI/MSI-X, virtio-net, xHCI-хабы,
    NVMe-очереди. Read-only база FAT32/exFAT/ISO9660, USB mount с `MS_RDONLY`/

@@ -1,0 +1,27 @@
+# Образ с Debian bash и coreutils. Уникальные строки только на выходе, без эха редактора.
+sleep 1
+cmd echo pipe-ok | cat
+wait (?m)^pipe-ok\r?$ 15
+sleep 0.5
+cmd printf 'echo bash-reads-stdin\n' | bash
+wait (?m)^bash-reads-stdin\r?$ 15
+sleep 0.5
+cmd seq 1 50000|cat|wc -l
+wait (?m)^\s*50000\r?$ 20
+sleep 0.5
+cmd yes pipe-reader | head -n 1
+wait (?m)^pipe-reader\r?$ 15
+expect (?m)^yes: .*Broken pipe\r?$
+sleep 0.5
+cmd bash -c 'echo ERR >&2; echo DATA' | wc -c
+wait (?m)^5\r?$ 15
+expect (?m)^ERR\r?$
+sleep 0.5
+cmd yes | /no-such-program
+wait pipeline: /no-such-program: NotFound 10
+cmd echo next | missing-pipeline-cmd
+wait pipeline: missing-pipeline-cmd: external program not found 10
+cmd echo bad || cat
+wait pipeline: empty stage 10
+cmd echo pipeline-shell-alive
+wait (?m)^pipeline-shell-alive\r?$ 10

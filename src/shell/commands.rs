@@ -1207,10 +1207,12 @@ pub(super) fn cmd_selftest(_ctx: &mut ShellCtx, args: &[&str]) {
         // Вердикт идемпотентности в ОДНОЙ строке: поздний проход не должен
         let (n0, f0, s0, d0) = results[0];
         let (nl, fl, sl, dl) = *results.last().expect("at least one pass");
-        // Расхождение = любой проход сообщает больше падений или пропусков, чем
+        // Первый проход не задаёт допустимую утечку/число падений для остальных:
+        // каждый обязан вернуть все кадры и пройти без failed checks. Иначе
+        // постоянная утечка (или «прогрев» первого прохода) выглядела бы зелёной.
         let diverged = results
             .iter()
-            .any(|(n, f, sk, d)| *n != n0 || *f > f0 || *sk > s0 || *d > d0);
+            .any(|(n, f, sk, d)| *n != n0 || *f != 0 || *sk != s0 || *d != 0);
         crate::kprintln!(
             "SELFTEST IDEMPOTENCY: passes={} first={} routines/{} failed/{} skipped/{} frames last={} routines/{} failed/{} skipped/{} frames diverged={}",
             passes,
@@ -1921,7 +1923,7 @@ pub(super) fn cmd_warn(_ctx: &mut ShellCtx, args: &[&str]) {
 }
 
 /// Дождаться foreground-задания, превращая ^C/^Z в SIGINT/SIGTSTP.
-fn foreground_wait(pid: u64, pgid: u64, command: &str) {
+fn foreground_wait(pid: u64, pgid: u64, members: &[u64]) {
     use crate::arch::x86_64::linux::signal::send_signal_to_pgid_all;
     use crate::arch::x86_64::linux::signal_frame::{SIGINT, SIGTSTP};
 
@@ -1934,11 +1936,18 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
     // Задание владеет терминалом, пока выполняется (также ставится `lxrun`
     crate::drivers::tty::set_foreground_pgid_for(session, pgid);
     let mut parked = false;
-    while crate::task::compat::compat_exists(pid) && !parked {
+    // Лидер часто выходит первым (например, printf | bash). Ждём каждую
+    // запущенную стадию, но не её произвольных фоновых потомков.
+    while !parked
+        && members
+            .iter()
+            .copied()
+            .any(crate::task::compat::compat_exists)
+    {
         // Клавиатура, которую держит клиент окна, адресована ОКНУ, а не этой
         let foreign_keys = crate::drivers::vtinput::client_active()
             && session == crate::drivers::session_route::BOOT_SESSION;
-        if foreign_keys {
+        if foreign_keys || crate::task::compat::compat_is_raw(pid) {
             let _ = crate::shell::keys::take_ctrl_c_latch();
             let _ = crate::shell::keys::take_ctrl_z_latch();
             let _ = crate::drivers::ps2_kbd::take_ctrl_c(session);
@@ -1955,7 +1964,7 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
                 Ok(()) => {
                     shell_println("^Z");
                     // `^Z` мог быть набран уже после того, как сигнал от
-                    crate::shell::jobs::record(pid, pgid, String::from(command), true);
+                    crate::shell::jobs::set_stopped(pid, true);
                     parked = true;
                 }
                 Err(_) => shell_println("^Z: no live foreground job"),
@@ -1980,6 +1989,14 @@ fn foreground_wait(pid: u64, pgid: u64, command: &str) {
     if !parked {
         // Задание вышло: забыть его. Припаркованное задание остаётся в таблице
         crate::shell::jobs::remove(pid);
+        // CompatState::new публикует статус процессов kernel-shell под ppid 1.
+        for &member in members {
+            if let Some((_, code)) = crate::task::compat::reap_child(1, member as i64) {
+                if members.len() > 1 {
+                    crate::info!("[pipeline] pid={} exit={}", member, code);
+                }
+            }
+        }
     }
     // Вернуть терминал shell. Остановленное задание возобновляет `fg`,
     crate::drivers::tty::restore_shell_foreground_for(session);
@@ -2007,7 +2024,7 @@ pub(super) fn cmd_jobs(_ctx: &mut ShellCtx, _args: &[&str]) {
 /// `bg`: возобновить самое свежее остановленное задание в фоне.
 pub(super) fn cmd_bg(_ctx: &mut ShellCtx, _args: &[&str]) {
     // Таблица заданий и терминал — текущей консольной сессии.
-    let Some((pid, pgid, command)) = crate::shell::jobs::last() else {
+    let Some((pid, pgid, command, _)) = crate::shell::jobs::last() else {
         shell_println("bg: no jobs");
         return;
     };
@@ -2022,7 +2039,7 @@ pub(super) fn cmd_bg(_ctx: &mut ShellCtx, _args: &[&str]) {
 
 /// `fg`: возобновить самое свежее остановленное задание и дождаться его.
 pub(super) fn cmd_fg(_ctx: &mut ShellCtx, _args: &[&str]) {
-    let Some((pid, pgid, command)) = crate::shell::jobs::last() else {
+    let Some((pid, pgid, command, members)) = crate::shell::jobs::last() else {
         shell_println("fg: no jobs");
         return;
     };
@@ -2035,7 +2052,7 @@ pub(super) fn cmd_fg(_ctx: &mut ShellCtx, _args: &[&str]) {
     );
     crate::shell::jobs::set_stopped(pid, false);
     shell_println(&format!("fg: [{}] {}", pid, command));
-    foreground_wait(pid, pgid, &command);
+    foreground_wait(pid, pgid, &members);
 }
 
 /// Окружение, с которым `lxrun` запускает Linux-программу.
@@ -2061,20 +2078,13 @@ fn lxrun_env() -> [&'static [u8]; 13] {
 }
 
 /// Значение `PATH` из окружения запуска, если оно задано.
-fn env_path(env: &[&'static [u8]]) -> Option<&'static str> {
+fn env_path<'a>(env: &[&'a [u8]]) -> Option<&'a str> {
     for entry in env {
         if let Some(value) = entry.strip_prefix(b"PATH=") {
             return core::str::from_utf8(value).ok();
         }
     }
     None
-}
-
-/// Каталоги, по которым `lxrun` ищет голое имя программы.
-/// shell-fallback в диспетчере — обязаны считать список этой функцией, чтобы
-fn lxrun_search_dirs() -> Vec<&'static str> {
-    let env = lxrun_env();
-    super::lxpath::search_dirs(env_path(&env))
 }
 
 /// Проверить, что `path` — не каталог и начинается с ELF64-заголовка Linux
@@ -2115,10 +2125,11 @@ pub(super) fn find_path_program(name: &str, dirs: &[&str]) -> Option<String> {
     None
 }
 
-/// `lxrun [path|program] [args...]`: запустить Linux-бинарник как ring-3
+/// `lxrun [NAME=value ...] [path|program] [args...]`: запустить Linux-бинарник.
 pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
+    let (env, args) = super::lxpath::launch_env(&lxrun_env(), args);
     if args.is_empty() {
-        shell_println("usage: lxrun [path|program] [args...]");
+        shell_println("usage: lxrun [NAME=value ...] [path|program] [args...]");
         shell_println("  path     absolute/relative path to a Linux ELF, as before");
         shell_println(&alloc::format!(
             "  program  bare name searched in PATH (default {})",
@@ -2128,7 +2139,7 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
     }
     let name = args[0];
     let path = if super::lxpath::is_bare_name(name) {
-        let dirs = lxrun_search_dirs();
+        let dirs = super::lxpath::search_dirs(env_path(&env));
         match find_path_program(name, &dirs) {
             Some(path) => path,
             None => {
@@ -2144,17 +2155,103 @@ pub(super) fn cmd_lxrun(_ctx: &mut ShellCtx, args: &[&str]) {
         // Путь (абсолютный/относительный) — прежнее поведение, без PATH-поиска.
         resolve_arg(name)
     };
-    run_lxrun(&path, args);
+    run_lxrun_with_env(&path, args, &env);
+}
+
+/// Все стадии — внешние ELF, даже если одноимённая встроенная команда
+/// печатает прямо на консоль. Сначала разрешаем имена всей цепочки.
+pub(super) fn run_pipeline(stages: &super::pipeline::Pipeline) {
+    use crate::task::fd::{FdTable, PipeEndpoint};
+    use crate::task::{compat, process, scheduler};
+
+    let mut programs = Vec::with_capacity(stages.len());
+    let mut names = Vec::new();
+    for words in stages {
+        let args: Vec<_> = words.iter().map(String::as_str).collect();
+        let (env, argv) = match args.strip_prefix(&["lxrun"]) {
+            Some(rest) => super::lxpath::launch_env(&lxrun_env(), rest),
+            None => (lxrun_env().to_vec(), args.as_slice()),
+        };
+        let Some(&name) = argv.first() else {
+            shell_println("pipeline: lxrun needs a program");
+            return;
+        };
+        let path = if super::lxpath::is_bare_name(name) {
+            let dirs = super::lxpath::search_dirs(env_path(&env));
+            let Some(path) = find_path_program(name, &dirs) else {
+                shell_println(&format!(
+                    "pipeline: {}: external program not found in PATH",
+                    name
+                ));
+                return;
+            };
+            path
+        } else {
+            resolve_arg(name)
+        };
+        names.push(name);
+        let argv: Vec<_> = argv.iter().map(|s| s.as_bytes()).collect();
+        programs.push((path, argv, env));
+    }
+
+    let session = crate::drivers::session::current();
+    let creds = crate::shell::identity::current();
+    crate::drivers::vt::ensure();
+    let mut members = Vec::with_capacity(programs.len());
+    // Один CPU. До первого тика каждый процесс должен получить свою таблицу,
+    // сессию и общий pgid. Ошибка загрузки отменяет ещё не запущенные задачи.
+    let result = crate::arch::cpu::without_interrupts(|| {
+        let mut input = None;
+        for (i, (path, argv, env)) in programs.iter().enumerate() {
+            let (next, output) = if i + 1 < programs.len() {
+                let (r, w) = PipeEndpoint::pair(false);
+                (Some(r), Some(w))
+            } else {
+                (None, None)
+            };
+            let fds = FdTable::with_pipes(input, output);
+            let pid = match process::run_linux_binary_with_fds(creds, path, argv, env, fds) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    for &pid in &members {
+                        crate::drivers::session::unbind(pid);
+                        scheduler::request_exit(pid);
+                    }
+                    return Err((path, e));
+                }
+            };
+            input = next;
+            members.push(pid);
+            crate::drivers::session::bind(pid, session);
+            compat::set_pgid(pid, members[0]);
+            compat::mark_tty_job(pid);
+        }
+        let leader = members[0];
+        crate::drivers::tty::set_foreground_pgid_for(session, leader);
+        crate::drivers::ps2_kbd::set_fg_pid(session, leader);
+        crate::drivers::vt::cursor_from_console();
+        Ok(leader)
+    });
+    match result {
+        Ok(leader) => {
+            super::jobs::record(leader, leader, names.join(" | "), members.clone());
+            foreground_wait(leader, leader, &members);
+        }
+        Err((path, e)) => shell_println(&format!("pipeline: {}: {:?}", path, e)),
+    }
 }
 
 /// Общий запуск Linux-программы для `lxrun` и shell-fallback'а диспетчера.
 pub(super) fn run_lxrun(path: &str, args: &[&str]) {
+    run_lxrun_with_env(path, args, &lxrun_env());
+}
+
+fn run_lxrun_with_env(path: &str, args: &[&str], env: &[&[u8]]) {
     // argv[0] — имя программы как набрано; остальные токены следуют.
     let argv: alloc::vec::Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
 
     // Убедиться, что VT-эмулятор существует, чтобы ANSI-вывод nvim рендерился
     crate::drivers::vt::ensure();
-    let env = lxrun_env();
     // Спавнить И опубликовать терминальное состояние ребёнка внутри ОДНОЙ
     // прерываниях: он берёт локи framebuffer/serial, ни один не берётся дважды и
     let session = crate::drivers::session::current();
@@ -2163,7 +2260,7 @@ pub(super) fn run_lxrun(path: &str, args: &[&str]) {
             crate::shell::identity::current(),
             &path,
             &argv,
-            &env,
+            env,
         );
         if let Ok(pid) = r {
             // Консоль ребёнка — консоль сессии, из которой его запустили:
@@ -2184,8 +2281,8 @@ pub(super) fn run_lxrun(path: &str, args: &[&str]) {
             // Ожидание foreground: процесс теперь владеет клавиатурой (его stdin
             let command = args.first().copied().unwrap_or("?").into();
             let child_pgid = crate::task::compat::pgid_of(pid).unwrap_or(pid);
-            crate::shell::jobs::record(pid, child_pgid, command, false);
-            foreground_wait(pid, child_pgid, args.first().copied().unwrap_or("?"));
+            crate::shell::jobs::record(pid, child_pgid, command, alloc::vec![pid]);
+            foreground_wait(pid, child_pgid, &[pid]);
         }
         Err(e) => {
             crate::drivers::ps2_kbd::set_fg_pid(session, 0);

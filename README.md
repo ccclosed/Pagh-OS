@@ -30,7 +30,7 @@
   `clone` и прямой `fork(2)` с copy-on-write.
 - **Linux-userland:** статические ELF и Debian-пакеты (`ppkg update/install` по HTTPS/TLS
   с OpenPGP-проверкой, CPython, `nvim`), сигналы, job control, procfs,
-  `close_range(2)` с `CLOEXEC`/`UNSHARE` (fd-таблица уже частная для потока).
+  `close_range(2)` с `CLOEXEC`/`UNSHARE` (разделение таблицы при `CLONE_FILES`).
 - **Пакетный менеджер в userspace:** `ppkg`, HTTP/TLS, OpenPGP, парсеры и
   декомпрессоры выполняются в ring 3; обычная сборка ядра их не включает.
   Конфигурация и проверенный индекс сохраняются между запусками. См.
@@ -103,6 +103,14 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 ---
 
 ## Ограничения сборки
+
+Нативный OpenCode остаётся на этапе bring-up. В QEMU/KVM проверены сетевая
+установка **2.7.0** командой `curl -fsSL https://opencode.ai/v2/install | bash`
+и `--version`/`--help` после повторной загрузки того же диска (4 ГиБ RAM,
+подготовленный Debian-userland). **TUI, background service и запрос к модели
+не проверены и не заявляются работающими**; установщик не настроил PATH.
+Лимит ELF остаётся 320 МиБ. Причины исправлений, регрессии, serial-доказательства
+и ограничения — [`docs/opencode-native.md`](docs/opencode-native.md).
 
 Обязательны и сохраняются по всей кодовой базе:
 

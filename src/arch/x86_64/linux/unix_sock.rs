@@ -70,14 +70,14 @@ pub fn sys_socket(domain: u64, ty: u64, _protocol: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     compat::with_current_compat(|cs| {
-        let fd = cs.fds.alloc_with_flags(
+        let fd = cs.fds.lock().alloc_with_flags(
             OpenObject::UnixSocketUnbound {
                 nonblocking: ty & SOCK_NONBLOCK != 0,
             },
             crate::task::fd::O_RDWR | (ty & SOCK_NONBLOCK),
         )?;
         if ty & SOCK_CLOEXEC != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         }
         Ok(fd as u64)
     })
@@ -87,7 +87,7 @@ pub fn sys_socket(domain: u64, ty: u64, _protocol: u64) -> Result<u64, Errno> {
 /// `bind` (49): назвать сокет и зарегистрировать его в реестре слушателей.
 pub fn sys_bind(fd: u64, addr: u64, addrlen: u64) -> Result<u64, Errno> {
     let path = read_sockaddr_un(addr, addrlen)?;
-    let state = compat::with_current_compat(|cs| match cs.fds.get_mut(fd as u32) {
+    let state = compat::with_current_compat(|cs| match cs.fds.lock().get_mut(fd as u32) {
         None => Err(Errno::EBADF),
         Some(obj) => {
             let nb = match obj {
@@ -106,7 +106,7 @@ pub fn sys_bind(fd: u64, addr: u64, addrlen: u64) -> Result<u64, Errno> {
 
 /// `listen` (50): открыть ворота для connect(2). Backlog неограничен.
 pub fn sys_listen(fd: u64, _backlog: u64) -> Result<u64, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::UnixListener(l)) => {
             l.inner.lock().listening = true;
             Ok(0)
@@ -121,7 +121,7 @@ pub fn sys_listen(fd: u64, _backlog: u64) -> Result<u64, Errno> {
 pub fn sys_connect(fd: u64, addr: u64, addrlen: u64) -> Result<u64, Errno> {
     let path = read_sockaddr_un(addr, addrlen)?;
     let listener = LISTENERS.lock().get(&path).cloned().ok_or(Errno::ENOENT)?;
-    compat::with_current_compat(|cs| match cs.fds.get_mut(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get_mut(fd as u32) {
         None => Err(Errno::EBADF),
         Some(obj) => {
             let nb = match obj {
@@ -149,7 +149,7 @@ pub fn sys_accept4(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64) -> Result<u
     }
     loop {
         let attempt = compat::with_current_compat(|cs| {
-            let listener = match cs.fds.get(fd as u32) {
+            let listener = match cs.fds.lock().get(fd as u32) {
                 Some(OpenObject::UnixListener(l)) => Arc::clone(l),
                 Some(_) => return Err(Errno::EINVAL),
                 None => return Err(Errno::EBADF),
@@ -160,12 +160,12 @@ pub fn sys_accept4(fd: u64, addr: u64, addrlen_ptr: u64, flags: u64) -> Result<u
                 let rx = rx.with_nonblocking(nb);
                 let tx = tx.with_nonblocking(nb);
                 drop(inner);
-                let newfd = cs.fds.alloc_with_flags(
+                let newfd = cs.fds.lock().alloc_with_flags(
                     OpenObject::Socket { rx, tx },
                     crate::task::fd::O_RDWR | (flags & SOCK_NONBLOCK),
                 )?;
                 if flags & SOCK_CLOEXEC != 0 {
-                    cs.fds.set_cloexec(newfd, true);
+                    cs.fds.lock().set_cloexec(newfd, true);
                 }
                 Ok(Some(newfd as u64))
             } else if inner.nonblocking {
@@ -201,13 +201,16 @@ pub fn sys_accept(fd: u64, addr: u64, addrlen_ptr: u64) -> Result<u64, Errno> {
 /// `getsockname` (51): сообщить привязанный путь для слушателей и безымянный
 pub fn sys_getsockname(fd: u64, addr: u64, addrlen_ptr: u64) -> Result<u64, Errno> {
     check_user_ptr_writable(addrlen_ptr, 4)?;
-    let path: Option<String> = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
-        Some(OpenObject::UnixListener(l)) => Ok(Some(l.path.clone())),
-        Some(OpenObject::Socket { .. }) | Some(OpenObject::UnixSocketUnbound { .. }) => Ok(None),
-        Some(_) => Err(Errno::EINVAL),
-        None => Err(Errno::EBADF),
-    })
-    .unwrap_or(Err(Errno::EBADF))?;
+    let path: Option<String> =
+        compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+            Some(OpenObject::UnixListener(l)) => Ok(Some(l.path.clone())),
+            Some(OpenObject::Socket { .. }) | Some(OpenObject::UnixSocketUnbound { .. }) => {
+                Ok(None)
+            }
+            Some(_) => Err(Errno::EINVAL),
+            None => Err(Errno::EBADF),
+        })
+        .unwrap_or(Err(Errno::EBADF))?;
     let mut out: Vec<u8> = Vec::with_capacity(2 + SUN_PATH_MAX + 1);
     out.extend_from_slice(&(AF_UNIX as u16).to_le_bytes());
     if let Some(p) = &path {
@@ -258,7 +261,7 @@ pub fn sys_setsockopt(
         return Err(Errno::EINVAL);
     };
     // Настройка — на ОЧЕРЕДИ направления, а не на fd: `recv` этого сокета
-    compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::Socket { rx, tx }) => {
             if optname == SO_RCVTIMEO {
                 rx.set_rcv_timeout_ms(ms);
@@ -447,17 +450,18 @@ fn install_received(objects: Vec<PassedFd>, cloexec: bool) -> Result<Vec<u32>, E
     let mut installed: Vec<u32> = Vec::with_capacity(objects.len());
     let mut iter = objects.into_iter();
     let res = compat::with_current_compat(|cs| {
+        let mut fds = cs.fds.lock();
         for passed in iter {
-            match cs.fds.alloc_with_flags(passed.object, passed.flags) {
+            match fds.alloc_with_flags(passed.object, passed.flags) {
                 Ok(nfd) => {
                     if cloexec {
-                        cs.fds.set_cloexec(nfd, true);
+                        fds.set_cloexec(nfd, true);
                     }
                     installed.push(nfd);
                 }
                 Err(e) => {
                     for fd in installed.drain(..) {
-                        let _ = cs.fds.close(fd);
+                        let _ = fds.close(fd);
                     }
                     return Err(e);
                 }
@@ -513,7 +517,7 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     } else {
         Vec::new()
     };
-    let target = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let target = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Socket { tx, .. }) => Ok(MsgTarget::UnixTx(Arc::clone(tx))),
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
@@ -531,7 +535,7 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
             if !fds.is_empty() {
                 return Err(Errno::EINVAL);
             }
-            let n = super::inet_sock::tcp_write(fd, &data)?;
+            let n = super::inet_sock::tcp_send(fd, &data, flags & cmsg::MSG_DONTWAIT as u64 != 0)?;
             Ok(n as u64)
         }
         MsgTarget::InetUdp => {
@@ -552,16 +556,16 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
             } else {
                 Some(
                     compat::with_current_compat(|cs| {
+                        let table = cs.fds.lock();
                         let mut objs: Vec<PassedFd> = Vec::with_capacity(fds.len());
                         for &raw in fds.iter() {
                             if raw < 0 {
                                 return Err(Errno::EBADF);
                             }
-                            let obj = cs.fds.get(raw as u32).ok_or(Errno::EBADF)?;
+                            let obj = table.get(raw as u32).ok_or(Errno::EBADF)?;
                             // dup: получатель получит собственную запись в
                             // обязан остаться разрешённым.
-                            let flags = cs
-                                .fds
+                            let flags = table
                                 .open_flags(raw as u32)
                                 .unwrap_or(crate::task::fd::O_RDONLY);
                             objs.push(PassedFd {
@@ -653,7 +657,7 @@ pub fn sys_sendto_unix(
     }
     // Поток байтов не имеет границ записи: длиннее [MAX_SOCKET_IO] — это не
     let len = super::abi::stream_send_len(len);
-    let tx = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let tx = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Socket { tx, .. }) => Ok(Arc::clone(tx)),
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
@@ -737,8 +741,9 @@ pub fn sys_recvfrom_unix(
     }
     // Ёмкость буфера вызывающего; ядро вправе урезать её до предела, но не
     let cap = super::abi::socket_payload_len(len, false)?;
+    super::mem_sys::populate_user_out(buf, cap)?;
     check_user_ptr_writable(buf, cap)?;
-    let rx = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let rx = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Socket { rx, .. }) => Ok(Arc::clone(rx)),
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
@@ -806,7 +811,7 @@ pub(crate) fn endpoint_wait_verdict(rx: &PipeEndpoint) -> super::sock_wait::Wait
 pub(crate) fn endpoint_reads_queue(rx: &PipeEndpoint) -> bool {
     let id = rx.queue_id();
     // `None` (нет compat-состояния) — читать эту очередь больше некому: EBADF.
-    compat::with_current_compat(|cs| cs.fds.holds_read_end(id)).unwrap_or(false)
+    compat::with_current_compat(|cs| cs.fds.lock().holds_read_end(id)).unwrap_or(false)
 }
 
 /// Решение для блокирующей ЗАПИСИ, у которой очередь ответила `WouldBlock`.
@@ -819,7 +824,7 @@ pub(crate) fn endpoint_write_verdict(tx: &PipeEndpoint) -> super::sock_wait::Wri
 pub(crate) fn endpoint_writes_queue(tx: &PipeEndpoint) -> bool {
     let id = tx.queue_id();
     // `None` (нет compat-состояния) — писать в эту очередь больше некому.
-    compat::with_current_compat(|cs| cs.fds.holds_write_end(id)).unwrap_or(false)
+    compat::with_current_compat(|cs| cs.fds.lock().holds_write_end(id)).unwrap_or(false)
 }
 
 /// Куда свёлся `shutdown(2)`: подключённая AF_UNIX-пара или TCP.
@@ -840,7 +845,7 @@ pub fn sys_shutdown(fd: u64, how: u64) -> Result<u64, Errno> {
     use super::sock_shutdown::{self, Action, FdKind};
 
     // Снимок: вид дескриптора и (для подключённых сокетов) его объект. Лок
-    let (kind, target) = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let (kind, target) = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => (FdKind::Absent, None),
         Some(OpenObject::Socket { rx, tx }) => (
             FdKind::UnixConnected,
@@ -906,7 +911,7 @@ fn recvmsg_inet(
             return Ok(0);
         }
         let mut bytes = super::io_sys::try_user_buf(cap)?;
-        let n = super::inet_sock::tcp_read_flags(fd, &mut bytes, dontwait)?;
+        let n = super::inet_sock::tcp_recv(fd, &mut bytes, dontwait, false)?;
         scatter_iovecs(hdr.iov, hdr.iovlen, &bytes[..n])?;
         write_msghdr_out(msg_addr, 0, 0, 0)?;
         return Ok(n as u64);
@@ -914,7 +919,8 @@ fn recvmsg_inet(
     // The UDP table buffers at most 2048 bytes. Read one whole queued datagram
     // before scattering so a short iovec gets an accurate MSG_TRUNC result.
     let mut bytes = [0; 2048];
-    let (length, source) = super::inet_sock::udp_recvfrom_fd_flags(fd, &mut bytes, dontwait)?;
+    let sock = super::inet_sock::udp_sock(fd)?;
+    let (length, source) = super::inet_sock::udp_recv(&sock, &mut bytes, dontwait)?;
     let n = core::cmp::min(length, cap as usize);
     scatter_iovecs(hdr.iov, hdr.iovlen, &bytes[..n])?;
     let mut name = [0u8; 28];
@@ -963,7 +969,7 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
         return Err(Errno::EMSGSIZE);
     }
     let cap = recv_capacity(hdr.iov, hdr.iovlen)?;
-    let internet = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let internet = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         Some(OpenObject::InetUdp(_)) => Some(true),
         Some(OpenObject::InetTcp(_)) => Some(false),
         _ => None,
@@ -972,7 +978,7 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
     if let Some(udp) = internet {
         return recvmsg_inet(fd, msg_addr, flags, &hdr, cap, udp);
     }
-    let rx = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+    let rx = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
         None => Err(Errno::EBADF),
         Some(OpenObject::Socket { rx, .. }) => Ok(Arc::clone(rx)),
         Some(OpenObject::UnixListener(_)) | Some(OpenObject::UnixSocketUnbound { .. }) => {
@@ -1026,7 +1032,7 @@ pub fn sys_recvmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
                             // cmsg не доставлен — установленные fd закрываем,
                             let _ = compat::with_current_compat(|cs| {
                                 for f in installed {
-                                    let _ = cs.fds.close(f);
+                                    let _ = cs.fds.lock().close(f);
                                 }
                             });
                             return Err(e);

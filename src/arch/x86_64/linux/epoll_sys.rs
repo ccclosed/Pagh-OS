@@ -38,7 +38,7 @@ pub fn sys_eventfd2(initval: u64, flags: u64) -> Result<u64, Errno> {
     let semaphore = flags & 1 != 0;
     let state = Arc::new(Spinlock::new(initval));
     let fd = compat::with_current_compat(|cs| {
-        let fd = cs.fds.alloc_with_flags(
+        let fd = cs.fds.lock().alloc_with_flags(
             OpenObject::Eventfd {
                 val: state,
                 semaphore,
@@ -46,7 +46,7 @@ pub fn sys_eventfd2(initval: u64, flags: u64) -> Result<u64, Errno> {
             O_RDWR | (flags & O_NONBLOCK),
         )?;
         if flags & 0x80000 != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         } // EFD_CLOEXEC
         Ok::<u64, Errno>(fd as u64)
     })
@@ -62,9 +62,10 @@ pub fn sys_epoll_create1(flags: u64) -> Result<u64, Errno> {
     let fd = compat::with_current_compat(|cs| {
         let fd = cs
             .fds
+            .lock()
             .alloc_with_flags(OpenObject::Epoll { interests }, O_RDWR)?;
         if flags & 0x80000 != 0 {
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
         } // EPOLL_CLOEXEC
         Ok::<u64, Errno>(fd as u64)
     })
@@ -89,7 +90,7 @@ pub struct EpollEntry {
 /// `epoll_ctl` (233): добавить / изменить / удалить интерес в экземпляре epoll.
 pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> Result<u64, Errno> {
     // Клонировать Arc списка интересов из fd-таблицы, не держа compat-лок через
-    let interests = compat::with_current_compat(|cs| match cs.fds.get(epfd as u32) {
+    let interests = compat::with_current_compat(|cs| match cs.fds.lock().get(epfd as u32) {
         Some(OpenObject::Epoll { interests }) => Some(Arc::clone(interests)),
         _ => None,
     })
@@ -162,21 +163,26 @@ pub fn sys_epoll_wait(
         return Err(Errno::EINVAL);
     }
     let event_sz: u64 = 12; // sizeof(struct epoll_event) = 4+8
+                            // Буфер может занимать ещё не тронутые страницы анонимного mmap.
+    super::mem_sys::populate_user_out(events_ptr, maxevents * event_sz)?;
     check_user_ptr_writable(events_ptr, maxevents * event_sz)?;
 
-    let interests = compat::with_current_compat(|cs| match cs.fds.get(epfd as u32) {
+    let interests = compat::with_current_compat(|cs| match cs.fds.lock().get(epfd as u32) {
         Some(OpenObject::Epoll { interests }) => Some(Arc::clone(interests)),
         _ => None,
     })
     .flatten()
     .ok_or(Errno::EBADF)?;
 
-    let timeout_i = timeout_ms as i64;
+    let timeout_i = timeout_ms as i32;
     let deadline = if timeout_i < 0 {
         None
     } else {
         let ms = timeout_i as u64;
-        Some(crate::task::scheduler::ticks().saturating_add((ms.saturating_add(9)) / 10))
+        Some(
+            crate::task::scheduler::ticks()
+                .saturating_add(crate::arch::x86_64::apic::ms_to_ticks(ms)),
+        )
     };
 
     loop {
@@ -233,13 +239,13 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
         return 0;
     }
     let result = crate::task::compat::with_current_compat(|cs| {
-        match cs.fds.get(fd as u32) {
+        match cs.fds.lock().get(fd as u32) {
             None => EPOLLERR,
-            // AF_INET-сокеты: сообщать оба направления; curl перепроверяет через send/recv.
-            Some(OpenObject::InetTcp(_)) | Some(OpenObject::InetUdp(_)) => EPOLLIN | EPOLLOUT,
+            Some(OpenObject::InetTcp(t)) => t.readiness(events),
+            Some(OpenObject::InetUdp(u)) => u.readiness(events),
             Some(OpenObject::Stdin) => {
                 // Сообщать читаемость, только когда чтение реально может
-                if events & EPOLLIN != 0 && super::io_sys::stdin_input_available() {
+                if events & EPOLLIN != 0 && super::io_sys::stdin_ready(cs.raw_mode) {
                     EPOLLIN
                 } else {
                     0
@@ -322,6 +328,9 @@ fn poll_fd(fd: i32, events: u32) -> u32 {
                 }
             }
             Some(OpenObject::File { node, .. }) => {
+                if let Some(q) = node.notifications() {
+                    return if q.ready() { events & EPOLLIN } else { 0 };
+                }
                 // evdev: IN только при непустой очереди; fbdev: OUT всегда;
                 if node.is_evdev() {
                     if events & EPOLLIN != 0 && crate::drivers::evdev::has_events() {
@@ -355,7 +364,7 @@ pub(super) fn dump_epoll_self(epfd: u32) {
     // отпускания (poll_fd внутри берёт тот же лок).
     let entries: alloc::vec::Vec<(i32, u32, &'static str)> =
         crate::task::compat::with_current_compat(|cs| {
-            let interests = match cs.fds.get(epfd) {
+            let interests = match cs.fds.lock().get(epfd) {
                 Some(OpenObject::Epoll { interests }) => alloc::sync::Arc::clone(interests),
                 _ => return alloc::vec::Vec::new(),
             };
@@ -363,7 +372,7 @@ pub(super) fn dump_epoll_self(epfd: u32) {
                 interests.lock().iter().map(|e| (e.fd, e.events)).collect();
             snap.into_iter()
                 .map(|(fd, ev)| {
-                    let kind = match cs.fds.get(fd as u32) {
+                    let kind = match cs.fds.lock().get(fd as u32) {
                         None => "closed",
                         Some(OpenObject::Stdin) => "stdin(kbd)",
                         Some(OpenObject::Console) => "console",

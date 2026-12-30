@@ -504,6 +504,34 @@ pub fn tcp_connect_buffered(
     r
 }
 
+/// Снимок для poll/epoll и getsockname без прокачки устройства под локом fd.
+pub(crate) struct TcpStatus {
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+    pub established: bool,
+    pub readable: bool,
+    pub writable: bool,
+    pub eof: bool,
+}
+
+pub(crate) fn tcp_status(handle: SocketHandle) -> Option<TcpStatus> {
+    let g = NET.lock();
+    let s = g.as_ref()?;
+    let k = s.tcp.get(handle)?;
+    let addr = match k.remote.addr {
+        IpAddr::V4(_) => IpAddr::V4(s.cidr?.addr),
+        IpAddr::V6(_) => IpAddr::V6(s.cidr6.map_or(s.ll_addr6, |c| c.addr)),
+    };
+    Some(TcpStatus {
+        local: IpEndpoint::new(addr, k.local_port),
+        remote: k.remote,
+        established: k.ever_established(),
+        readable: k.can_recv(),
+        writable: k.can_send(),
+        eof: k.eof_visible(),
+    })
+}
+
 /// Завершилось ли TCP-рукопожатие?
 pub fn tcp_established(handle: SocketHandle) -> bool {
     let mut g = NET.lock();
@@ -543,6 +571,18 @@ pub fn tcp_recv_chunk(handle: SocketHandle, dst: &mut [u8]) -> usize {
     s.tcp
         .get_mut(handle)
         .map(|k| k.recv_slice(dst))
+        .unwrap_or(0)
+}
+
+pub fn tcp_peek_chunk(handle: SocketHandle, dst: &mut [u8]) -> usize {
+    let mut g = NET.lock();
+    let Some(s) = g.as_mut() else {
+        return 0;
+    };
+    s.step();
+    s.tcp
+        .get_mut(handle)
+        .map(|k| k.peek_slice(dst))
         .unwrap_or(0)
 }
 
@@ -655,8 +695,25 @@ pub fn udp_sendto(handle: SocketHandle, data: &[u8], remote: IpEndpoint) -> Resu
     udp::send_from(state, port, data, remote).map_err(|_| NetError::DeviceInit)
 }
 
-/// Убрать UDP-сокет из набора (вернуть буферы). Идемпотентно.
-#[allow(dead_code)]
+/// Снимок для poll и FIONREAD. Очередь пополняет netd; здесь нет I/O.
+pub fn udp_next_len(handle: SocketHandle) -> Option<usize> {
+    NET.lock().as_ref()?.udp.next_len(handle)
+}
+
+/// Для `selftest`: подать пакет на вход обычного UDP-демультиплексора
+/// по порту уже открытого тестового сокета. Внешний DNS не требуется.
+pub(crate) fn selftest_udp_input(handle: SocketHandle, src: IpEndpoint, bytes: &[u8]) -> bool {
+    let mut guard = NET.lock();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let Some(port) = state.udp.port_of(handle) else {
+        return false;
+    };
+    state.udp.demux(src, port, bytes)
+}
+
+/// Убрать UDP-сокет из набора (вернуть буферы).
 pub fn udp_remove(handle: SocketHandle) {
     let mut g = NET.lock();
     if let Some(s) = g.as_mut() {

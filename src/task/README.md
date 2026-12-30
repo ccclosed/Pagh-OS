@@ -30,6 +30,13 @@
   `kernel_thread_spawn(entry: fn())`, `yield_current()`, `exit_current() -> !`,
   `request_exit(pid)`, `next_pid()/current_pid()/set_current_pid()`, `ticks()/tick()`,
   `sleep_ticks(n)`, `check_frame(who, pid, rsp)`, `IDLE_PID=0`.
+  Новый kernel thread получает `kernel_pml4_phys`, а не текущий временный CR3
+  вызывающего. В IPC selftest сервер входит в тестовый user PML4 под
+  `without_interrupts`, возвращается на kernel CR3 **до** sleep/exit и публикует
+  `SERVER_DONE` только после этого; владелец ждёт завершения/reap потока, снимает
+  compat-ссылку и освобождает PML4 один раз. Отдельная selftest-задача может владеть
+  scratch PML4 и через sleep: тик сохраняет её CR3, но дочерние kernel-потоки его
+  не наследуют. In-QEMU регрессия: `scheduler::kernel thread spawn uses kernel PML4`.
 - `process`: `create_user_process(elf_data)`, `spawn_test_user_process()`,
   `run_linux_binary(path, argv, envp) -> Result<u64, RunError>`, `fork_linux_process(regs, clear_child_tid)`,
   `spawn_linux_thread(regs, user_rsp)`, `RunError::{ArgsTooLarge, NotFound, LoadFailed, StackFailed}`.
@@ -49,6 +56,12 @@
 - `stack`: auxv-теги `at::*`, `build_initial_stack(...)`, `StackImage`, `arg_gate` (≤256 аргументов, ≤4096 байт).
 
 ## Как работает
+
+POSIX-блокировками `fcntl` владеет таблица fd (`lock_owner`). При `CLONE_FILES`
+владелец общий, при копировании таблицы у fork он новый, закрытие любого fd
+того же inode снимает блокировки владельца, включая замену `dup2`/`dup3` и
+`FD_CLOEXEC`. Drop таблицы снимает оставшиеся блокировки. Лок таблицы берётся
+перед реестром блокировок; ожидание и чтение размера файла идут вне обоих.
 
 ### Планировщик
 - Одно CPU, строгий Round-Robin. Глобальный `READY_QUEUE: Spinlock<VecDeque<Tcb>>`.
@@ -90,6 +103,10 @@
   `PENDING_REAPS`; тик позже освобождает kernel-стек, приватный user PML4 (только при
   эксклюзивном владении — шареный CR3 = треды) и FPU-область. Реап отложен на тик,
   потому что дропающий тик исполняется НА стеке умирающей задачи.
+- `request_exit(pid)` снимает готовую/остановленную задачу и передаёт реаперу **её**
+  CR3, не CR3 убийцы. Удаление compat и снятие из очереди — без вытеснения: нельзя
+  вернуть задачу в ring 3 после удаления её TLS. Активный CR3 и пространство,
+  которое ещё держат ready/stopped/pending-reap задачи, реапер не освобождает.
 
 ### Ring 3
 - `build_ring3_frame` пишет iretq-фрейм с user CS/SS (`user_code/user_data | 3`),
@@ -122,6 +139,20 @@
   `Arc`-ом сигнальной таблицы; `/proc/<pid>/task` (`src/vfs/procfs.rs`, срез 6) листает
   живые треды группы через `compat::thread_group_pids(tgid)`, а `task/<tid>` — это тот
   же VFS-объект, что `/proc/<tid>` (контракт `docs/procfs.md` §13).
+- `CompatState.fds` — `Arc<Spinlock<FdTable>>`: `clone(CLONE_FILES)` разделяет
+  таблицу, в том числе новые open/close и FD_CLOEXEC, а clone без этого бита и
+  обычный fork копируют её. `close_range(CLOSE_RANGE_UNSHARE)` отделяет общую
+  таблицу до установки флагов или закрытия fd. Exec сначала отделяет таблицу, затем применяет
+  close-on-exec; выход одного потока не закрывает fd выживших. Порядок локов
+  `COMPAT_STATES -> fds`; guarded `OpenObject` не выходит из замыкания, I/O/yield
+  выполняются после отпускания обоих локов. Это не исправляет историческое
+  отклонение dup/fork: offset обычного файла в **разных** таблицах пока копируется,
+  а не разделяется через Linux open-file-description. In-QEMU регрессия —
+  `task::CLONE_FILES shared table and private fork lifetime`.
+- `vfork` (58) использует механизм `clone(CLONE_VM|CLONE_VFORK)` с сохранённым
+  RSP родителя. Родитель ждёт exec/exit ребёнка, память на этом пути пока COW:
+  изменения ребёнка до exec не видны родителю. `wait4` ищет детей по TGID,
+  поэтому отдельный поток может собирать статус процесса.
 - Адресное пространство (гибридный IPC S3): `CompatState.pml4` публикует физический
   PML4 процесса, `compat::compat_pml4(pid)` отдаёт его только для ненулевого
   выровненного неядерного адреса (иначе `None` — отказ, а не обход физического нуля).
@@ -204,4 +235,9 @@ sched_yield, tgkill и др.).
   fork/clone обязаны вернуть его на РОДИТЕЛЯ перед возвратом.
 - CR3-чувствительные шаги запуска — внутри `without_interrupts` (тик, увидевший чужой CR3,
   ломает планирование); ext2-чтения до guard'а, потому что могут блокироваться.
+- Файл exec/interpreter ограничен общим с загрузчиком `elf_classify::MAX_IMAGE_BYTES`
+  (320 МиБ, включая ~258-МиБ OpenCode Linux/musl). С 32 МиБ временный буфер
+  `ImageBytes` сначала запрашивает непрерывные кадры PMM через HHDM: повторный
+  exec не зависит от фрагментации кучи. Запасной путь — `try_reserve_exact`;
+  сумма `PT_LOAD` проверяется до создания PML4. Короткое чтение — ошибка.
 - futex-очереди — тикетные, кооперативные, ключ `(pml4_phys, uaddr)`.

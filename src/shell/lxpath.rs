@@ -10,6 +10,34 @@ pub const DEFAULT_PATH: &str = "/mnt/usr/bin:/usr/bin:/bin";
 /// Каталоги [`DEFAULT_PATH`] по отдельности — чтобы не разбирать строку на
 pub const DEFAULT_DIRS: [&str; 3] = ["/mnt/usr/bin", "/usr/bin", "/bin"];
 
+/// Временное окружение `lxrun NAME=value ... program args...`. Только ведущие
+/// присваивания; после имени программы даже `K=V` остаётся аргументом.
+pub fn launch_env<'a, 'b>(
+    defaults: &[&'a [u8]],
+    args: &'b [&'a str],
+) -> (Vec<&'a [u8]>, &'b [&'a str]) {
+    let mut env = defaults.to_vec();
+    let mut rest = args;
+    while let Some((word, tail)) = rest.split_first() {
+        let Some((key, _)) = word.split_once('=') else {
+            break;
+        };
+        if key.is_empty()
+            || !key
+                .bytes()
+                .enumerate()
+                .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+        {
+            break;
+        }
+        let prefix = &word.as_bytes()[..key.len() + 1];
+        env.retain(|s| !s.starts_with(prefix));
+        env.push(word.as_bytes());
+        rest = tail;
+    }
+    (env, rest)
+}
+
 /// Содержит ли имя программы `/` (то есть задан путь, а не имя для поиска).
 pub fn is_bare_name(token: &str) -> bool {
     !token.contains('/')

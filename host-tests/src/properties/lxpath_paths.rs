@@ -23,6 +23,33 @@ use crate::lxpath::{
 };
 use proptest::prelude::*;
 
+#[test]
+fn assignments_are_local_and_stop_at_the_program() {
+    use crate::lxpath::launch_env;
+    let defaults: &[&[u8]] = &[b"TERM=xterm", b"PATH=/bin", b"PATH_EXTRA=keep"];
+    let (env, args) = launch_env(
+        defaults,
+        &["PATH=/a", "A1=", "_X=a=b", "PATH=/b", "sh", "C=D"],
+    );
+    assert_eq!(args, &["sh", "C=D"]);
+    let expected: &[&[u8]] = &[
+        b"TERM=xterm",
+        b"PATH_EXTRA=keep",
+        b"A1=",
+        b"_X=a=b",
+        b"PATH=/b",
+    ];
+    assert_eq!(env, expected);
+    for bad in ["=v", "2X=v", "a-b=x", "./bin=x", "ä=v"] {
+        let words = [bad, "foo"];
+        assert_eq!(
+            launch_env(defaults, &words),
+            (defaults.to_vec(), &words[..])
+        );
+    }
+    assert_eq!(launch_env(defaults, &[]).0, defaults);
+}
+
 /// Каталоги, из которых составляются случайные env-списки. Пустая строка и
 /// повторы включены намеренно: они проверяют пропуск пустых компонент и
 /// схлопывание дубликатов.

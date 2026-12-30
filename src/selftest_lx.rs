@@ -2478,7 +2478,8 @@ fn check_close_range() {
                 return Err("invalid range/flags did not return EINVAL");
             }
             if !compat::with_current_compat(|cs| {
-                (3..=7).all(|fd| fd == 4 || cs.fds.get(fd).is_some())
+                let fds = cs.fds.lock();
+                (3..=7).all(|fd| fd == 4 || fds.get(fd).is_some())
             })
             .unwrap_or(false)
             {
@@ -2488,9 +2489,10 @@ fn check_close_range() {
                 return Err("close over holes was not idempotent");
             }
             if !compat::with_current_compat(|cs| {
-                cs.fds.get(3).is_some()
-                    && cs.fds.get(7).is_some()
-                    && (4..=6).all(|fd| cs.fds.get(fd).is_none())
+                let fds = cs.fds.lock();
+                fds.get(3).is_some()
+                    && fds.get(7).is_some()
+                    && (4..=6).all(|fd| fds.get(fd).is_none())
             })
             .unwrap_or(false)
             {
@@ -2504,19 +2506,21 @@ fn check_close_range() {
                 return Err("UNSHARE|CLOEXEC or unsigned-int argument decoding failed");
             }
             if !compat::with_current_compat(|cs| {
-                cs.fds.get(3).is_some()
-                    && !cs.fds.is_cloexec(3)
+                let fds = cs.fds.lock();
+                fds.get(3).is_some()
+                    && !fds.is_cloexec(3)
                     && [4, 5, 7]
                         .iter()
-                        .all(|&fd| cs.fds.get(fd).is_some() && cs.fds.is_cloexec(fd))
+                        .all(|&fd| fds.get(fd).is_some() && fds.is_cloexec(fd))
             })
             .unwrap_or(false)
             {
                 return Err("CLOEXEC closed descriptors or marked a descriptor below first");
             }
-            compat::with_current_compat(|cs| cs.fds.close_cloexec());
+            compat::with_current_compat(|cs| cs.fds.lock().close_cloexec());
             if !compat::with_current_compat(|cs| {
-                cs.fds.get(3).is_some() && (4..=7).all(|fd| cs.fds.get(fd).is_none())
+                let fds = cs.fds.lock();
+                fds.get(3).is_some() && (4..=7).all(|fd| fds.get(fd).is_none())
             })
             .unwrap_or(false)
             {
@@ -2524,7 +2528,7 @@ fn check_close_range() {
             }
             if call(3, u32::MAX as u64, 2) != 0
                 || call(u32::MAX as u64, u32::MAX as u64, 0) != 0
-                || compat::with_current_compat(|cs| cs.fds.get(3).is_some()).unwrap_or(true)
+                || compat::with_current_compat(|cs| cs.fds.lock().get(3).is_some()).unwrap_or(true)
             {
                 return Err("UNSHARE or UINT_MAX range failed");
             }

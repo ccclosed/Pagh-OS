@@ -38,6 +38,9 @@ macro_rules! warn {
 #[path = "../../src/arch/x86_64/linux/errno.rs"]
 pub mod errno;
 
+#[path = "../../src/arch/x86_64/linux/record_lock.rs"]
+pub mod record_lock;
+
 #[path = "../../src/arch/x86_64/linux/stat.rs"]
 pub mod stat;
 
@@ -130,6 +133,8 @@ pub mod identity_db;
 // компилирует ядро; проба VFS живёт в `shell/commands.rs`.
 #[path = "../../src/shell/lxpath.rs"]
 pub mod lxpath;
+#[path = "../../src/shell/pipeline.rs"]
+pub mod pipeline;
 
 // `getopt` — чистый POSIX/GNU-парсер опций: группировка `-la`, `--`, длинные
 // опции, опция с аргументом (`-n5`/`-n 5`), честная ошибка на неизвестную
@@ -660,6 +665,8 @@ mod properties {
     // Shared DER chain-building helpers moved out of P47 (same reuse policy):
     // P47+ build synthetic certificates through this one implementation.
     mod chain_der;
+    mod madvise;
+    mod record_locks;
     // close_range: включительные границы, UINT_MAX и Linux-флаги.
     mod close_range;
     mod p01;
@@ -835,6 +842,7 @@ mod properties {
     // `dir/name`, отсутствие поиска для путей со `/`, и префиксный ELF-тест,
     // которым поиск отбирает кандидата (сверен с `classify_elf`).
     mod lxpath_paths;
+    mod pipeline;
     // POSIX/GNU getopt: эквивалентность кластера и отдельных флагов, `--`,
     // длинные опции, аргументы опций, неизвестные опции и отсутствие паники на
     // произвольных строках.

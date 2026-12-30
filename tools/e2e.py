@@ -159,6 +159,7 @@ MODE_DEFAULTS = {
     "groups": {"timeout": 300.0, "serial": "serial_groups.log"},
     "pagh-sh": {"timeout": 240.0, "serial": "serial_pagh_sh.log"},
     "coreutils": {"timeout": 900.0, "serial": "serial_coreutils.log"},
+    "opencode": {"timeout": 240.0, "serial": "serial_opencode.log"},
     # Stage-4 terminal window: UX (history/editing/wheel/selection/nano) and
     # lifecycle (exit/restart, 20 close+reopen cycles, two-window isolation).
     # Generous: every cycle boots a kernel shell session and runs one command.
@@ -1637,6 +1638,8 @@ class Harness:
         _, ovmf_args = resolve_ovmf(a.ovmf, self.vars_path)
         self.ovmf_args = [str(arg) for arg in ovmf_args]
         argv = ["qemu-system-x86_64", "-cpu", a.cpu, "-m", a.memory]
+        if getattr(a, "accel", None):
+            argv += ["-accel", a.accel]
         argv += ovmf_args
         # An explicit EDID preferred mode makes a geometry run resolution-explicit:
         # Limine picks it, so `--vga 1280x720` gives the guest a real 16:9
@@ -1676,6 +1679,9 @@ class Harness:
             # QEMU user-net: the guest reaches a host-side mirror on 10.0.2.2:8000
             # and, for the live mode, the outside world.
             argv += ["-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
+        elif self.mode == "opencode":
+            # QEMU otherwise adds its default user-mode NIC, even with net=False.
+            argv += ["-nic", "none"]
         if usb_storage_disk is not None:
             # A real QEMU USB mass-storage block device, attached through the
             # kernel-owned xHCI controller. The generated image is never backed
@@ -5562,15 +5568,14 @@ def _inject_verified_exec(image: pathlib.Path, binary: pathlib.Path, name: str) 
     log(f"verified /{name} ({len(actual.stdout)} bytes) on {image}")
 
 
-def _prepare_probe_system_disk(h: "Harness", image: pathlib.Path,
-                               probe: pathlib.Path, name: str) -> None:
-    """Create a private blank system disk, let Pagh format it, then inject probe."""
+def _format_system_disk(h: "Harness", image: pathlib.Path, size_mib: int) -> None:
+    """Let Pagh create its own ext2 + WAL before any debugfs injection."""
     if not shutil.which("debugfs"):
         raise SetupError("debugfs is required to inject the guest probe")
     image.parent.mkdir(parents=True, exist_ok=True)
     with image.open("wb") as fh:
-        fh.truncate(64 * 1024 * 1024)
-    log("first boot formats a private 64 MiB system ext2 image")
+        fh.truncate(size_mib * 1024 * 1024)
+    log(f"first boot formats a private {size_mib} MiB system ext2 image")
     h.boot(need_keyboard=True, disk=image, net=False)
     assert h.guest is not None and h.kb is not None
     if not wait_for_shell(h.guest, h.kb, h.a, h.a.boot_timeout):
@@ -5592,8 +5597,59 @@ def _prepare_probe_system_disk(h: "Harness", image: pathlib.Path,
     h.guest = None
     h.kb.close()
     h.kb = None
+
+
+def _prepare_probe_system_disk(h: "Harness", image: pathlib.Path,
+                               probe: pathlib.Path, name: str) -> None:
+    _format_system_disk(h, image, 64)
     # An executable mode alone does not prove that the ELF was copied intact.
     _inject_verified_exec(image, probe, name)
+
+
+def mode_opencode(h: Harness) -> tuple[str, int]:
+    """Verify a normal CLI launch and resume across two independent guests."""
+    import opencode_e2e as oc
+
+    try:
+        assets = pathlib.Path(h.a.runtime_dir).resolve()
+        runtime = oc.prepare(assets, h.a.fetch)
+        output = pathlib.Path(tempfile.mkdtemp(prefix="opencode-", dir=CACHE))
+        h.metrics["screenshots"] = str(output)
+        h.metrics["opencode_sha256"] = oc.CLI_SHA256
+        log(f"OpenCode screenshots and first serial log: {output}")
+        image = h.run_dir / "system.img"
+        _format_system_disk(h, image, 1024)
+        oc.install(image, runtime)
+        marker = "pagh" + os.urandom(5).hex()
+        h.metrics["marker"] = marker
+        session = None
+        for phase in ("first", "resume"):
+            h.boot(net=False, disk=image)
+            kb = h.kb = QemuShotKeyboard(h.monitor, h.a.key_delay)
+            kb.connect()
+            guest = h.guest
+            if not wait_for_shell(guest, kb, h.a, h.a.boot_timeout):
+                raise HarnessError(f"{phase}: no shell prompt")
+            if wait_for(guest, [r"(?m)^pagh:/>"], 30, tick=0.2) is None:
+                raise HarnessError(f"{phase}: shell did not finish starting")
+            session = oc.interact(h, output, marker, session)
+            kb.close()
+            h.kb = None
+            guest.stop()
+            oc.check_serial(guest.serial())
+            if phase == "first":
+                shutil.copyfile(h.serial_log, output / "first.log")
+                h.verify_boot()
+                h.guest = None
+            oc.check_database(image, marker, session)
+            h.metrics["session_id"] = session
+            h.check(f"{phase}: SQLite integrity, version and user message", True, session)
+        return "PASS", EXIT_PASS
+    except (oc.SetupFailure, ImportError) as exc:
+        raise SetupError(f"opencode: {exc}") from exc
+    except (oc.Failure, OSError, subprocess.TimeoutExpired) as exc:
+        h.check("OpenCode", False, str(exc))
+        raise HarnessError(str(exc)) from exc
 
 
 def mode_pagh_sh(h: "Harness") -> tuple[str, int]:
@@ -6050,6 +6106,7 @@ MODES = {
     "netperms": mode_netperms,
     "pagh-sh": mode_pagh_sh,
     "coreutils": mode_coreutils,
+    "opencode": mode_opencode,
     "usb-storage": mode_usb_storage,
     "smoke": mode_smoke,
     "boot-check": mode_boot_check,
@@ -6082,9 +6139,10 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--stage-dir", default=None,
                         help="boot tree directory (default iso_root)")
     q = common.add_argument_group("qemu")
-    q.add_argument("--cpu", default=os.environ.get("PAGH_QEMU_CPU", "max"),
+    q.add_argument("--accel", choices=("kvm", "tcg"), help="QEMU accelerator (opencode: kvm)")
+    q.add_argument("--cpu", default=os.environ.get("PAGH_QEMU_CPU"),
                    help="QEMU CPU model (default max: the TLS path needs RDSEED/RDRAND)")
-    q.add_argument("--memory", default="1024M")
+    q.add_argument("--memory", help="guest RAM (default 1024M, opencode: 4096M)")
     q.add_argument("--vga", default="",
                    help="force the emulated VGA EDID preferred mode (WxH, e.g. "
                         "1280x720); Limine then picks it as the framebuffer mode. "
@@ -6309,6 +6367,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="USB BOT/SCSI acceptance: attach a generated FAT32 MBR image and run "
              "the freestanding ring-3 read-only mount/read/statfs/write/umount probe")
 
+    oc = sub.add_parser("opencode", parents=[common],
+                        help="OpenCode 2.6.6 TUI, keyboard and SQLite across a cold restart")
+    oc.add_argument("--runtime-dir", default=CACHE / "oc-native",
+                    help="verified CLI and Alpine runtime (default .cache/oc-native)")
+    oc.add_argument("--fetch", action="store_true",
+                    help="download missing pinned runtime archives on the host")
     sub.add_parser("pagh-sh", parents=[common],
                    help="static-musl userspace shell: Command spawn/wait, PATH, "
                         "exec failures, child stdin and return to the kernel console")
@@ -6346,6 +6410,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     mode = args.mode
+    if mode == "opencode":
+        args.accel = args.accel or "kvm"
+        args.cpu = args.cpu or ("host,-avx,-avx2,-xsave" if args.accel == "kvm"
+                                else "max,-avx,-avx2,-xsave")
+        args.memory = args.memory or "4096M"
+    else:
+        args.cpu = args.cpu or "max"
+        args.memory = args.memory or "1024M"
     # Sub-scale refusal is decided BEFORE any build/stage work: it is a property of
     # the request, not of the tree, so a broken or mid-edit working tree must not
     # mask it as a build error (issue #17 follow-up; see BIGINDEX_MIN_STANZAS).
@@ -6403,7 +6475,7 @@ def main(argv: list[str] | None = None) -> int:
         # trustworthy storage verdict, so do not allow the optional legacy
         # behaviour used by older modes here.
         args.require_boot_proof = True
-    if mode in ("pagh-sh", "coreutils"):
+    if mode in ("pagh-sh", "coreutils", "opencode"):
         if args.disk or getattr(args, "nvme", False) or args.reuse_scratch_disk:
             print(f"[e2e] {mode}: --disk/--nvme/--reuse-scratch-disk are not supported; "
                   "this mode owns a private temporary system image.", file=sys.stderr)

@@ -186,9 +186,9 @@ fn fd_target(fd: u32, object: &OpenObject) -> String {
 
 fn fd_snapshot(pid: u64) -> Vec<(u32, String)> {
     compat::with_pid_compat(pid, |cs| {
-        let capacity = cs.fds.capacity() as u32;
+        let capacity = cs.fds.lock().capacity() as u32;
         (0..capacity)
-            .filter_map(|fd| cs.fds.get(fd).map(|obj| (fd, fd_target(fd, obj))))
+            .filter_map(|fd| cs.fds.lock().get(fd).map(|obj| (fd, fd_target(fd, obj))))
             .collect()
     })
     .unwrap_or_default()
@@ -215,15 +215,16 @@ fn fdinfo_dir(pid: u64) -> Arc<dyn VfsNode> {
 /// объект позже, вне лока реестра).
 fn open_fds(pid: u64) -> Vec<u32> {
     compat::with_pid_compat(pid, |cs| {
-        (0..cs.fds.capacity() as u32)
-            .filter(|fd| cs.fds.get(*fd).is_some())
+        let fds = cs.fds.lock();
+        (0..fds.capacity() as u32)
+            .filter(|fd| fds.get(*fd).is_some())
             .collect()
     })
     .unwrap_or_default()
 }
 
 fn fd_is_open(pid: u64, fd: u32) -> bool {
-    compat::with_pid_compat(pid, |cs| cs.fds.get(fd).is_some()).unwrap_or(false)
+    compat::with_pid_compat(pid, |cs| cs.fds.lock().get(fd).is_some()).unwrap_or(false)
 }
 
 impl VfsNode for ProcDir {
@@ -795,8 +796,8 @@ struct FdInfoSnap {
 
 impl FdInfoSnap {
     fn from(cs: &CompatState, fd: u32) -> Option<Self> {
-        let flags = cs.fds.fdinfo_flags(fd)?;
-        match cs.fds.get(fd)? {
+        let flags = cs.fds.lock().fdinfo_flags(fd)?;
+        match cs.fds.lock().get(fd)? {
             OpenObject::File { node, path, offset } => Some(FdInfoSnap {
                 pos: *offset,
                 flags,
@@ -822,22 +823,7 @@ impl FdInfoSnap {
 
 /// Отображает путь VFS ядра в id, который назначает `/proc/*/mountinfo`:
 fn mount_id_for_path(path: &str) -> u64 {
-    if path.starts_with("/memfd:") {
-        return 0;
-    }
-    let mut best: Option<(usize, u64)> = None;
-    for (index, entry) in super::mount_snapshot().iter().enumerate() {
-        let point = entry.point.as_str();
-        let matches = point == "/"
-            || path == point
-            || path
-                .strip_prefix(point)
-                .is_some_and(|rest| rest.starts_with('/'));
-        if matches && best.map_or(true, |(len, _)| point.len() > len) {
-            best = Some((point.len(), index as u64 + 1));
-        }
-    }
-    best.map(|(_, id)| id).unwrap_or(0)
+    super::mount_id_for_path(&super::mount_snapshot(), path)
 }
 
 /// Запаркована ли целевая задача stop-сигналом? Для `/proc` это ядро различает
@@ -896,7 +882,7 @@ impl StatusSnap {
             umask: cs.umask,
             tgid: cs.tgid,
             ppid: cs.ppid,
-            fd_size: cs.fds.capacity() as u64,
+            fd_size: cs.fds.lock().capacity() as u64,
             sig_pending: cs.sig_pending,
             sig_blocked: cs.sig_blocked,
             sig_ign,

@@ -234,7 +234,9 @@ pub fn sys_wait4(pid: u64, status: u64, options: u64, rusage: u64) -> Result<u64
     if rusage != 0 {
         check_user_ptr_writable(rusage, RUSAGE_SIZE)?
     }
-    let parent = crate::task::scheduler::current_pid();
+    // fork записывает в ppid группу потоков. Любой поток этой группы
+    // вправе дождаться ребёнка, включая отдельный поток reaper.
+    let parent = crate::task::compat::current_tgid();
     loop {
         // Порядок отчёта: реальный выход перекрывает смену состояния (путь
         if let Some((child, code)) = crate::task::compat::reap_child(parent, wanted) {
@@ -307,7 +309,10 @@ fn runerr(e: crate::task::process::RunError) -> Errno {
     match e {
         crate::task::process::RunError::ArgsTooLarge => Errno::E2BIG,
         crate::task::process::RunError::NotFound => Errno::ENOENT,
-        crate::task::process::RunError::LoadFailed(_) => Errno::ENOEXEC,
+        crate::task::process::RunError::LoadFailed(reason) => {
+            crate::warn!("exec failed: {}", reason);
+            Errno::ENOEXEC
+        }
         crate::task::process::RunError::StackFailed => Errno::ENOMEM,
         crate::task::process::RunError::AccessDenied => Errno::EACCES,
     }
@@ -399,9 +404,23 @@ const CLONE_SUPPORTED: u64 = 0xff
     | CLONE_CHILD_SETTID
     | CLONE_DETACHED;
 const CLONE_VFORK: u64 = 0x4000;
-const FORK_SUPPORTED: u64 = 0xff | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+const FORK_SUPPORTED: u64 =
+    0xff | CLONE_FILES | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
 /// vfork/`posix_spawn` (`CLONE_VM|CLONE_VFORK`, без CLONE_THREAD) использует
 const VFORK_SUPPORTED: u64 = FORK_SUPPORTED | CLONE_VM | CLONE_VFORK;
+
+/// `vfork(2)` не принимает аргументов. Нулевой child_stack означает
+/// сохранённый user RSP вызывающей задачи, как у обычного fork.
+pub fn sys_vfork(regs: &mut SavedRegs) -> Result<u64, Errno> {
+    sys_clone(
+        regs,
+        CLONE_VM | CLONE_VFORK | 17, /* SIGCHLD */
+        0,
+        0,
+        0,
+        0,
+    )
+}
 
 /// `fork(2)` не принимает аргументов: тот же COW-путь, что `clone(SIGCHLD, 0)`.
 /// Нулевой child_stack сохраняет user RSP из слота кадра по +120.
@@ -450,11 +469,12 @@ pub fn sys_clone(
             }
             let child =
                 crate::task::process::spawn_linux_thread(regs, stack).map_err(|_| Errno::ENOMEM)?;
-            if !crate::task::compat::clone_current_compat(
+            if !crate::task::compat::clone_current_compat_with_files(
                 child,
                 tls_value,
                 clear,
                 crate::memory::vmm::current_pml4_phys(),
+                flags & CLONE_FILES != 0,
             ) {
                 // У родителя нет compat-состояния: никогда не оставлять
                 crate::task::scheduler::remove_ready_pids(&[child]);
@@ -478,10 +498,7 @@ pub fn sys_clone(
             crate::debug!("[clone] unsupported vfork flags {:#x} -> ENOSYS", flags);
             return Err(Errno::ENOSYS);
         }
-        // musl `__clone` передаёт стек ребёнка явно; glibc posix_spawn — свой
-        if child_stack == 0 {
-            return Err(Errno::EINVAL);
-        }
+        // posix_spawn может передать отдельный стек; vfork наследует RSP.
         let clear = if flags & CLONE_CHILD_CLEARTID != 0 {
             child_tid
         } else {
@@ -504,6 +521,7 @@ pub fn sys_clone(
             clear,
             parent_tid_out,
             child_tid_out,
+            flags & CLONE_FILES != 0,
         )
         .map_err(|e| {
             crate::error!("[linux] vfork failed: {:?}", e);
@@ -542,12 +560,17 @@ pub fn sys_clone(
     } else {
         0
     };
-    let (child, _child_pml4) =
-        crate::task::process::fork_linux_process(regs, clear, parent_tid_out, child_tid_out)
-            .map_err(|e| {
-                crate::error!("[linux] fork failed: {:?}", e);
-                e
-            })?;
+    let (child, _child_pml4) = crate::task::process::fork_linux_process_with_files(
+        regs,
+        clear,
+        parent_tid_out,
+        child_tid_out,
+        flags & CLONE_FILES != 0,
+    )
+    .map_err(|e| {
+        crate::error!("[linux] fork failed: {:?}", e);
+        e
+    })?;
     Ok(child)
 }
 const FUTEX_WAITERS: u32 = 0x8000_0000;

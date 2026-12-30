@@ -264,8 +264,68 @@ pub enum RunError {
     AccessDenied,
 }
 
-/// Прочитать всё содержимое файла ext2, достижимого через VFS по `path`.
-fn read_file_all(path: &str) -> Result<Vec<u8>, RunError> {
+/// Временный буфер ELF — живёт только до окончания загрузки.
+enum ImageBytes {
+    Heap(Vec<u8>),
+    Frames { base: u64, pages: usize, len: usize },
+}
+
+impl ImageBytes {
+    // Большой ELF занимает больше половины фиксированной кучи; уже после
+    // первого запуска её крупнейшая свободная дыра может быть меньше образа.
+    // Оставляем кучу под метаданные и пробуем отдельно временный буфер PMM.
+    fn new(size: usize) -> Result<Self, RunError> {
+        if size >= 32 * 1024 * 1024 {
+            let pages = size.div_ceil(PAGE_SIZE as usize);
+            if let Some(base) = pmm::alloc_frames_contiguous(pages) {
+                // SAFETY: все pages кадров принадлежат новому буферу в HHDM.
+                unsafe { core::ptr::write_bytes(vmm::phys_to_virt(base) as *mut u8, 0, size) };
+                return Ok(Self::Frames {
+                    base,
+                    pages,
+                    len: size,
+                });
+            }
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| RunError::LoadFailed("ELF: out of memory"))?;
+        data.resize(size, 0);
+        Ok(Self::Heap(data))
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(data) => data,
+            // SAFETY: единственный владелец непрерывных, инициализированных кадров.
+            Self::Frames { base, len, .. } => unsafe {
+                core::slice::from_raw_parts_mut(vmm::phys_to_virt(*base) as *mut u8, *len)
+            },
+        }
+    }
+}
+
+impl core::ops::Deref for ImageBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Heap(data) => data,
+            // SAFETY: HHDM доступен во всех CR3, кадры живут до Drop.
+            Self::Frames { base, len, .. } => unsafe {
+                core::slice::from_raw_parts(vmm::phys_to_virt(*base) as *const u8, *len)
+            },
+        }
+    }
+}
+
+impl Drop for ImageBytes {
+    fn drop(&mut self) {
+        if let Self::Frames { base, pages, .. } = self {
+            pmm::free_frames_contiguous(*base, *pages);
+        }
+    }
+}
+
+fn read_file_all(path: &str) -> Result<ImageBytes, RunError> {
     // Разыменовывать символические ссылки: образ Debian обычно достижим через
     // Обход проверяет креденшелы: `execve(2)` не должен достигать образа через
     let may_search = |node: &Arc<dyn crate::vfs::VfsNode>| {
@@ -282,25 +342,21 @@ fn read_file_all(path: &str) -> Result<Vec<u8>, RunError> {
         return Err(RunError::NotFound);
     }
 
-    // `i_size` контролируется образом: атакующий может смонтировать файл,
-    const MAX_EXEC_IMAGE: usize = 256 * 1024 * 1024;
+    // `i_size` контролируется образом. Тот же предел, что у ELF-загрузчика:
+    // иначе допустимый большой ELF отвергается ещё до классификации.
     let size = node.size() as usize;
-    if size > MAX_EXEC_IMAGE {
+    if size as u64 > ElfLoader::MAX_IMAGE_BYTES {
         return Err(RunError::LoadFailed("ELF: image too large"));
     }
-    let mut data = Vec::new();
-    data.try_reserve_exact(size)
-        .map_err(|_| RunError::LoadFailed("ELF: image too large"))?;
-    data.resize(size, 0u8);
+    let mut data = ImageBytes::new(size)?;
     let mut off: usize = 0;
     while off < size {
-        match node.read(off as u64, &mut data[off..]) {
-            Ok(0) => break, // короткое чтение / EOF
+        match node.read(off as u64, &mut data.bytes_mut()[off..]) {
+            Ok(0) => return Err(RunError::LoadFailed("ELF: short read")),
             Ok(n) => off += n,
             Err(_) => return Err(RunError::NotFound),
         }
     }
-    data.truncate(off);
     Ok(data)
 }
 
@@ -355,7 +411,7 @@ fn elf_interpreter_path(data: &[u8]) -> Result<Option<String>, RunError> {
 }
 
 /// Разрешить ELF-интерпретатор: вернуть **гостевой** путь интерпретатора,
-fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, Vec<u8>)>, RunError> {
+fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, ImageBytes)>, RunError> {
     let Some(path) = elf_interpreter_path(data)? else {
         return Ok(None);
     };
@@ -435,10 +491,22 @@ pub fn run_linux_binary(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<u6
 
 /// [`run_linux_binary`] с явной идентичностью запускаемого процесса.
 pub fn run_linux_binary_as(
+    creds: Creds,
+    path: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<u64, RunError> {
+    run_linux_binary_with_fds(creds, path, argv, envp, FdTable::with_standard_streams())
+}
+
+/// Те же проверки пути и учётных данных для запуска с перенаправлением
+/// потоков. Таблица принадлежит процессу уже при публикации CompatState.
+pub(crate) fn run_linux_binary_with_fds(
     mut creds: Creds,
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    fds: FdTable,
 ) -> Result<u64, RunError> {
     // Разрешить путь один раз: узел нужен и для проверок не-root сессии, и для
     let resolved = resolve_exec_path(path);
@@ -460,7 +528,7 @@ pub fn run_linux_binary_as(
     if let Some(node) = node {
         creds = creds.exec_setid(node.mode(), node.owner());
     }
-    run_linux_binary_inner(creds, path, argv, envp)
+    run_linux_binary_inner(creds, path, argv, envp, fds)
 }
 
 fn run_linux_binary_inner(
@@ -468,6 +536,7 @@ fn run_linux_binary_inner(
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    fds: FdTable,
 ) -> Result<u64, RunError> {
     // ── 1. Гейт аргументов (R7.5) ────────────────────────────────────────────
     if !arg_gate(argv) {
@@ -487,7 +556,7 @@ fn run_linux_binary_inner(
     // ── 3–6. Запуск, чувствительный к CR3, с выключенными прерываниями ─────────
     crate::arch::cpu::without_interrupts(|| {
         // 3. Загрузить ELF в свежий пользовательский PML4 (сегменты USER_ACCESSIBLE, R7.6).
-        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| d.as_slice()))?;
+        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| &d[..]))?;
         let elf = loaded.elf;
 
         // 4. Построить начальный SysV-стек и отобразить его (USER_ACCESSIBLE, R7.6).
@@ -519,7 +588,7 @@ fn run_linux_binary_inner(
         let kstack_top = setup_task_kernel_stack(pid).map_err(RunError::LoadFailed)?;
 
         let mut state = CompatState::new(
-            FdTable::with_standard_streams(),
+            fds,
             Arc::new(crate::sync::spinlock::Spinlock::new(VmRegionSet::new(
                 elf.initial_brk,
                 USER_MMAP_BASE,
@@ -620,7 +689,7 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
         .map(|(_, disk_path, _)| path_ino(disk_path))
         .unwrap_or(0);
     crate::arch::cpu::without_interrupts(|| {
-        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| d.as_slice()))?;
+        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| &d[..]))?;
         let elf = loaded.elf;
         let aux = AuxInputs {
             phdr: elf.phdr_vaddr,
@@ -657,17 +726,21 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
                 .expect("IPC window is non-empty"),
             ));
             st.fs_base = 0;
+            st.sig_altstack = Default::default();
             st.tid = pid;
             st.nosys_logged.clear();
             st.exit_code = None;
-            // Вычистка close-on-exec (на ней держится error-pipe fork у libuv) +
-            st.fds.close_cloexec();
+            // При CLONE_FILES отделить таблицу до close-on-exec. Единственный
+            // владелец сохраняет ту же таблицу и блокировки открытых файлов.
+            if Arc::strong_count(&st.fds) != 1 {
+                let copy = st.fds.lock().clone();
+                st.fds = Arc::new(crate::sync::spinlock::Spinlock::new(copy));
+            }
+            let mut fds = st.fds.lock();
+            fds.close_cloexec();
             // Что свежий образ реально видит на stdio — отвечает, подключил ли
-            st.exec_stdio = [
-                st.fds.describe_fd(0),
-                st.fds.describe_fd(1),
-                st.fds.describe_fd(2),
-            ];
+            st.exec_stdio = [fds.describe_fd(0), fds.describe_fd(1), fds.describe_fd(2)];
+            drop(fds);
 
             st.exe_path = resolved.clone();
             st.cmdline = crate::vfs::procfs_format::format_cmdline(
@@ -771,24 +844,44 @@ pub fn fork_linux_process(
     parent_tid: u64,
     child_tid: u64,
 ) -> Result<(u64, u64), crate::arch::x86_64::linux::errno::Errno> {
-    fork_linux_process_inner(regs, clear_child_tid, parent_tid, child_tid, None, false)
+    fork_linux_process_with_files(regs, clear_child_tid, parent_tid, child_tid, false)
 }
 
-/// `clone(CLONE_VM | CLONE_VFORK)` — форма, которой musl и glibc реализуют
+pub fn fork_linux_process_with_files(
+    regs: &crate::arch::x86_64::linux::regs::SavedRegs,
+    clear_child_tid: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    share_files: bool,
+) -> Result<(u64, u64), crate::arch::x86_64::linux::errno::Errno> {
+    fork_linux_process_inner(
+        regs,
+        clear_child_tid,
+        parent_tid,
+        child_tid,
+        None,
+        false,
+        share_files,
+    )
+}
+
+/// `vfork` и `clone(CLONE_VM | CLONE_VFORK)` делят протокол ожидания exec/exit.
 pub fn vfork_linux_process(
     regs: &crate::arch::x86_64::linux::regs::SavedRegs,
     child_stack: u64,
     clear_child_tid: u64,
     parent_tid: u64,
     child_tid: u64,
+    share_files: bool,
 ) -> Result<u64, crate::arch::x86_64::linux::errno::Errno> {
     let (child, _child_pml4) = fork_linux_process_inner(
         regs,
         clear_child_tid,
         parent_tid,
         child_tid,
-        Some(child_stack),
+        (child_stack != 0).then_some(child_stack),
         true,
+        share_files,
     )?;
     Ok(child)
 }
@@ -800,6 +893,7 @@ fn fork_linux_process_inner(
     child_tid: u64,
     user_rsp_override: Option<u64>,
     vfork: bool,
+    share_files: bool,
 ) -> Result<(u64, u64), crate::arch::x86_64::linux::errno::Errno> {
     use crate::arch::x86_64::linux::errno::Errno;
     crate::arch::cpu::without_interrupts(|| {
@@ -833,7 +927,8 @@ fn fork_linux_process_inner(
         };
         let krsp = unsafe { build_clone_frame(child_top, regs, regs.rcx, user_rsp) };
         // Зарегистрировать CompatState ребёнка ДО постановки в очередь, чтобы его
-        if !compat::fork_current_compat(child, clear_child_tid, child_pml4) {
+        if !compat::fork_current_compat_with_files(child, clear_child_tid, child_pml4, share_files)
+        {
             return Err(Errno::EINVAL);
         }
         // Ребёнок наследует управляющий терминал родителя: консольная сессия —

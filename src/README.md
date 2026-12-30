@@ -175,6 +175,11 @@ Sinks: serial всегда, framebuffer условно. Гейты fb-зерка
   replay/atomicity/idempotence/corruption (P10–P13), virtio-blk roundtrip (P14/P16),
   net RX-ring модель (P17), ext2 (P18–P20), shell-инварианты (P21–P29).
 - Детерминизм: приватный XorShift64 с фиксированными сидами; near-OOM — skip, не fail.
+- Scratch-маппинги сигналов/tty/netdata/VMM/COW и ELF rollback исполняются в приватном user PML4
+  (`with_scratch_user_space`): снятие листа через `unmap` не освобождает PT/PD/PDPT,
+  поэтому после возврата исходного CR3 helper освобождает всё приватное дерево.
+  Общую верхнюю половину ядра он не трогает; новые kernel-потоки не наследуют scratch
+  CR3. `selftest 2` должен вернуть все кадры в каждом проходе, не только во втором.
 
 ## Зависимости крейта (кратко)
 

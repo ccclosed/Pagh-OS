@@ -144,6 +144,69 @@ const MAP_FIXED: u32 = 0x10;
 /// Биты-подсказки/только-учёт, принимаются и игнорируются:
 const MAP_IGNORED: u32 = 0x800 | 0x1000 | 0x4000 | 0x8000 | 0x2_0000;
 
+struct DiskFile {
+    node: Arc<dyn VfsNode>,
+    may_write: bool,
+}
+impl core::fmt::Debug for DiskFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DiskFile")
+    }
+}
+impl super::mem::MappingFile for DiskFile {
+    fn sync(&self) -> Result<(), Errno> {
+        self.node.sync_file().map_err(|_| Errno::EIO)
+    }
+    fn may_write(&self) -> bool {
+        self.may_write
+    }
+}
+
+fn mapped_files(base: u64, end: u64) -> Vec<super::mem::SharedFile> {
+    compat::with_current_compat(|cs| {
+        cs.vm
+            .lock()
+            .mmaps
+            .iter()
+            .filter(|m| m.base < end && m.base + m.pages * PAGE_SIZE > base)
+            .filter_map(|m| m.backing.as_ref()?.shared.clone())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn sync_mappings() -> Result<(), Errno> {
+    for file in mapped_files(0, USER_ADDR_MAX) {
+        file.0.sync()?;
+    }
+    Ok(())
+}
+
+pub fn sys_msync(addr: u64, len: u64, flags: u64) -> Result<u64, Errno> {
+    let pages = user_pages(addr, len)?;
+    if flags & !7 != 0 || flags & 5 == 5 {
+        return Err(Errno::EINVAL);
+    }
+    if pages == 0 {
+        return Ok(0);
+    }
+    let end = addr + pages * PAGE_SIZE;
+    if !compat::with_current_compat(|cs| {
+        matches!(
+            plan_munmap(addr, len, &cs.vm.lock().mmaps),
+            MunmapPlan::Unmap { .. }
+        )
+    })
+    .unwrap_or(false)
+    {
+        return Err(Errno::ENOMEM);
+    }
+    for file in mapped_files(addr, end) {
+        file.0.sync()?;
+    }
+    Ok(0)
+}
+
 /// `mmap` (9): отобразить приватный регион (R4.1, R4.2) в трёх формах, которые
 pub fn sys_mmap(
     addr: u64,
@@ -184,8 +247,20 @@ pub fn sys_mmap(
             return Err(Errno::EBADF);
         }
         match super::io_sys::file_backing_for_fd(fd as u32) {
-            Some((n, path)) => {
+            Some((n, path, flags)) => {
+                // У memfd тоже есть идентичность для fcntl, но его кадрами
+                // владеет сам файл через shared_page, без дискового кэша.
+                let disk = shared && !n.is_memfd() && n.lock_identity().is_some();
+                if disk && (flags & 3 == 1 || (prot & 2 != 0 && flags & 3 != 2)) {
+                    return Err(Errno::EACCES);
+                }
                 backing = Some(MmapBacking {
+                    shared: disk.then(|| {
+                        super::mem::SharedFile(Arc::new(DiskFile {
+                            node: n.clone(),
+                            may_write: flags & 3 == 2,
+                        }))
+                    }),
                     path,
                     // Та же идентичность, что `stat(2)`/`fdinfo` сообщают для
                     ino: super::io_sys::node_ino(&n),
@@ -355,8 +430,7 @@ fn mmap_shared(
     }
     if !anon {
         match node.as_ref() {
-            Some(n) if n.is_memfd() => {}
-            // MAP_SHARED обычного файла превращал бы чужие записи в видимые, не
+            Some(n) if n.is_memfd() || n.lock_identity().is_some() => {}
             _ => return Err(Errno::EINVAL),
         }
     }
@@ -366,6 +440,26 @@ fn mmap_shared(
         .ok_or(Errno::ENOMEM)?;
     let span = pages.checked_mul(PAGE_SIZE).ok_or(Errno::ENOMEM)?;
     let first_page = off / PAGE_SIZE;
+    // До COMPAT_STATES: чтение ext2 может уступить CPU. У каждого временного
+    // кадра собственная ссылка, не зависящая от truncate/unlink другого потока.
+    let mut prepared = Vec::new();
+    if let Some(n) = node
+        .as_ref()
+        .filter(|n| !n.is_memfd() && n.lock_identity().is_some())
+    {
+        if off
+            .checked_add(len)
+            .is_none_or(|end| end > n.size().next_multiple_of(PAGE_SIZE))
+        {
+            return Err(Errno::EINVAL);
+        }
+        if pages > 4096 {
+            return Err(Errno::ENOMEM);
+        }
+        for i in 0..pages {
+            prepared.push(n.pin_file_page(first_page + i).map_err(|_| Errno::ENOMEM)?);
+        }
+    }
 
     let base = compat::with_current_compat(|cs| -> Result<u64, Errno> {
         let vm = &mut cs.vm.lock();
@@ -399,7 +493,11 @@ fn mmap_shared(
                 zero_frame(frame);
                 frame
             } else {
-                match node.as_ref().and_then(|n| n.shared_page(first_page + i)) {
+                match prepared
+                    .get(i as usize)
+                    .map(|p| p.0)
+                    .or_else(|| node.as_ref().and_then(|n| n.shared_page(first_page + i)))
+                {
                     Some(frame) => frame,
                     None => {
                         unwind(&mapped);
@@ -676,8 +774,13 @@ pub fn sys_munmap(addr: u64, len: u64) -> Result<u64, Errno> {
     if unmap_ipc_window(addr, len)? {
         return Ok(0);
     }
-    compat::with_current_compat(|cs| munmap_impl(&mut cs.vm.lock(), addr, len))
-        .unwrap_or(Err(Errno::EINVAL))
+    let files = mapped_files(addr, addr + pages * PAGE_SIZE);
+    let result = compat::with_current_compat(|cs| munmap_impl(&mut cs.vm.lock(), addr, len))
+        .unwrap_or(Err(Errno::EINVAL))?;
+    for file in files {
+        file.0.sync()?;
+    }
+    Ok(result)
 }
 
 /// Снять диапазон, выданный IPC-окну (`SYS_FMAP`-маппинг схемы).
@@ -941,6 +1044,58 @@ fn cut_regions(regions: &mut Vec<MmapRegion>, base: u64, pages: u64) {
     *regions = out;
 }
 
+/// `madvise` (28): private-anonymous DONTNEED действительно отбрасывает PTE,
+/// сохраняя регион и prot для нулевого refault. Ложный успех оставлял аллокатору
+/// Bun/JSC старые bitmap/hash-страницы и приводил к повреждению его метаданных.
+pub fn sys_madvise(addr: u64, len: u64, advice: u64) -> Result<u64, Errno> {
+    use super::mem::{anonymous_discard_covers, plan_madvise, MadviseAction};
+    let (end, action) = plan_madvise(addr, len, advice)?;
+    if addr == end {
+        return Ok(0);
+    }
+    compat::with_current_compat(|cs| {
+        let vm = cs.vm.lock();
+        if action == MadviseAction::Hint {
+            // Linux разрешает игнорировать эти подсказки; пустота/PROT_NONE
+            // внутри известного mmap не требуют подпирать его физической RAM.
+            let mut page = addr;
+            while page < end {
+                if let Some(r) = vm.mmaps.iter().find(|r| {
+                    r.base <= page
+                        && page < r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE))
+                }) {
+                    page = end.min(r.base + r.pages * PAGE_SIZE);
+                } else if vm.brk_lazy_from <= page && page < vm.current_brk {
+                    page = end.min((vm.current_brk + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+                } else if vmm::page_flags(page).is_some() {
+                    page += PAGE_SIZE;
+                } else {
+                    return Err(Errno::ENOMEM);
+                }
+            }
+            return Ok(0);
+        }
+        if !anonymous_discard_covers(&vm, addr, end) {
+            // Пока нет refault из ELF/обычного файла: не обещаем его успешный
+            // discard и не подменяем файловые байты нулями.
+            return Err(Errno::EINVAL);
+        }
+        let forbidden = vmm::MMIO_BIT | vmm::SHARED_BIT | vmm::IPC_BIT;
+        for page in (addr..end).step_by(PAGE_SIZE as usize) {
+            if vmm::walk_pte(page).is_some_and(|pte| pte.flags().intersects(forbidden)) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        for page in (addr..end).step_by(PAGE_SIZE as usize) {
+            // Общий release уважает COW и pin; соседние процессы и IPC-захваты
+            // не теряют свои кадры. Регион не вырезается, в отличие от munmap.
+            let _ = vmm::release_user_leaf(page);
+        }
+        Ok(0)
+    })
+    .unwrap_or(Err(Errno::EINVAL))
+}
+
 /// `mprotect` (10): сменить защиту диапазона отображённых пользовательских
 pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, Errno> {
     compat::with_current_compat(|cs| mprotect_impl(&mut cs.vm.lock(), addr, len, prot as u32))
@@ -949,6 +1104,16 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, Errno> {
 
 fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result<u64, Errno> {
     let pages = user_pages(addr, len)?;
+    for m in &vm.mmaps {
+        if m.base >= addr + pages * PAGE_SIZE || m.base + m.pages * PAGE_SIZE <= addr {
+            continue;
+        }
+        if let Some(file) = m.backing.as_ref().and_then(|b| b.shared.as_ref()) {
+            if prot == 0 || (prot & 2 != 0 && !file.0.may_write()) {
+                return Err(Errno::EACCES);
+            }
+        }
+    }
     if pages == 0 {
         return Ok(0);
     }
