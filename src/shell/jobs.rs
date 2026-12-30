@@ -11,6 +11,8 @@ pub struct Job {
     pub pid: u64,
     pub pgid: u64,
     pub command: String,
+    /// Только непосредственно запущенные стадии, в порядке конвейера.
+    pub members: Vec<u64>,
     pub stopped: bool,
 }
 
@@ -32,19 +34,21 @@ fn current_table() -> &'static Spinlock<Vec<Job>> {
 }
 
 /// Записать (или заменить) задание по pid в таблице текущей сессии.
-pub fn record(pid: u64, pgid: u64, command: String, stopped: bool) {
+pub fn record(pid: u64, pgid: u64, command: String, members: Vec<u64>) {
     let mut jobs = current_table().lock();
     if let Some(job) = jobs.iter_mut().find(|job| job.pid == pid) {
         job.pgid = pgid;
         job.command = command;
-        job.stopped = stopped;
+        job.members = members;
+        job.stopped = false;
         return;
     }
     jobs.push(Job {
         pid,
         pgid,
         command,
-        stopped,
+        members,
+        stopped: false,
     });
 }
 
@@ -63,11 +67,11 @@ pub fn snapshot() -> Vec<(u64, u64, String, bool)> {
 }
 
 /// Самое недавно записанное задание текущей сессии, если есть.
-pub fn last() -> Option<(u64, u64, String)> {
+pub fn last() -> Option<(u64, u64, String, Vec<u64>)> {
     current_table()
         .lock()
         .last()
-        .map(|job| (job.pid, job.pgid, job.command.clone()))
+        .map(|job| (job.pid, job.pgid, job.command.clone(), job.members.clone()))
 }
 
 /// Поставить флаг stopped для `pid` в таблице текущей сессии.
