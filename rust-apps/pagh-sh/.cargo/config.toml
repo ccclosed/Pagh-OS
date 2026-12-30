@@ -1,0 +1,7 @@
+# Как у остальных userspace-приложений: перекрываем bare-metal target родителя,
+# а build-std дополняем std (массивы cargo-конфигурации объединяются).
+[build]
+target = "x86_64-unknown-linux-gnu"
+
+[unstable]
+build-std = ["std", "panic_abort"]

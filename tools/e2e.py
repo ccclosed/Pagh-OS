@@ -156,6 +156,7 @@ MODE_DEFAULTS = {
     # real getgroups/setgroups/access/open decisions from ring 3 as root and as
     # uid 1000 (both with and without supplementary groups).
     "groups": {"timeout": 300.0, "serial": "serial_groups.log"},
+    "pagh-sh": {"timeout": 240.0, "serial": "serial_pagh_sh.log"},
     # Stage-4 terminal window: UX (history/editing/wheel/selection/nano) and
     # lifecycle (exit/restart, 20 close+reopen cycles, two-window isolation).
     # Generous: every cycle boots a kernel shell session and runs one command.
@@ -204,6 +205,9 @@ MODE_EVIDENCE = {
     "usb-storage": (
         r"usb-msc:|part: MBR on usb\d+:|usb-storage: mounted|UPROBE|"
         r"ext2 mounted at /mnt|pagh:/>",
+    ),
+    "pagh-sh": (
+        r"SPROBE|pagh-sh|SH_E2E_|PANIC|\[EXC|pagh:/>",
     ),
     "rndis": (
         r"usb-rndis:|net: usb-rndis|net: DHCP lease|eth0  inet|ping: reply|pkg:|pagh:/>",
@@ -1225,20 +1229,21 @@ def ppm_changed_inside(a: pathlib.Path, b: pathlib.Path,
 
 
 def wait_for(guest: Guest, patterns, timeout: float, *, tick: float = 1.5,
-             on_tick=None, label: str = "marker") -> str | None:
+             on_tick=None, label: str = "marker", start: int = 0) -> str | None:
     """Poll the serial log until one of `patterns` matches (returns it) or the
     timeout expires (returns None). Fails fast when QEMU exits (a panic/abort
-    stops the log growing, so waiting out the full timeout would just waste it)."""
+    stops the log growing, so waiting out the full timeout would just waste it).
+    ``start`` ignores earlier evidence when a command repeats the same marker."""
     deadline = time.time() + timeout
     compiled = [re.compile(p) for p in patterns]
     while time.time() < deadline:
-        text = guest.serial()
+        text = guest.serial()[start:]
         for pat in compiled:
             if pat.search(text):
                 return pat.pattern
         if guest.proc is not None and not guest.alive():
             time.sleep(1.0)  # let the last buffered bytes land
-            text = guest.serial()
+            text = guest.serial()[start:]
             for pat in compiled:
                 if pat.search(text):
                     return pat.pattern
@@ -5499,23 +5504,21 @@ def mode_netperms(h: "Harness") -> tuple[str, int]:
 # ── USB mass storage: generated FAT32 + real ring-3 read-only probe ─────────
 
 
-def _usb_probe_binary(out_dir: pathlib.Path) -> pathlib.Path:
-    """Build ``usb_probe.c`` into a private temporary ELF.
+def _freestanding_probe_binary(out_dir: pathlib.Path, name: str) -> pathlib.Path:
+    """Build a freestanding C probe into a private temporary x86_64 ELF.
 
-    The probe is deliberately compiled for the guest as a freestanding static
-    x86_64 ELF. It is not copied to ``.cache``: a storage run must be isolated
-    from a previous probe or a user disk image, just like the generated USB
-    medium itself.
+    The probe has no libc dependency and is not copied to a shared cache:
+    acceptance must not accidentally execute a previous run's binary.
     """
     host_is_x86_64 = os.uname().machine in ("x86_64", "amd64")
     compiler = ((shutil.which("gcc") or shutil.which("clang")) if host_is_x86_64
                 else (shutil.which("clang") or shutil.which("gcc")))
     if not compiler:
-        raise SetupError("usb-storage: gcc or clang is required to build tools/usb_probe.c")
-    src = TOOLS / "usb_probe.c"
+        raise SetupError(f"gcc or clang is required to build tools/{name}.c")
+    src = TOOLS / f"{name}.c"
     if not src.is_file():
-        raise SetupError(f"usb-storage: probe source missing: {src}")
-    out = out_dir / "usb_probe"
+        raise SetupError(f"probe source missing: {src}")
+    out = out_dir / name
     command = [compiler]
     if "clang" in pathlib.Path(compiler).name.lower():
         # Some hosts run the harness on ARM (including Android/Termux) but use
@@ -5523,38 +5526,48 @@ def _usb_probe_binary(out_dir: pathlib.Path) -> pathlib.Path:
         # so Clang+LLD can cross-link it without a sysroot.
         command += ["--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld"]
     elif not host_is_x86_64:
-        raise SetupError("usb-storage: gcc must target x86_64; use clang for cross-compilation")
+        raise SetupError("gcc must target x86_64; use clang for cross-compilation")
     run_checked(
         command + ["-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
                    "-fno-pie", "-no-pie", "-Os", "-o", out, src,
                    "-Wl,-e,_start", "-Wl,--build-id=none"],
-        "USB storage probe build", timeout=120,
+        f"{name} build", timeout=120,
     )
     if not out.is_file():
-        raise SetupError("usb-storage: probe build produced no ELF")
+        raise SetupError(f"{name}: probe build produced no ELF")
     elf = out.read_bytes()
     if elf[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", elf, 18)[0] != 62:
-        raise SetupError("usb-storage: built probe is not an x86_64 ELF")
+        raise SetupError(f"{name}: built probe is not an x86_64 ELF")
     return out
 
 
-def _usb_storage_prepare_system_disk(h: "Harness", image: pathlib.Path,
-                                     probe: pathlib.Path) -> None:
+def _inject_verified_exec(image: pathlib.Path, binary: pathlib.Path, name: str) -> None:
+    _debugfs_inject_exec(image, binary, name)
+    actual = subprocess.run(["debugfs", "-R", f"cat /{name}", str(image)],
+                            capture_output=True, timeout=30)
+    if actual.returncode or actual.stdout != binary.read_bytes():
+        raise SetupError(f"/{name} readback failed "
+                         f"({len(actual.stdout)} of {binary.stat().st_size} bytes)")
+    log(f"verified /{name} ({len(actual.stdout)} bytes) on {image}")
+
+
+def _prepare_probe_system_disk(h: "Harness", image: pathlib.Path,
+                               probe: pathlib.Path, name: str) -> None:
     """Create a private blank system disk, let Pagh format it, then inject probe."""
     if not shutil.which("debugfs"):
-        raise SetupError("usb-storage: debugfs is required to inject the guest probe")
+        raise SetupError("debugfs is required to inject the guest probe")
     image.parent.mkdir(parents=True, exist_ok=True)
     with image.open("wb") as fh:
         fh.truncate(64 * 1024 * 1024)
-    log("usb-storage: first boot formats a private 64 MiB system ext2 image")
+    log("first boot formats a private 64 MiB system ext2 image")
     h.boot(need_keyboard=True, disk=image, net=False)
     assert h.guest is not None and h.kb is not None
     if not wait_for_shell(h.guest, h.kb, h.a, h.a.boot_timeout):
-        raise HarnessError("usb-storage: shell never appeared during system-disk format; "
+        raise HarnessError("shell never appeared during system-disk format; "
                            f"serial tail:\n{tail(h.guest.serial())}")
     if wait_for(h.guest, [r"ext2 mounted at /mnt"], 90.0,
                 label="system ext2 mount") is None:
-        raise HarnessError("usb-storage: private system ext2 did not mount; serial tail:\n"
+        raise HarnessError("private system ext2 did not mount; serial tail:\n"
                            + tail(h.guest.serial()))
     h.verify_boot()
     # The shell can appear while the log writer is still committing its first
@@ -5562,20 +5575,109 @@ def _usb_storage_prepare_system_disk(h: "Harness", image: pathlib.Path,
     # debugfs is about to allocate in the same inode-table block.
     if wait_for(h.guest, [r"\d+ line\(s\) written to"], h.a.boot_timeout,
                 label="first boot log flush") is None:
-        raise HarnessError("usb-storage: first boot log flush did not finish")
+        raise HarnessError("first boot log flush did not finish")
     time.sleep(h.a.settle)
     h.guest.stop()
     h.guest = None
     h.kb.close()
     h.kb = None
-    _debugfs_inject_exec(image, probe, "usb_probe")
     # An executable mode alone does not prove that the ELF was copied intact.
-    actual = subprocess.run(["debugfs", "-R", "cat /usb_probe", str(image)],
-                            capture_output=True, timeout=30)
-    if actual.returncode or actual.stdout != probe.read_bytes():
-        raise SetupError(f"usb-storage: /usb_probe readback failed "
-                         f"({len(actual.stdout)} of {probe.stat().st_size} bytes)")
-    log(f"usb-storage: verified /usb_probe ({len(actual.stdout)} bytes) on {image}")
+    _inject_verified_exec(image, probe, name)
+
+
+def mode_pagh_sh(h: "Harness") -> tuple[str, int]:
+    """Run the real static-musl Command/spawn/wait path, then a console REPL."""
+    a = h.a
+    run_checked(["bash", TOOLS / "build-rust-app.sh", ROOT / "rust-apps/pagh-sh"],
+                "pagh-sh musl build", timeout=600)
+    binary = ROOT / "rust-apps/out/pagh-sh"
+    run_checked(["cargo", "build", "--manifest-path", ROOT / "rust-apps/pagh-sh/Cargo.toml",
+                 "--release", "--locked", "--target", "x86_64-unknown-linux-musl",
+                 "-Zbuild-std=std,panic_abort", "--example", "reap_probe"],
+                "shell parent wait probe build", timeout=600)
+    reaper = ROOT / "rust-apps/pagh-sh/target/x86_64-unknown-linux-musl/release/examples/reap_probe"
+    h.metrics["shell sha256"] = sha256_file(binary)
+    with tempfile.TemporaryDirectory(prefix="pagh-sh-") as temp_name:
+        temp = pathlib.Path(temp_name)
+        image = temp / "system-ext2.img"
+        probe = _freestanding_probe_binary(temp, "sh_probe")
+        try:
+            _prepare_probe_system_disk(h, image, probe, "sh_probe")
+            _inject_verified_exec(image, binary, "pagh-sh")
+            _inject_verified_exec(image, reaper, "sh_reap")
+            for name, mode in (("sh_noexec", "0100644"), ("sh_badelf", "0100755")):
+                bad = temp / name
+                bad.write_text("not an executable ELF\n")
+                _debugfs_inject_exec(image, bad, name)
+                run_checked(["debugfs", "-w", "-R", f"sif /{name} mode {mode}", image],
+                            f"set {name} mode", timeout=30)
+                stat = _debugfs_stat(image, name) or ""
+                if f"Mode:  {mode[-4:]}" not in stat:
+                    raise SetupError(f"{name}: unexpected mode after injection: {stat}")
+            h.boot(need_keyboard=True, disk=image, net=False)
+            assert h.guest is not None and h.kb is not None
+            guest, kb = h.guest, h.kb
+            if not wait_for_shell(guest, kb, a, a.boot_timeout):
+                raise HarnessError("pagh-sh: kernel shell did not appear; serial tail:\n"
+                                   + tail(guest.serial()))
+            kb.text("lxrun /mnt/sh_probe suite")
+            kb.key("ret")
+            passed = r"(?m)^SPROBE suite PASS\r?$"
+            failed = r"(?m)^SPROBE .* FAIL\r?$|PANIC|\[EXC #"
+            result = wait_for(guest, [failed, passed], h.timeout, label="musl shell suite")
+            if result != passed:
+                raise HarnessError("pagh-sh: acceptance suite failed or timed out; serial tail:\n"
+                                   + tail(guest.serial()))
+            text = guest.serial()
+            cases = ("absolute", "path", "relative", "empty-component", "empty-path",
+                     "argv", "real-127", "missing", "noexec", "bad-elf", "stdin", "cwd",
+                     "recovery", "eof-status", "syntax", "reap")
+            ok = True
+            for case in cases:
+                marker = regex_first(rf"(?m)^SPROBE case={case} status=\d+ expected=\d+ PASS\r?$", text)
+                ok &= h.check(f"musl shell: {case}", bool(marker), marker or "missing")
+            # Separately exercise a real controlling terminal, not a pipe-backed
+            # script: one prompt, canonical backspace, child stdin, then return
+            # to the untouched kernel console.
+            offset = len(guest.serial())
+            kb.text("lxrun /mnt/pagh-sh")
+            kb.key("ret")
+            if wait_for(guest, [r"pagh-sh\$ "], 30.0, start=offset,
+                        label="userspace prompt") is None:
+                raise HarnessError("pagh-sh: no interactive prompt")
+            kb.text("/mnt/sh_probe code 70")
+            kb.key("backspace")
+            kb.key("ret")
+            if wait_for(guest, [r"SPROBE child exit=7"], 30.0, start=offset,
+                        label="canonical backspace") is None:
+                raise HarnessError("pagh-sh: interactive command/backspace failed")
+            time.sleep(a.settle)
+            kb.text("/mnt/sh_probe read")
+            kb.key("ret")
+            kb.text("payload")
+            kb.key("ret")
+            if wait_for(guest, [r"SPROBE stdin PASS"], 30.0, start=offset,
+                        label="interactive child stdin") is None:
+                raise HarnessError("pagh-sh: child did not inherit console stdin")
+            time.sleep(a.settle)
+            kb.text("exit")
+            kb.key("ret")
+            time.sleep(a.settle)
+            kb.text("echo SH_E2E_RETURNED")
+            kb.key("ret")
+            if wait_for(guest, [r"(?m)^SH_E2E_RETURNED\r?$"], 30.0, start=offset,
+                        label="kernel console returned") is None:
+                raise HarnessError("pagh-sh: exit did not return to the kernel console")
+            console = guest.serial()[offset:]
+            ok &= h.check("exactly one prompt per interactive command",
+                          console.count("pagh-sh$ ") == 3,
+                          f"prompts={console.count('pagh-sh$ ')} expected=3")
+            crashes = re.findall(r"PANIC|\[EXC [^\]]+\]|DOUBLE FREE|PAGE FAULT", guest.serial())
+            ok &= h.check("no panic or exception", not crashes, str(crashes))
+            return ("PASS", EXIT_PASS) if ok else ("FAIL", EXIT_FAIL)
+        finally:
+            if h.guest is not None:
+                h.guest.stop()
 
 
 def mode_usb_storage(h: "Harness") -> tuple[str, int]:
@@ -5593,14 +5695,14 @@ def mode_usb_storage(h: "Harness") -> tuple[str, int]:
         temp = pathlib.Path(temp_name)
         system_disk = temp / "system-ext2.img"
         usb_image = temp / "usb-fat32-mbr.img"
-        probe = _usb_probe_binary(temp)
+        probe = _freestanding_probe_binary(temp, "usb_probe")
         image_info = usb_fat32.create_usb_fat32_image(usb_image)
         before_sha = sha256_file(usb_image)
         h.metrics["USB image"] = f"temporary FAT32 MBR ({image_info['volume_bytes']} bytes)"
         h.metrics["USB image sha256 before"] = before_sha
 
         try:
-            _usb_storage_prepare_system_disk(h, system_disk, probe)
+            _prepare_probe_system_disk(h, system_disk, probe, "usb_probe")
             h.boot(need_keyboard=True, disk=system_disk, net=False,
                    usb_storage_disk=usb_image)
             assert h.guest is not None and h.kb is not None
@@ -5706,6 +5808,7 @@ MODES = {
     "termwindow": mode_termwindow,
     "groups": mode_groups,
     "netperms": mode_netperms,
+    "pagh-sh": mode_pagh_sh,
     "usb-storage": mode_usb_storage,
     "smoke": mode_smoke,
     "boot-check": mode_boot_check,
@@ -5959,6 +6062,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="USB BOT/SCSI acceptance: attach a generated FAT32 MBR image and run "
              "the freestanding ring-3 read-only mount/read/statfs/write/umount probe")
 
+    sub.add_parser("pagh-sh", parents=[common],
+                   help="static-musl userspace shell: Command spawn/wait, PATH, "
+                        "exec failures, child stdin and return to the kernel console")
+
     rn = sub.add_parser("rndis", parents=[common],
                         help="USB RNDIS tethering acceptance: boot with no e1000, one "
                              "emulated usb-net, require link/MAC, DHCP, ping and HTTP")
@@ -6046,6 +6153,12 @@ def main(argv: list[str] | None = None) -> int:
         # kernel that predates the staged [BOOTID] marker cannot produce a
         # trustworthy storage verdict, so do not allow the optional legacy
         # behaviour used by older modes here.
+        args.require_boot_proof = True
+    if mode == "pagh-sh":
+        if args.disk or getattr(args, "nvme", False) or args.reuse_scratch_disk:
+            print("[e2e] pagh-sh: --disk/--nvme/--reuse-scratch-disk are not supported; "
+                  "this mode owns a private temporary system image.", file=sys.stderr)
+            return EXIT_SETUP
         args.require_boot_proof = True
     h = Harness(args, mode)
     verdict, code = "FAIL", EXIT_FAIL

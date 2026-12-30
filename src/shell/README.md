@@ -3,6 +3,11 @@
 Framebuffer-shell с редактированием строки, историей, таб-комплишном, цветным выводом;
 полноэкранный редактор `nano+`. Вход — `shell::shell_main()`, вызывается из `boot.rs` после поднятия ФС/сети.
 
+Отдельный экспериментальный userspace-shell —
+[`rust-apps/pagh-sh`](../../rust-apps/pagh-sh/README.md): ручной запуск, PATH,
+`Command::spawn`/`Child::wait`, `cd`/`pwd`/`exit`/`help`. Он не подменяет этот
+загрузочный REPL, не переносит его встроенные утилиты и не меняет tty/job control.
+
 ## Файлы
 
 | Файл | Роль |

@@ -12,6 +12,9 @@
 - **Загрузка:** Limine/UEFI → framebuffer-консоль 1280×800, цвета, статус-строка.
 - **Shell:** редактирование, история, completion, прокрутка, `ls`/`tree`/`chmod`/`df`/
   `free`/`ps`/`ifconfig`, файловые операции ext2, `selftest`.
+  Отдельный экспериментальный [`pagh-sh`](rust-apps/pagh-sh/README.md) работает
+  в userspace: PATH, запуск/ожидание программы, `cd`/`pwd`/`exit`/`help`;
+  включается вручную, без PTY и без замены загрузочной консоли.
 - **GUI:** мышью управляемые `nano+`, `settings` (темы, обои) в ядре; вариант B
   отдаёт экран userspace-композитору (`pagh-desktop`/`pagh-files`/`pagh-terminal` по
   `/dev/fb0`, `/dev/input/event0`, `memfd` + `SCM_RIGHTS`) — см. [`docs/desktop-b.md`](docs/desktop-b.md).

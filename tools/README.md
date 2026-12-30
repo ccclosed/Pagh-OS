@@ -11,7 +11,7 @@
 | `host_tests.py` | Обёртка: определяет host triple через `rustc -vV`, запускает `cargo test --locked --target <host>` в `host-tests/` |
 | `toolchain.sh` | Guard для `build.sh`/`run.sh`: отказывается собирать ненайтовым (stable/дистрибутивным) `cargo` — тот падает с `-Zjson-target-spec` и не называет настоящую причину. `tools/build.py` его не требует |
 | `check_agents_md.py` | Гейт утверждений `AGENTS.md` против дерева (шесть гейтов, канонические entry points, версия/теги, release-notes) в обе стороны; `--probe` ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку; `--quiet` — только вердикт |
-| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
+| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
 | `check_safety.py` | CI-гейт unsafe-политики: сканирует `src/security/`, `src/arch/x86_64/linux/mod.rs`, `src/memory/vmm.rs`, `src/net/tls.rs`, `src/pkg/apt.rs` — каждый `unsafe {` обязан иметь `SAFETY:`-коммент в предыдущих 6 строках, иначе exit 1 |
 | `worktrees.py` | Гигиена worktree по правилу AGENTS.md «после мержа PR ветку удаляют»: таблица всех worktree (state `merged`/`unique`/`dirty`/`detached`, ahead/unique по `git cherry`, число грязных путей), `--prune` (dry-run без `--yes`; не трогает грязные/уникальные/detached и «активные» — тронутые меньше `--min-idle-minutes`, по умолчанию 30), `--self-test` собирает временный репозиторий и проверяет классификатор и правила prune на нём) |
 | `gen_ca_bundle.py` | Генератор trust-anchor бандла TLS-верификатора: скачивает curl/Mozilla CA extract, выбирает корни по subject CN (ISRG Root X1/X2, GTS R1/R4), пишет детерминированный `src/net/ca_bundle.rs` (DER-массивы + метки); сгенерированный файл коммитится, перегенерация — только осознанно |
@@ -21,6 +21,7 @@
 | `pgp_packets.py` | Мини-читалка OpenPGP-пакетов (реестр блоков, MPI, subpacket'ы, v4-фингерпринты) для обоих генераторов выше; только стандартная библиотека |
 | `group_probe.c` | Freestanding x86_64 Linux-проба для режима `e2e.py groups`: raw-сисколлы `getgroups`/`setgroups`/`access`/`open` (без libc), режимы `root`/`drop`/`dropvideo`/`file`. Собирается `gcc -static -nostdlib` в `.cache/grpprobe` и инжектится в ext2 через `debugfs`; вывод — строки `GPROBE …`, которые грепает харнесс |
 | `net_probe.c` | Freestanding x86_64 Linux-проба для режима `e2e.py netperms`: raw-сисколлы `socket`/`bind`/`listen` (без libc), режимы `root`/`drop`. Собирается `gcc -static -nostdlib` в `.cache/netprobe`, инжектится в ext2 через `debugfs`; вывод — строки `NPROBE …` (bind :80/:8080, `EADDRINUSE`, `EACCES`, raw-гейт), которые грепает харнесс |
+| `sh_probe.c` | Freestanding-супервизор для `e2e.py pagh-sh`: запускает настоящий musl shell, проверяет PATH/argv/cwd/stdin/статусы/ошибки exec. Супервизор использует `clone(SIGCHLD, 0)` без зависимости от `fork(2)`; сам shell — `std::process::Command`. Маркеры `SPROBE …`; проверка reaping идёт отдельным Rust-примером из самого родителя |
 | `usb_probe.c` | Freestanding x86_64 Linux-проба для USB mass storage S1: старые режимы `mount`/`umount`/`hold`/`busy` для ext2 сохраняются, а `ro-fat` дополнительно делает raw `mount(2)` с `vfat` + `MS_RDONLY`, читает `/dev/uevent` + `PUEV_IOC_SNAPSHOT`, сравнивает известный файл, проверяет `statfs`/`EROFS` и снимает mount; вывод — строки `UPROBE …` |
 | `usb_fat32.py` | Стандартная библиотека генерирует реалистичный FAT32-том с MBR, двумя FAT, FSInfo, backup boot sector и известным `/E2E.TXT`; `python3 tests/test_usb_storage_image.py` проверяет его структуру, режим `e2e.py usb-storage` пишет его только во временный путь и сверяет SHA-256 до/после QEMU |
 | `mini_repo.py` | Мини Debian-зеркало в `tools/mini_repo/` для apt-E2E: **шесть suite'ов** — `stable` (корректный и **подписанный**), `tampered-index` (подпись валидна, но отдаваемый `Packages` не тот, что описан в подписанном `Release`; длина совпадает — ловится только SHA-256), `tampered-deb` (метаданные корректны, а `.deb` не тот; тоже равной длины), `unsigned` (подписей нет), `untrusted` (подписан непроверенным ключом) и `stale` (корректный, но более старый triplet — `apt` его принимает, харнесс печатает NOTE). `stable` дополнительно несёт фикстуру `links-pagh` (symlink/hardlink/длинное имя, issue #18). Подпись — `tools/openpgp_sign.py` по детерминированному тестовому seed'у, без секретов в репозитории |
@@ -104,6 +105,14 @@
   шелла — `.cache/e2e_usb_*.png`; новых зависимостей нет (python3, qemu-system-x86_64, OVMF —
   как у остальных режимов, monitor-протокол — через `tools/qemu_shot.py`). `--disk`/`--nvme`
   режим не принимает: диск для меню он пишет сам.
+- `python3 tools/e2e.py pagh-sh --debug` — приёмка отдельного userspace-shell:
+  собирает static musl `pagh-sh` и родительскую reap-пробу, создаёт временный
+  ext2-образ и запускает 16 сценариев `SPROBE` (PATH, argv, cwd, stdin, exit/EOF,
+  ошибки exec и последующий spawn, отсутствие несобранных детей). Затем живой
+  tty: prompt, Backspace, ввод дочерней программы и `exit` обратно в исходную
+  консоль. Требует Cargo/rust-src, QEMU/OVMF, `debugfs`, gcc или clang;
+  пользовательские `--disk`/`--nvme` не принимает, `disk.img` не трогает.
+  Подробный контракт и ограничения — `rust-apps/pagh-sh/README.md`.
 - `python3 tools/e2e.py usb-storage` — приёмка **USB mass storage S1**: харнесс создаёт
   два независимых временных образа (системный ext2 и отдельный FAT32 с MBR), подключает
   FAT32 через `qemu-xhci`/`usb-storage`, ждёт `usb0p1`, а затем запускает инжектированную
