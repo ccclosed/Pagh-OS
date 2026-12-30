@@ -30,6 +30,13 @@
   `kernel_thread_spawn(entry: fn())`, `yield_current()`, `exit_current() -> !`,
   `request_exit(pid)`, `next_pid()/current_pid()/set_current_pid()`, `ticks()/tick()`,
   `sleep_ticks(n)`, `check_frame(who, pid, rsp)`, `IDLE_PID=0`.
+  Новый kernel thread получает `kernel_pml4_phys`, а не текущий временный CR3
+  вызывающего. В IPC selftest сервер входит в тестовый user PML4 под
+  `without_interrupts`, возвращается на kernel CR3 **до** sleep/exit и публикует
+  `SERVER_DONE` только после этого; владелец ждёт завершения/reap потока, снимает
+  compat-ссылку и освобождает PML4 один раз. Отдельная selftest-задача может владеть
+  scratch PML4 и через sleep: тик сохраняет её CR3, но дочерние kernel-потоки его
+  не наследуют. In-QEMU регрессия: `scheduler::kernel thread spawn uses kernel PML4`.
 - `process`: `create_user_process(elf_data)`, `spawn_test_user_process()`,
   `run_linux_binary(path, argv, envp) -> Result<u64, RunError>`, `fork_linux_process(regs, clear_child_tid)`,
   `spawn_linux_thread(regs, user_rsp)`, `RunError::{ArgsTooLarge, NotFound, LoadFailed, StackFailed}`.
@@ -93,6 +100,10 @@ POSIX-блокировками `fcntl` владеет таблица fd (`lock_o
   `PENDING_REAPS`; тик позже освобождает kernel-стек, приватный user PML4 (только при
   эксклюзивном владении — шареный CR3 = треды) и FPU-область. Реап отложен на тик,
   потому что дропающий тик исполняется НА стеке умирающей задачи.
+- `request_exit(pid)` снимает готовую/остановленную задачу и передаёт реаперу **её**
+  CR3, не CR3 убийцы. Удаление compat и снятие из очереди — без вытеснения: нельзя
+  вернуть задачу в ring 3 после удаления её TLS. Активный CR3 и пространство,
+  которое ещё держат ready/stopped/pending-reap задачи, реапер не освобождает.
 
 ### Ring 3
 - `build_ring3_frame` пишет iretq-фрейм с user CS/SS (`user_code/user_data | 3`),

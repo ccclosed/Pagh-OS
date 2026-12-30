@@ -1207,10 +1207,12 @@ pub(super) fn cmd_selftest(_ctx: &mut ShellCtx, args: &[&str]) {
         // Вердикт идемпотентности в ОДНОЙ строке: поздний проход не должен
         let (n0, f0, s0, d0) = results[0];
         let (nl, fl, sl, dl) = *results.last().expect("at least one pass");
-        // Расхождение = любой проход сообщает больше падений или пропусков, чем
+        // Первый проход не задаёт допустимую утечку/число падений для остальных:
+        // каждый обязан вернуть все кадры и пройти без failed checks. Иначе
+        // постоянная утечка (или «прогрев» первого прохода) выглядела бы зелёной.
         let diverged = results
             .iter()
-            .any(|(n, f, sk, d)| *n != n0 || *f > f0 || *sk > s0 || *d > d0);
+            .any(|(n, f, sk, d)| *n != n0 || *f != 0 || *sk != s0 || *d != 0);
         crate::kprintln!(
             "SELFTEST IDEMPOTENCY: passes={} first={} routines/{} failed/{} skipped/{} frames last={} routines/{} failed/{} skipped/{} frames diverged={}",
             passes,

@@ -26,6 +26,7 @@ Framebuffer-shell с редактированием строки, историе
 | `complete.rs` | Чистое таб-дополнение: `longest_common_prefix`, `Completion::{None, Single, Multiple}`, `complete_command`, `complete_path` |
 | `keys.rs` | Декодер PS/2 Set 1: `KeyEvent`, `Decoder` (0xE0-префикс, Shift/Ctrl/CapsLock), таблица ASCII, `CTRL_C_LATCH`, `CTRL_Z_LATCH` |
 | `jobs.rs` | Таблица заданий shell'а: `Job { pid, pgid, command, stopped }` под `Spinlock`, `record`/`remove`/`snapshot`/`last`/`set_stopped`; наполняется `lxrun`/`fg`/`bg` |
+| `pipeline.rs` | Чистый разбор `|`, кавычек и экранирования; максимум 16 стадий, отказ на пустой стадии/`||` до запуска. Host-свойства — `properties/pipeline.rs` |
 | `render.rs` | `Style`, цветовые константы, `with_style`, `prompt`, `error_line`, `success_line` (framebuffer — цвет, serial — plain) |
 | `selection.rs` | Выделение мышью: диапазон клеток, **фон-только** подсветка (глиф сохраняет свой цвет), копирование текста из модели экрана; `Ctrl+A` — выделить строку (на пустой строке — весь видимый вывод), `Ctrl+X` — вырезать, `Ctrl+Y`/`Ctrl+V` — вставить |
 | `selection_math.rs` | Чистая (`core`) геометрия выделения: `covers_visible_rows`/`promoted_columns` — протяжка сверху донизу становится Area (все строки целиком), внутристрочная остаётся символьной; акцент `ACCENT` (0x3DAEE9, как у клиента `pagh-terminal`); host-свойство P75 |
@@ -72,11 +73,33 @@ Framebuffer-shell с редактированием строки, историе
    ровно один `framebuffer::flush()`.
 5. События: вставка, Backspace/Delete, стрелки/Home/End, Up/Down история, Tab, Enter →
    `execute_command`.
-6. `execute_command`: split по `&&`, токенизация, `registry::lookup` → вызов хендлера.
+6. `execute_command`: для строки с `|` — `pipeline::parse`, иначе прежний split по `&&`
+   и токенизация; одиночная команда идёт в `registry::lookup` → вызов хендлера.
    Не встроенное голое имя (без `/`) — PATH-поиск `lxpath`+`commands::find_path_program`
    и запуск найденного Linux ELF общим путём `commands::run_lxrun` (как `lxrun`, без
    префикса); не найдено → `command not found in PATH (searched: …)` + `nearest_command`
    «did you mean». Имя с `/` остаётся путём: `Unknown command`.
+
+### Конвейеры внешних программ
+
+`curl -fsSL https://opencode.ai/v2/install | bash` и `cmd|cmd` запускают внешние
+Linux ELF, а не одноимённые встроенные команды. Все имена разрешаются до первого
+spawn, каждой стадии выдаётся собственная fd-таблица с нужными `PipeEndpoint` на
+stdin/stdout; stderr остаётся консольным. Все стадии запускаются **до ожидания**,
+поэтому поток длиннее 64-КиБ pipe не блокирует запуск читателя. Ошибка загрузки
+отменяет уже подготовленные стадии, не оставляя бесконечного писателя без читателя.
+
+У цепочки одна foreground process group. Shell ждёт все непосредственно запущенные
+стадии (не фоновых потомков программы), собирает их exit-статусы и печатает
+`[pipeline] pid=… exit=…`; `fg` сохраняет список стадий. Раннее закрытие читателя
+видно писателю как `EPIPE`/`SIGPIPE`. Верхний предел — 16 стадий.
+
+В строках с `|` одинарные/двойные кавычки и `\` защищают пробелы и разделители;
+пустой аргумент `''` сохраняется. Нет раскрытия `$VAR`, glob, подстановок, редиректов
+и POSIX shell-статуса/`pipefail`; `&&` по-прежнему означает последовательность,
+а не полноценное условное исполнение. Для совместимости autorun слово после
+`--launch-target` вида `APP=PROG|ARG…` не делится на стадии. Проверки в госте —
+`tools/e2e_pipeline.script`; host-тест также сверяет настоящий desktop-autorun.
 
 **Выделение и буфер обмена**: левая кнопка мыши с протяжкой выделяет текст консоли.
 Подсветка — **фон-только wash** (`drivers::cell_wash`): в собственный фон каждой
