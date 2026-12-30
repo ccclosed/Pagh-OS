@@ -19,7 +19,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 | Файл | Роль |
 |---|---|
 | `mod.rs` | Ядро VFS: трейт `VfsNode`, `VfsError`, `FsStat`, резолв путей (`lookup_path`), монтирование (`mount_at`/`MountNode`), синтетический `/dev` (`NullDevice`, `SerialDevice`, `DevDirectory`), корень (`RootDirectory`), `init()` |
-| `ramfs.rs` | In-memory ФС для `/tmp`; единственная in-memory-ФС с настоящими `create_dir`/`create_file`/`remove` (на диске то же умеет ext2-каталог под `/mnt`) |
+| `ramfs.rs` | In-memory ФС для `/tmp`; данные файлов принадлежат PMM-кадрам (`RamPage`), на куче только метаданные. `create_dir`/`create_file`/`remove`, нулевые дыры, truncate, общий лимит памяти |
 | `memfd.rs` | `memfd_create`-узел: анонимный файл, чьи страницы — кадры PMM в карте `page_index -> phys`. `read`/`write`/`truncate` и `mmap(MAP_SHARED)` видят одни байты; файл держит pin-ссылку кэша, отображения — свои (`SHARED_BIT`), поэтому `munmap`/exit/fork не вырывают страницы из-под живого отображения. Kernel-only |
 | `desktop_dev.rs` | Символьные устройства desktop-варианта B: `/dev/fb0` (`FramebufferDevice`, `root:video 0660`), `/dev/input/event0` (`EventDevice`, `root:input 0660`), `/dev/vtconsole0` (read-only shared VT surface, `root:tty 0660`), `/dev/vtinput` (write-only, `root:input 0660`), `/dev/vtfb1` (read-only пиксельная поверхность терминальной сессии, `root:tty 0660`) и `/dev/vtinput1` (write-only VT-байты сессии, `root:input 0660`) + `DeviceDirectory` для `/dev/input`. Реальная работа (ioctl/mmap/read/poll) — в syscall-слое; групповые права — `docs/security/groups.md` |
 | `procfs.rs` | Синтетический `/proc`: узлы `ProcDir`/`ProcFile`, ленивый рендер текста на `size()`/`read()`, источники — PMM/heap/тики/счётчики планировщика/`CompatState`/CPUID. `DirKind::TaskDir(tgid)` листает живые треды группы из `compat::thread_group_pids`, узел `task/<tid>` — это `pid_dir(tid)`. Kernel-only |
@@ -30,18 +30,24 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 
 ## Ключевые символы
 
-- `VfsResult<T>`, `VfsError::{NotFound, NotSupported, InvalidArgument, IoError, AlreadyExists}`.
+- `VfsResult<T>`, `VfsError::{NotFound, NotSupported, InvalidArgument, IoError, ReadOnly, AlreadyExists}`.
 - `FsStat { block_size, blocks_total, blocks_free, inodes_total, inodes_free }` — для `statfs`/`fstatfs`.
   `fs_stat() == None` означает «ФС не ведёт учёта ёмкости» (псевдо-ФС `/dev`,
   `/proc`, ramfs `/tmp`): слой Linux-compat отвечает на `statfs` для таких узлов
   `f_type = RAMFS_MAGIC` и нулевыми блоками, а **не** счётчиками кадров PMM —
   иначе RAM выдавалась бы за ёмкость диска (`fastfetch` печатал `Disk (/)` равным
-  объёму памяти). Реальную ёмкость отдаёт ext2 через `Some(FsStat)`; гостевой `/`
+  объёму памяти). `fs_magic()` уточняет `f_type` для procfs и новых RO-ФС; реальную
+  ёмкость ext2/FAT32/ISO9660/exFAT отдаёт через `Some(FsStat)`; гостевой `/`
   резолвится в его корень.
 - `trait VfsNode: Send + Sync` — обязательные только `name`/`is_directory`; дефолты:
   `read/write/truncate/readdir/create_dir/create_file/remove/create_symlink/link` →
   `Err(NotSupported)`, `lookup` → `Err(NotFound)`, `fs_stat` → `None`, `size`/`fs_ino` → `0`,
-  `is_symlink` → `false`, `read_link` → `None`, `nlink` → `1`, `sync` → no-op.
+  `is_symlink` → `false`, `read_link` → `None`, `nlink` → `1`, `is_read_only` → `false`,
+  `fs_magic` → `None`, `sync` → no-op. Read-only узлы возвращают `VfsError::ReadOnly`
+  на любой мутации; `MountNode` форвардит оба свойства.
+  `times`/`set_times` читают и обновляют `atime`/`mtime`/`ctime` в целых
+  Unix-секундах на ext2 и ramfs; `None` в двух полях запроса сохраняет их значения.
+  Проверка прав принадлежит syscall-слою; `MountNode` делегирует операции.
   Desktop-устройства добавляют `fb_info()`/`is_fbdev()`/`is_evdev()`/`shared_page()`/
   `is_memfd()`/`is_vtconsole()`/`vtconsole_info()`/`vtconsole_page()`/`is_vtinput()`/
   `is_vtfb1()`/`vtfb_info()`/`vtfb_page()`/`is_vtinput1()`
@@ -51,11 +57,17 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   и `lookup_path_walk_checked(path, follow_final, may_search)` — тот же обход с предикатом
   поиска (`x`) на каждом каталоге (его использует syscall-слой; ядро-внутренние вызовы
   остаются на непроверяемом варианте).
+  `mount_at_named(path, root, fs)` фиксирует `root.is_read_only()` и имя ФС в снимке
+  монтирований; Linux-compat использует этот режим для mounts/mountinfo и statfs.
 - `link_walk::{resolve, LinkTree, WalkError, SYMLOOP_MAX, map_guest_target, guest_path_keeps_root}`;
   `LinkTree::may_search` — хук прав поиска, который спрашивает чистый walker перед каждым lookup.
 - `VfsNode::is_symlink()` / `read_link() -> Option<String>` — понятие ссылки в трейте
   (дефолты `false`/`None`; переопределён у `/proc/self/exe` и ext2-симлинков).
   `MountNode` форвардит оба метода.
+- `VfsNode::fs_identity()` — внутренний идентификатор экземпляра ФС для границы
+  hardlink: ext2-узлы одного mount имеют одно значение, `MountNode` его форвардит.
+  Дефолт `0` означает отсутствие поддержки ссылок; syscall отвечает `EXDEV` при
+  разных ФС. Значение не публикуется как адрес в пользовательском `stat`.
 - `VfsNode::{mode, owner, set_mode, set_owner}` — **метаданные**, не политика:
   дефолты `0o755`/`0o644` по `is_directory`, владелец `(0, 0)`, set*-методы →
   `NotSupported`. ext2 читает/пишет `i_mode`, `i_uid`, `i_gid` через журнал;
@@ -80,9 +92,16 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 - `/dev/null` (read=0, write всасывает, 0666), `/dev/zero` (read — нули, write всасывает, 0666),
   `/dev/full` (read — нули, write — `ENOSPC`, 0666), `/dev/serial` (COM1; read — поллинг LSR 0x3FD / DATA 0x3F8,
   write через `drivers::serial::write_bytes` — побайтово, без UTF-8-энкода).
-- ramfs: `RamDir` = `Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>`, `RamFile` = `Spinlock<Vec<u8>>`;
-  запись за EOF заполняет дыры нулями (`try_reserve` заранее — чтобы огромный offset не абортнул
-  кучу). `remove` непустого каталога → `NotSupported`. Счётчик inode стартует с `0x0054_0000` —
+- ramfs: `RamDir` = `Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>`, данные `RamFile` =
+  `Spinlock<RamData>` (`Vec<RamPage>` + EOF). Каждый `RamPage` единолично владеет
+  кадром PMM, доступным через HHDM, и освобождает его в `Drop`; PTE пользователю не
+  выдаётся. Архив установщика не занимает одновременно большой непрерывный буфер
+  фиксированной кучи и такой же файл `/tmp` в куче. Суммарно допускается до 512 МиБ
+  данных, при росте сохраняется резерв PMM 32 МиБ; нехватка даёт `NoSpace`/`ENOSPC`.
+  Лимит включает удалённые, но ещё открытые файлы: `unlink` снимает имя, последний
+  close отпускает страницы. Дыры и новый хвост после truncate заполнены нулями;
+  неуспешный рост откатывает новые страницы и сохраняет прежний EOF. Непустой каталог
+  даёт `AlreadyExists` (syscall rmdir переводит в `ENOTEMPTY`). Счётчик inode стартует с `0x0054_0000` —
   выше диапазона, который выдаёт ext2-форматтер на дисках примерно до 84 ГиБ (`st_dev` у всех
   VFS-файлов один, поэтому пары `(st_dev, st_ino)` не должны пересекаться), чтобы glibc ld.so
   дедуплицировал корректно.
@@ -132,7 +151,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   крейта (`env!("CARGO_PKG_VERSION")`), а не поддельная Linux-строка. `#1 SMP` —
   фиксированный build-тег формы; ядро однопроцессорное и SMP не заявляет.
 - `/proc/filesystems` — только реально реализованные драйверы: `nodev\tproc`,
-  `nodev\tramfs`, `\text2`. Это статическая таблица (`procfs_format::FILESYSTEMS`),
+  `nodev\tramfs`, `\text2`, `\tvfat`, `\tiso9660`, `\texfat`. Это статическая таблица (`procfs_format::FILESYSTEMS`),
   а не wildcard; новый драйвер обязан добавить строку в тот же коммит.
 - `/proc/loadavg` — `X.XX X.XX X.XX <runnable>/<total> <last_pid>\n`. Средние —
   реальные экспоненциально затухающие 1/5/15-минутные значения в fixed point 16.16
@@ -187,13 +206,16 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   `link_walk_paths::{traversal_requires_search_permission_on_each_directory,
   search_permission_follows_spliced_link_targets, final_directory_name_needs_only_the_parent_search_bit}`.
 - `getdents64`: `d_type = DT_LNK` для ссылок, `d_ino` — реальный номер inode.
+  Один вызов публикует только целые записи в `min(count, 64 KiB)`, подпирает ленивый
+  выходной буфер **вне** `COMPAT_STATES` и меняет курсор после успешной публикации.
+  Буфер меньше одной записи — `EINVAL`, EOF — 0; `EFAULT` не расходует записи.
 - Известные отклонения: цель хранится как `String`, поэтому не-UTF-8 цель чужого образа
   отдаётся lossy; `st_blocks` ссылки — 0 (у slow-ссылки реально 1 блок); `rename`
   по-прежнему копирует файлы и на ссылке-источнике отказывает (`EIO`), а не переносит dirent.
 
 ### ELF-загрузчик
 - **Валидация до аллокации и откат при ошибке** (security-фикс по утечке PMM): суммарный
-  `p_memsz` всех `PT_LOAD` ограничен `ElfLoader::MAX_IMAGE_BYTES = 64 МиБ` — образ с
+  `p_memsz` всех `PT_LOAD` ограничен `ElfLoader::MAX_IMAGE_BYTES = 320 МиБ` — образ с
   «легальным» на вид, но огромным `p_memsz` отвергается до первого `alloc_frame`
   (иначе один неудачный `load` вычерпывал весь PMM: 443 МиБ за вызов, после чего гость не
   мог запустить процесс). Всё, что замаплено, регистрируется в `MappedFrames`: при любом
@@ -237,3 +259,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
   «туда ли мы пришли» разъедется.
 - `readlink`, `lstat`, `unlink`, `rmdir` **нельзя** переводить на `lookup_path_walk(_, true)`:
   они должны видеть саму ссылку (иначе удаление ссылки в каталог вернёт `EISDIR`).
+
+`VfsNode::lock_identity` возвращает идентичность обычного файла без I/O:
+экземпляр ext2, inode и поколение либо отдельные пространства inode для ramfs
+и memfd. Хардлинки ext2 дают один ключ. Правила `fcntl` находятся в Linux ABI.

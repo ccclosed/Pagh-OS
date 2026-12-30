@@ -40,6 +40,12 @@ pub mod fs_class {
     pub const BLANK: u8 = 3;
     pub const OTHER_FS: u8 = 4;
     pub const NO_MEDIA: u8 = 5;
+    /// Append-only: FAT32, распознаётся только USB discovery.
+    pub const FAT32: u8 = 6;
+    /// Append-only: ISO9660, распознаётся только USB discovery.
+    pub const ISO9660: u8 = 7;
+    /// Append-only: exFAT, распознаётся только USB discovery.
+    pub const EXFAT: u8 = 8;
 }
 
 /// `error`: причина отказа. 0–5 не перенумеровываются; 6–9 append-only.
@@ -294,6 +300,20 @@ mod tests {
                 error::BAD_MOUNT
             ],
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            [
+                fs_class::UNKNOWN,
+                fs_class::PAGH_EXT2,
+                fs_class::FOREIGN_EXT2,
+                fs_class::BLANK,
+                fs_class::OTHER_FS,
+                fs_class::NO_MEDIA,
+                fs_class::FAT32,
+                fs_class::ISO9660,
+                fs_class::EXFAT,
+            ],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
         );
     }
 

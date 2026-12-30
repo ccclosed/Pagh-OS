@@ -93,15 +93,18 @@ proptest! {
         let out = format_filesystems(&FILESYSTEMS);
         prop_assert_eq!(
             out,
-            b"nodev\tproc\nnodev\tramfs\n\text2\n".to_vec()
+            b"nodev\tproc\nnodev\tramfs\n\text2\n\tvfat\n\tiso9660\n\texfat\n".to_vec()
         );
-        prop_assert_eq!(FILESYSTEMS.len(), 3);
+        prop_assert_eq!(FILESYSTEMS.len(), 6);
         prop_assert_eq!(FILESYSTEMS[0].name, "proc");
         prop_assert!(FILESYSTEMS[0].nodev);
         prop_assert_eq!(FILESYSTEMS[1].name, "ramfs");
         prop_assert!(FILESYSTEMS[1].nodev);
         prop_assert_eq!(FILESYSTEMS[2].name, "ext2");
         prop_assert!(!FILESYSTEMS[2].nodev);
+        prop_assert_eq!(FILESYSTEMS[3].name, "vfat");
+        prop_assert_eq!(FILESYSTEMS[4].name, "iso9660");
+        prop_assert_eq!(FILESYSTEMS[5].name, "exfat");
     }
 
     /// `/proc/loadavg`: the three computed averages, then `runnable/total` and
@@ -188,10 +191,13 @@ fn cgroup_is_root_v2_line() {
 
 #[test]
 fn mountinfo_is_linux_shaped() {
-    let out = crate::procfs_format::format_mountinfo(&[("/", "rootfs"), ("/mnt", "ext2")]);
+    let out = crate::procfs_format::format_mountinfo(&[
+        ("/", "rootfs", false),
+        ("/mnt", "ext2", true),
+    ]);
     let text = core::str::from_utf8(&out).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0], "1 1 0:0 / / rw - rootfs rootfs rw");
-    assert_eq!(lines[1], "2 1 0:0 / /mnt rw - ext2 ext2 rw");
+    assert_eq!(lines[1], "2 1 0:0 / /mnt ro - ext2 ext2 ro");
 }

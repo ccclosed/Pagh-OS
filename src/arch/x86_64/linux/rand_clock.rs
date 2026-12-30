@@ -21,6 +21,40 @@ pub struct Timespec {
     pub tv_nsec: i64,
 }
 
+/// Одно поле запроса `utimensat`. Текущие backend'ы хранят целые секунды.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileTimeUpdate {
+    Now,
+    Omit,
+    Seconds(i64),
+}
+
+impl FileTimeUpdate {
+    pub fn decode(seconds: i64, fraction: i64, legacy_timeval: bool) -> Result<Self, Errno> {
+        if legacy_timeval {
+            return if (0..1_000_000).contains(&fraction) {
+                Ok(Self::Seconds(seconds))
+            } else {
+                Err(Errno::EINVAL)
+            };
+        }
+        match fraction {
+            0x3fff_ffff => Ok(Self::Now),
+            0x3fff_fffe => Ok(Self::Omit),
+            0..=999_999_999 => Ok(Self::Seconds(seconds)),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub fn resolve(self, now: i64) -> Option<i64> {
+        match self {
+            Self::Now => Some(now),
+            Self::Omit => None,
+            Self::Seconds(seconds) => Some(seconds),
+        }
+    }
+}
+
 /// Спланировать заполнение `n` байт `getrandom` в буфер длины `buflen`.
 /// Возвращает `Ok(n)` — число байт, которое обработчик обязан заполнить, — когда
 pub fn getrandom_plan(buflen: u64, n: u64) -> Result<u64, Errno> {
@@ -55,6 +89,31 @@ pub fn ticks_to_timespec(ticks: u64, clock_id: u32, tick_hz: u64) -> Result<Time
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_time_requests_validate_fractions_and_preserve_omit() {
+        use FileTimeUpdate::*;
+        assert_eq!(
+            FileTimeUpdate::decode(-1, 999_999_999, false),
+            Ok(Seconds(-1))
+        );
+        assert_eq!(FileTimeUpdate::decode(42, 0x3fff_ffff, false), Ok(Now));
+        assert_eq!(FileTimeUpdate::decode(42, 0x3fff_fffe, false), Ok(Omit));
+        assert_eq!(Now.resolve(10), Some(10));
+        assert_eq!(Omit.resolve(10), None);
+        assert_eq!(FileTimeUpdate::decode(42, 999_999, true), Ok(Seconds(42)));
+        for (fraction, legacy) in [
+            (-1, false),
+            (1_000_000_000, false),
+            (1_000_000, true),
+            (0x3fff_ffff, true),
+        ] {
+            assert_eq!(
+                FileTimeUpdate::decode(42, fraction, legacy),
+                Err(Errno::EINVAL)
+            );
+        }
+    }
 
     #[test]
     fn getrandom_accepts_when_fits() {

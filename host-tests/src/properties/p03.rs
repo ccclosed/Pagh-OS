@@ -3,10 +3,12 @@
 use crate::errno::{encode_errno, Errno};
 use proptest::prelude::*;
 
-/// The seven `Errno` variants the compatibility layer can report.
-const ALL_ERRNOS: [Errno; 7] = [
+/// Representative Linux errors, including cross-mount rename.
+const ALL_ERRNOS: [Errno; 9] = [
     Errno::EPERM,
     Errno::ENOENT,
+    Errno::EXDEV,
+    Errno::ENOTEMPTY,
     Errno::EBADF,
     Errno::ENOMEM,
     Errno::EFAULT,

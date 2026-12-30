@@ -4,22 +4,33 @@
 //! прерываний, так что вложенность локов не может дедлокнуться.
 
 pub mod arp;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod ca_bundle;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod dns;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod hostname;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod http;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod http_fetch;
 pub mod ip;
 pub mod link;
 pub mod netstats;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod progress;
 pub mod tcp;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls_auth;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls_chain;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod tls_verify;
 pub mod udp;
 pub mod wire;
+#[cfg(feature = "kernel_pkg_reference")]
 pub mod x509;
 
 use alloc::string::{String, ToString};
@@ -66,15 +77,20 @@ const RNDIS_FALLBACK_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 21);
 const RNDIS_FALLBACK_GW: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 129);
 
 /// QEMU user-mode networking всегда отвечает DNS на этом адресе, так что это
+#[cfg(feature = "kernel_pkg_reference")]
 const QEMU_DNS: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
 /// Число подсказок `spin_loop` на шаг между шагами насоса DNS (как у `nc_echo`).
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_STEP_SPIN: u32 = 20_000;
 /// Таймаут DNS-разрешения (~700 мс).
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(700);
 /// Интервал ретрансмиссии DNS-запроса: если ответ не пришёл за столько тиков,
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_RESEND_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(100);
 /// Жёсткий верхний предел итераций насоса DNS, независимый от часов.
+#[cfg(feature = "kernel_pkg_reference")]
 const DNS_MAX_STEPS: u32 = 20_000;
 /// Таймаут DHCP (~5 с) до применения статического fallback (R13.3).
 const DHCP_TIMEOUT_TICKS: u64 = crate::arch::x86_64::apic::ms_to_ticks(5_000);
@@ -488,6 +504,34 @@ pub fn tcp_connect_buffered(
     r
 }
 
+/// Снимок для poll/epoll и getsockname без прокачки устройства под локом fd.
+pub(crate) struct TcpStatus {
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+    pub established: bool,
+    pub readable: bool,
+    pub writable: bool,
+    pub eof: bool,
+}
+
+pub(crate) fn tcp_status(handle: SocketHandle) -> Option<TcpStatus> {
+    let g = NET.lock();
+    let s = g.as_ref()?;
+    let k = s.tcp.get(handle)?;
+    let addr = match k.remote.addr {
+        IpAddr::V4(_) => IpAddr::V4(s.cidr?.addr),
+        IpAddr::V6(_) => IpAddr::V6(s.cidr6.map_or(s.ll_addr6, |c| c.addr)),
+    };
+    Some(TcpStatus {
+        local: IpEndpoint::new(addr, k.local_port),
+        remote: k.remote,
+        established: k.ever_established(),
+        readable: k.can_recv(),
+        writable: k.can_send(),
+        eof: k.eof_visible(),
+    })
+}
+
 /// Завершилось ли TCP-рукопожатие?
 pub fn tcp_established(handle: SocketHandle) -> bool {
     let mut g = NET.lock();
@@ -527,6 +571,18 @@ pub fn tcp_recv_chunk(handle: SocketHandle, dst: &mut [u8]) -> usize {
     s.tcp
         .get_mut(handle)
         .map(|k| k.recv_slice(dst))
+        .unwrap_or(0)
+}
+
+pub fn tcp_peek_chunk(handle: SocketHandle, dst: &mut [u8]) -> usize {
+    let mut g = NET.lock();
+    let Some(s) = g.as_mut() else {
+        return 0;
+    };
+    s.step();
+    s.tcp
+        .get_mut(handle)
+        .map(|k| k.peek_slice(dst))
         .unwrap_or(0)
 }
 
@@ -639,8 +695,25 @@ pub fn udp_sendto(handle: SocketHandle, data: &[u8], remote: IpEndpoint) -> Resu
     udp::send_from(state, port, data, remote).map_err(|_| NetError::DeviceInit)
 }
 
-/// Убрать UDP-сокет из набора (вернуть буферы). Идемпотентно.
-#[allow(dead_code)]
+/// Снимок для poll и FIONREAD. Очередь пополняет netd; здесь нет I/O.
+pub fn udp_next_len(handle: SocketHandle) -> Option<usize> {
+    NET.lock().as_ref()?.udp.next_len(handle)
+}
+
+/// Для `selftest`: подать пакет на вход обычного UDP-демультиплексора
+/// по порту уже открытого тестового сокета. Внешний DNS не требуется.
+pub(crate) fn selftest_udp_input(handle: SocketHandle, src: IpEndpoint, bytes: &[u8]) -> bool {
+    let mut guard = NET.lock();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let Some(port) = state.udp.port_of(handle) else {
+        return false;
+    };
+    state.udp.demux(src, port, bytes)
+}
+
+/// Убрать UDP-сокет из набора (вернуть буферы).
 pub fn udp_remove(handle: SocketHandle) {
     let mut g = NET.lock();
     if let Some(s) = g.as_mut() {
@@ -649,11 +722,11 @@ pub fn udp_remove(handle: SocketHandle) {
 }
 
 /// Принять одну датаграмму, если есть (вызывающий гоняет polling между вызовами).
-pub fn udp_recvfrom(handle: SocketHandle, dst: &mut [u8]) -> Option<(usize, IpEndpoint)> {
+pub(crate) fn udp_recvfrom(handle: SocketHandle) -> Option<(Vec<u8>, IpEndpoint)> {
     let mut g = NET.lock();
     let s = g.as_mut()?;
     s.step();
-    s.udp.recv(handle, dst)
+    s.udp.pop(handle)
 }
 
 // ─── Сервисы / диагностика ──────────────────────────────────────────────────
@@ -778,6 +851,7 @@ pub fn ip6_gateway() -> Option<Ipv6Addr> {
 }
 
 /// Первый пригодный DNS-сервер или `None`, пока адрес не настроен.
+#[cfg(feature = "kernel_pkg_reference")]
 pub fn dns_server() -> Option<Ipv4Addr> {
     let guard = NET.lock();
     let state = guard.as_ref()?;
@@ -798,6 +872,7 @@ pub fn dns_server() -> Option<Ipv4Addr> {
 
 /// Разрешить `hostname` в [`IpAddr`] через DNS-запрос.
 /// locked steps: AAAA первым, когда у интерфейса есть IPv6-адрес, затем A;
+#[cfg(feature = "kernel_pkg_reference")]
 pub fn resolve(hostname: &str) -> Option<IpAddr> {
     // Сначала литералы (v4 dotted-quad или любая текстовая форма v6).
     if hostname.contains(':') {
@@ -821,6 +896,7 @@ pub fn resolve(hostname: &str) -> Option<IpAddr> {
 }
 
 /// Один DNS-обмен `qtype` на временном сокете; возвращает первый подходящий адрес.
+#[cfg(feature = "kernel_pkg_reference")]
 fn dns_query_once(server: Ipv4Addr, hostname: &str, qtype: u16) -> Option<IpAddr> {
     // Случайный transaction id: id, выведенный из тика, предсказуем и
     let id: u16 = random_u32() as u16;

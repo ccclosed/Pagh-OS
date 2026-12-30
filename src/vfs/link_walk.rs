@@ -21,7 +21,31 @@ pub const ROOT_KEEPING_COMPONENTS: [&str; 5] = ["mnt", "dev", "proc", "sys", "tm
 /// Резолвится ли абсолютный гостевой путь от корня VFS (а не под `/mnt`)?
 pub fn guest_path_keeps_root(abs: &str) -> bool {
     let first = abs.trim_start_matches('/').split('/').next().unwrap_or("");
-    ROOT_KEEPING_COMPONENTS.contains(&first)
+    ROOT_KEEPING_COMPONENTS.contains(&first) || is_usb_root(first)
+}
+
+fn is_usb_root(component: &str) -> bool {
+    let Some(rest) = component.strip_prefix("usb") else {
+        return false;
+    };
+    let (device, partition) = match rest.split_once('p') {
+        Some((device, partition)) => (device, Some(partition)),
+        None => (rest, None),
+    };
+    valid_decimal(device, true) && partition.map_or(true, |part| valid_decimal(part, false))
+}
+
+fn valid_decimal(value: &str, allow_zero: bool) -> bool {
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return false;
+    }
+    match value.parse::<u32>() {
+        Ok(number) => number <= 999_999 && (allow_zero || number != 0),
+        Err(_) => false,
+    }
 }
 
 /// Почему путь не разрешился. Syscall-слой отображает это в `ENOENT`,

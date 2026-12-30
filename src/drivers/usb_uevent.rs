@@ -211,6 +211,7 @@ mod tests {
     fn record_encodes_state_and_flags() {
         let mut s = state("usb0p1");
         s.mounted = true;
+        s.read_only = true;
         s.unclean = true;
         s.detached = true;
         s.label = *b"PAGH\0\0\0\0\0\0\0\0\0\0\0\0";
@@ -220,6 +221,7 @@ mod tests {
         assert_eq!(
             r.flags,
             abi::flags::REMOVABLE
+                | abi::flags::READ_ONLY
                 | abi::flags::MOUNTED
                 | abi::flags::UNCLEAN
                 | abi::flags::DETACHED

@@ -50,6 +50,11 @@ pub struct DeviceRecord {
 static DEVICES: crate::sync::spinlock::Spinlock<alloc::vec::Vec<DeviceRecord>> =
     crate::sync::spinlock::Spinlock::new(alloc::vec::Vec::new());
 
+/// Сериализует короткие публикации состояния относительно hot-unplug. Никакой
+/// блокирующий I/O не выполняется под этим локом.
+static STATE_TRANSITION: crate::sync::spinlock::Spinlock<()> =
+    crate::sync::spinlock::Spinlock::new(());
+
 /// Выдать следующий `usbN`; `None` после исчерпания разумного диапазона.
 fn next_index() -> Option<u32> {
     let idx = NEXT_USB_INDEX.fetch_add(1, Ordering::SeqCst);
@@ -94,6 +99,29 @@ fn fs_class_of(content: PartitionContent) -> u8 {
         PartitionContent::ForeignExt2 => fs_class::FOREIGN_EXT2,
         PartitionContent::Blank => fs_class::BLANK,
         PartitionContent::Other => fs_class::OTHER_FS,
+    }
+}
+
+/// Дополнительное распознавание только для USB-устройств: boot-классификатор
+/// намеренно не меняется, а иностранные ФС не попадают в WAL-путь.
+fn usb_filesystem_class(dev: &dyn BlockDevice, content: PartitionContent) -> (u8, bool) {
+    if content != PartitionContent::Other {
+        return (fs_class_of(content), false);
+    }
+    match crate::fs::identify::readonly_filesystem(dev) {
+        Some(crate::fs::mount::Filesystem::Fat32) => (fs_class::FAT32, true),
+        Some(crate::fs::mount::Filesystem::Iso9660) => (fs_class::ISO9660, true),
+        Some(crate::fs::mount::Filesystem::Exfat) => (fs_class::EXFAT, true),
+        Some(crate::fs::mount::Filesystem::Ext2) | None => (fs_class::OTHER_FS, false),
+    }
+}
+
+fn fs_class_matches_mount(fs_class: u8, filesystem: crate::fs::mount::Filesystem) -> bool {
+    match filesystem {
+        crate::fs::mount::Filesystem::Ext2 => fs_class == fs_class::PAGH_EXT2,
+        crate::fs::mount::Filesystem::Fat32 => fs_class == fs_class::FAT32,
+        crate::fs::mount::Filesystem::Iso9660 => fs_class == fs_class::ISO9660,
+        crate::fs::mount::Filesystem::Exfat => fs_class == fs_class::EXFAT,
     }
 }
 
@@ -211,10 +239,11 @@ fn bring_up(slot_id: u8) -> bool {
     let mut names: Vec<String> = Vec::new();
     if count == 0 {
         let content = partition::classify(&*dev);
+        let (class, _) = usb_filesystem_class(&*dev, content);
         crate::info!(
             "usb-msc: {}: no partition table; whole-device fs_class={}",
             name,
-            fs_class_name(content)
+            fs_class_name(class)
         );
         names.push(name.clone());
     } else {
@@ -230,7 +259,7 @@ fn bring_up(slot_id: u8) -> bool {
             continue;
         };
         let content = partition::classify(&*node);
-        let fs = fs_class_of(content);
+        let (fs, read_only) = usb_filesystem_class(&*node, content);
         let mut uuid = [0u8; 16];
         let mut label = [0u8; 16];
         if matches!(
@@ -262,7 +291,7 @@ fn bring_up(slot_id: u8) -> bool {
             fs_class: fs,
             error: error::NONE,
             removable: info.inquiry.removable,
-            read_only: false,
+            read_only,
             mounted: false,
             in_use: false,
             safe_to_remove: false,
@@ -270,63 +299,72 @@ fn bring_up(slot_id: u8) -> bool {
             unclean: false,
             detached: false,
             usb_index: index,
-            block: Some(node),
+            block: Some(Arc::clone(&node)),
         };
-        DEVICES.lock().push(record.clone());
-        usb_uevent::push_state(&record, kind::ADD, error::NONE);
+        let publish = {
+            let _transition = STATE_TRANSITION.lock();
+            if node.is_dead() {
+                None
+            } else {
+                DEVICES.lock().push(record.clone());
+                Some(record)
+            }
+        };
+        if let Some(record) = publish {
+            usb_uevent::push_state(&record, kind::ADD, error::NONE);
+        }
     }
     true
 }
 
-fn fs_class_name(content: PartitionContent) -> &'static str {
-    match content {
-        PartitionContent::PaghVolume => "pagh_ext2",
-        PartitionContent::ForeignExt2 => "foreign_ext2",
-        PartitionContent::Blank => "blank",
-        PartitionContent::Other => "other_fs",
+fn fs_class_name(class: u8) -> &'static str {
+    match class {
+        fs_class::PAGH_EXT2 => "pagh_ext2",
+        fs_class::FOREIGN_EXT2 => "foreign_ext2",
+        fs_class::BLANK => "blank",
+        fs_class::FAT32 => "fat32",
+        fs_class::ISO9660 => "iso9660",
+        fs_class::EXFAT => "exfat",
+        _ => "other_fs",
     }
 }
 
 /// Снять с регистрации все имена исчезнувшего устройства.
 fn remove(index: u32) {
     let prefix = format!("usb{}", index);
-    // События — до удаления из таблицы: снимок, пришедший между шагами, должен
-    let records: Vec<DeviceRecord> = DEVICES
-        .lock()
-        .iter()
+    let _transition = STATE_TRANSITION.lock();
+    let mut devices = DEVICES.lock();
+    let mounts = ACTIVE_MOUNTS.lock();
+    let mut events = Vec::new();
+    for record in devices
+        .iter_mut()
         .filter(|record| record.usb_index == index)
-        .cloned()
-        .collect();
-    let mut keep: Vec<DeviceRecord> = Vec::new();
-    for mut record in records.into_iter() {
-        let was_mounted = record.mounted && !record.detached;
+    {
+        let active = mounts.iter().any(|mount| mount.source == record.dev);
+        let was_mounted = (record.mounted || active) && !record.detached;
         if was_mounted {
-            // Mount остаётся «stale» до umount2: I/O уже даёт EIO, а том
+            // Keep a stale record until umount2 tears down the published tree.
             record.surprise = true;
             record.unclean = true;
             record.safe_to_remove = false;
             record.detached = true;
-            usb_uevent::push_state(&record, kind::ERROR, error::IO);
+            events.push((record.clone(), kind::ERROR, error::IO));
         }
         record.mounted = false;
         record.mount = String::new();
         record.safe_to_remove = false;
-        usb_uevent::push_state(&record, kind::REMOVE, error::NONE);
-        if was_mounted {
-            // Оставить запись, пока `umount2` не снимет stale-mount и не
-            keep.push(record);
-        }
+        events.push((record.clone(), kind::REMOVE, error::NONE));
     }
-    {
-        let mut devices = DEVICES.lock();
-        devices
-            .retain(|record| record.usb_index != index || keep.iter().any(|k| k.dev == record.dev));
-        for updated in keep {
-            if let Some(slot) = devices.iter_mut().find(|r| r.dev == updated.dev) {
-                *slot = updated;
-            }
-        }
+    devices.retain(|record| {
+        record.usb_index != index
+            || (record.detached && mounts.iter().any(|mount| mount.source == record.dev))
+    });
+    drop(mounts);
+    drop(devices);
+    for (record, event_kind, event_error) in events {
+        usb_uevent::push_state(&record, event_kind, event_error);
     }
+    drop(_transition);
     drivers::unregister_usb(&prefix);
     crate::info!("usb-msc: removed dev={} (slot gone)", prefix);
 }
@@ -372,17 +410,19 @@ pub fn snapshot() -> alloc::vec::Vec<DeviceRecord> {
     DEVICES.lock().clone()
 }
 
-// ─── mount(2)/umount2(2): только pagh-ext2 USB-тома ─────────────────────────
+// ─── mount(2)/umount2(2): только зарегистрированные USB-тома ────────────────
 
 /// Активное монтирование, созданное `mount(2)`.
 struct ActiveMount {
     source: String,
     target: String,
     #[allow(dead_code)] // kept alive: journal/superblock for open descriptors
-    fs: Arc<crate::fs::ext2::Ext2Fs>,
+    _fs: Option<Arc<crate::fs::ext2::Ext2Fs>>,
     #[allow(dead_code)] // kept alive through unmount
-    root: Arc<dyn crate::vfs::VfsNode>,
+    root: Option<Arc<dyn crate::vfs::VfsNode>>,
     dev: Arc<dyn drivers::BlockDevice>,
+    read_only: bool,
+    mounted: bool,
 }
 
 static ACTIVE_MOUNTS: crate::sync::spinlock::Spinlock<Vec<ActiveMount>> =
@@ -401,6 +441,8 @@ pub enum MountError {
     Io,
     /// Аргументы/флаги не по контракту.
     Invalid,
+    /// ФС поддерживается только для чтения.
+    ReadOnly,
 }
 
 /// Итог успешного `umount2`: clean → 0, dirty (dead без MNT_FORCE) → EIO.
@@ -412,17 +454,25 @@ pub enum UmountOutcome {
 }
 
 fn mutate_record(dev: &str, change: impl FnOnce(&mut DeviceRecord)) -> Option<DeviceRecord> {
+    let _transition = STATE_TRANSITION.lock();
     let mut devices = DEVICES.lock();
     let record = devices.iter_mut().find(|record| record.dev == dev)?;
     change(record);
     Some(record.clone())
 }
 
-/// `mount(2)` для USB-тома: source — `usbN`/`usbNpM`, target — `"/" + source`
+/// Совместимый entry point для прежнего ext2 mount call site.
 pub fn mount(source: &str, target: &str) -> Result<(), MountError> {
-    if !source.starts_with("usb") {
-        return Err(MountError::NoDevice);
-    }
+    mount_typed(source, target, "ext2", 0)
+}
+
+/// Смонтировать зарегистрированный USB-том с явным типом ФС и Linux flags.
+pub fn mount_typed(source: &str, target: &str, fstype: &str, flags: u64) -> Result<(), MountError> {
+    let plan =
+        crate::fs::mount::select(source, target, fstype, flags).map_err(|error| match error {
+            crate::fs::mount::PolicyError::Invalid => MountError::Invalid,
+            crate::fs::mount::PolicyError::ReadOnly => MountError::ReadOnly,
+        })?;
     {
         let mounts = ACTIVE_MOUNTS.lock();
         if mounts
@@ -438,63 +488,168 @@ pub fn mount(source: &str, target: &str) -> Result<(), MountError> {
     {
         return Err(MountError::Busy);
     }
-    let dev = drivers::get_block(source).ok_or(MountError::NoDevice)?;
-    if !crate::fs::ext2::Ext2Fs::is_pagh_volume(&*dev) {
-        crate::warn!(
-            "usb-storage: refusing to mount {}: not a pagh ext2 volume (mount would rewrite foreign group descriptors)",
-            source
-        );
-        if let Some(record) = mutate_record(source, |record| {
-            record.fs_class = fs_class::FOREIGN_EXT2;
-            record.error = error::UNSUPPORTED_FS;
-        }) {
-            usb_uevent::push_state(&record, kind::ERROR, error::UNSUPPORTED_FS);
+    // Reserve under the same short transition lock as removal. The reservation
+    // blocks parallel mounts while probes/replay run without any spinlock held.
+    let dev = {
+        let _transition = STATE_TRANSITION.lock();
+        let devices = DEVICES.lock();
+        let record = devices
+            .iter()
+            .find(|record| record.dev == source)
+            .ok_or(MountError::NoDevice)?;
+        if plan.filesystem != crate::fs::mount::Filesystem::Ext2
+            && !fs_class_matches_mount(record.fs_class, plan.filesystem)
+        {
+            return Err(MountError::Invalid);
         }
-        return Err(MountError::NotPagh);
+        let dev = record.block.clone().ok_or(MountError::NoDevice)?;
+        if dev.is_dead() {
+            return Err(MountError::NoDevice);
+        }
+        let mut mounts = ACTIVE_MOUNTS.lock();
+        if mounts
+            .iter()
+            .any(|mount| mount.source == source || mount.target == target)
+        {
+            return Err(MountError::Busy);
+        }
+        mounts.push(ActiveMount {
+            source: String::from(source),
+            target: String::from(target),
+            _fs: None,
+            root: None,
+            dev: dev.clone(),
+            read_only: plan.read_only,
+            mounted: false,
+        });
+        dev
+    };
+    let result = mount_reserved(source, target, plan, dev);
+    if result.is_err() {
+        let _transition = STATE_TRANSITION.lock();
+        let mut devices = DEVICES.lock();
+        ACTIVE_MOUNTS
+            .lock()
+            .retain(|mount| !(mount.source == source && mount.target == target));
+        devices.retain(|record| !(record.dev == source && record.detached));
     }
-    let fs = match crate::fs::ext2::Ext2Fs::mount_fs(dev.clone()) {
-        Ok(fs) => fs,
-        Err(e) => {
-            // `mount_fs` делает Journal::recover до публикации; отказ здесь —
-            crate::warn!(
-                "usb-storage: mounting {} failed ({:?}); replay failed closed",
-                source,
-                e
-            );
-            if let Some(record) = mutate_record(source, |record| {
-                record.error = error::REPLAY_FAILED;
-                record.unclean = true;
-                record.safe_to_remove = false;
-            }) {
-                usb_uevent::push_state(&record, kind::ERROR, error::REPLAY_FAILED);
+    result
+}
+
+fn mount_reserved(
+    source: &str,
+    target: &str,
+    plan: crate::fs::mount::MountPlan,
+    dev: Arc<dyn drivers::BlockDevice>,
+) -> Result<(), MountError> {
+    let (fs, root): (
+        Option<Arc<crate::fs::ext2::Ext2Fs>>,
+        Arc<dyn crate::vfs::VfsNode>,
+    ) = match plan.filesystem {
+        crate::fs::mount::Filesystem::Ext2 => {
+            if !crate::fs::ext2::Ext2Fs::is_pagh_volume(&*dev) {
+                crate::warn!(
+                    "usb-storage: refusing to mount {}: not a pagh ext2 volume (mount would rewrite foreign group descriptors)",
+                    source
+                );
+                if let Some(record) = mutate_record(source, |record| {
+                    record.fs_class = fs_class::FOREIGN_EXT2;
+                    record.error = error::UNSUPPORTED_FS;
+                }) {
+                    usb_uevent::push_state(&record, kind::ERROR, error::UNSUPPORTED_FS);
+                }
+                return Err(MountError::NotPagh);
             }
-            return Err(MountError::Io);
+            let fs = crate::fs::ext2::Ext2Fs::mount_fs(dev.clone()).map_err(|e| {
+                crate::warn!(
+                    "usb-storage: mounting {} failed ({:?}); replay failed closed",
+                    source,
+                    e
+                );
+                if let Some(record) = mutate_record(source, |record| {
+                    record.error = error::REPLAY_FAILED;
+                    record.unclean = true;
+                    record.safe_to_remove = false;
+                }) {
+                    usb_uevent::push_state(&record, kind::ERROR, error::REPLAY_FAILED);
+                }
+                MountError::Io
+            })?;
+            let root = fs.root_node();
+            (Some(fs), root)
+        }
+        filesystem => {
+            if !crate::fs::identify::matches_readonly(&*dev, filesystem) {
+                return Err(MountError::Invalid);
+            }
+            let root = match filesystem {
+                crate::fs::mount::Filesystem::Fat32 => crate::fs::fat32::mount(dev.clone()),
+                crate::fs::mount::Filesystem::Iso9660 => crate::fs::iso9660::mount(dev.clone()),
+                crate::fs::mount::Filesystem::Exfat => crate::fs::exfat::mount(dev.clone()),
+                crate::fs::mount::Filesystem::Ext2 => unreachable!(),
+            }
+            .map_err(|_| MountError::Io)?;
+            (None, root)
         }
     };
-    let root = fs.root_node();
-    if let Err(e) = crate::vfs::mount_at_named(target, root.clone(), "ext2") {
+    if root.is_read_only() != plan.read_only {
+        return Err(MountError::Invalid);
+    }
+    if dev.is_dead() {
+        return Err(MountError::NoDevice);
+    }
+    if let Err(e) = crate::vfs::mount_at_named(target, root.clone(), plan.fs_name) {
         crate::warn!("usb-storage: mount_at {} failed: {:?}", target, e);
         return Err(MountError::Io);
     }
-    ACTIVE_MOUNTS.lock().push(ActiveMount {
-        source: String::from(source),
-        target: String::from(target),
-        fs,
-        root,
-        dev,
-    });
-    if let Some(record) = mutate_record(source, |record| {
-        record.mount = String::from(target);
-        record.mounted = true;
-        record.detached = false;
-        record.safe_to_remove = false;
-        record.error = error::NONE;
-        // Успешный replay снимает `unclean`: журнал проверен.
-        record.unclean = false;
-    }) {
-        usb_uevent::push_state(&record, kind::MOUNTED, error::NONE);
-    }
-    crate::info!("usb-storage: mounted {} at {}", source, target);
+    let committed = {
+        let _transition = STATE_TRANSITION.lock();
+        let mut devices = DEVICES.lock();
+        let live = !dev.is_dead()
+            && devices
+                .iter()
+                .any(|record| record.dev == source && !record.detached);
+        if !live {
+            None
+        } else {
+            let mut mounts = ACTIVE_MOUNTS.lock();
+            let record = devices
+                .iter_mut()
+                .find(|record| record.dev == source && !record.detached);
+            let mount = mounts
+                .iter_mut()
+                .find(|mount| mount.source == source && mount.target == target);
+            if let (Some(record), Some(mount)) = (record, mount) {
+                let read_only = root.is_read_only();
+                mount._fs = fs;
+                mount.root = Some(root);
+                mount.dev = dev;
+                mount.mounted = true;
+                mount.read_only = read_only;
+                record.mount = String::from(target);
+                record.mounted = true;
+                record.detached = false;
+                record.safe_to_remove = false;
+                record.read_only = read_only;
+                record.error = error::NONE;
+                record.unclean = false;
+                Some(record.clone())
+            } else {
+                None
+            }
+        }
+    };
+    let Some(record) = committed else {
+        let _ = crate::vfs::unmount_at(target);
+        return Err(MountError::NoDevice);
+    };
+    usb_uevent::push_state(&record, kind::MOUNTED, error::NONE);
+    crate::info!(
+        "usb-storage: mounted {} at {} as {}",
+        source,
+        target,
+        plan.fs_name
+    );
     Ok(())
 }
 
@@ -502,45 +657,59 @@ pub fn mount(source: &str, target: &str) -> Result<(), MountError> {
 /// оставляет том смонтированным (UI не должен показывать «можно отключать»).
 /// потому что durable-гарантии нет.
 pub fn umount(target: &str, force: bool) -> Result<UmountOutcome, MountError> {
-    let (source, dev) = {
-        let mounts = ACTIVE_MOUNTS.lock();
-        let Some(m) = mounts.iter().find(|m| m.target == target) else {
+    let (source, dev, read_only) = {
+        let _transition = STATE_TRANSITION.lock();
+        let mut mounts = ACTIVE_MOUNTS.lock();
+        let Some(mount) = mounts.iter_mut().find(|mount| mount.target == target) else {
             return Err(MountError::Invalid);
         };
-        (m.source.clone(), Arc::clone(&m.dev))
+        if !mount.mounted {
+            return Err(MountError::Busy);
+        }
+        mount.mounted = false;
+        (
+            mount.source.clone(),
+            Arc::clone(&mount.dev),
+            mount.read_only,
+        )
     };
     let dead = dev.is_dead();
     if force && !dead {
         // Принудительный отрыв живой ФС с открытыми писателями запрещён.
+        restore_mount(target);
         return Err(MountError::Invalid);
     }
     let busy = crate::task::compat::fds_open_under(target);
     if !dead {
         if busy {
+            restore_mount(target);
             return Err(MountError::Busy);
         }
-        if let Err(()) = dev.flush() {
-            crate::warn!(
-                "usb-storage: flush of {} failed; mount stays (not safe to remove)",
-                source
-            );
-            if let Some(record) = mutate_record(&source, |record| {
-                record.error = error::FLUSH_FAILED;
-                record.mounted = true;
-                record.safe_to_remove = false;
-                // Durability не подтверждён: до следующего успешного flush/replay
-                record.unclean = true;
-            }) {
-                usb_uevent::push_state(&record, kind::ERROR, error::FLUSH_FAILED);
+        if !read_only {
+            if let Err(()) = dev.flush() {
+                crate::warn!(
+                    "usb-storage: flush of {} failed; mount stays (not safe to remove)",
+                    source
+                );
+                if let Some(record) = mutate_record(&source, |record| {
+                    record.error = error::FLUSH_FAILED;
+                    record.mounted = true;
+                    record.safe_to_remove = false;
+                    // Durability не подтверждён: до следующего успешного flush/replay
+                    record.unclean = true;
+                }) {
+                    usb_uevent::push_state(&record, kind::ERROR, error::FLUSH_FAILED);
+                }
+                restore_mount(target);
+                return Err(MountError::Io);
             }
-            return Err(MountError::Io);
         }
     }
     if let Err(e) = crate::vfs::unmount_at(target) {
         crate::warn!("usb-storage: unmount_at {} failed: {:?}", target, e);
+        restore_mount(target);
         return Err(MountError::Io);
     }
-    ACTIVE_MOUNTS.lock().retain(|m| m.target != target);
     let outcome = if dead {
         if force {
             UmountOutcome::Forced
@@ -550,35 +719,46 @@ pub fn umount(target: &str, force: bool) -> Result<UmountOutcome, MountError> {
     } else {
         UmountOutcome::Clean
     };
-    if let Some(record) = mutate_record(&source, |record| {
-        record.mount = String::new();
-        record.mounted = false;
-        record.detached = true;
-        match outcome {
-            UmountOutcome::Clean => {
-                record.unclean = false;
-                record.safe_to_remove = true;
-            }
-            UmountOutcome::DirtyDetach => {
-                record.unclean = true;
-                record.safe_to_remove = false;
-            }
-            UmountOutcome::Forced => {
-                record.unclean = true;
-                record.safe_to_remove = true;
-            }
+    let event = {
+        // The VFS I/O above is complete before this short state transition.
+        // Mount, unplug and umount use the same order, so no spinlock spans I/O.
+        let _transition = STATE_TRANSITION.lock();
+        let mut devices = DEVICES.lock();
+        ACTIVE_MOUNTS.lock().retain(|mount| mount.target != target);
+        let event = devices
+            .iter_mut()
+            .find(|record| record.dev == source)
+            .map(|record| {
+                record.mount = String::new();
+                record.mounted = false;
+                record.detached = dead;
+                match outcome {
+                    UmountOutcome::Clean => {
+                        record.unclean = false;
+                        record.safe_to_remove = true;
+                    }
+                    UmountOutcome::DirtyDetach => {
+                        record.unclean = true;
+                        record.safe_to_remove = false;
+                    }
+                    UmountOutcome::Forced => {
+                        record.unclean = true;
+                        record.safe_to_remove = true;
+                    }
+                }
+                record.error = match outcome {
+                    UmountOutcome::Clean | UmountOutcome::Forced => error::NONE,
+                    UmountOutcome::DirtyDetach => error::IO,
+                };
+                record.clone()
+            });
+        if dead {
+            devices.retain(|record| record.dev != source);
         }
-        record.error = match outcome {
-            UmountOutcome::Clean | UmountOutcome::Forced => error::NONE,
-            UmountOutcome::DirtyDetach => error::IO,
-        };
-    }) {
-        let err = record.error;
-        usb_uevent::push_state(&record, kind::UNMOUNTED, err);
-    }
-    if dev.is_dead() {
-        // Том исчез: запись больше не описывает присутствующее устройство.
-        DEVICES.lock().retain(|record| record.dev != source);
+        event
+    };
+    if let Some(record) = event {
+        usb_uevent::push_state(&record, kind::UNMOUNTED, record.error);
     }
     crate::info!("usb-storage: unmounted {} ({:?})", target, outcome);
     Ok(outcome)
@@ -586,5 +766,19 @@ pub fn umount(target: &str, force: bool) -> Result<UmountOutcome, MountError> {
 
 /// Смонтирован ли `source` (для `mount(2)`/диагностики).
 pub fn is_mounted(source: &str) -> bool {
-    ACTIVE_MOUNTS.lock().iter().any(|m| m.source == source)
+    ACTIVE_MOUNTS
+        .lock()
+        .iter()
+        .any(|mount| mount.source == source && mount.mounted)
+}
+
+fn restore_mount(target: &str) {
+    let _transition = STATE_TRANSITION.lock();
+    if let Some(mount) = ACTIVE_MOUNTS
+        .lock()
+        .iter_mut()
+        .find(|mount| mount.target == target)
+    {
+        mount.mounted = true;
+    }
 }

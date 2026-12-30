@@ -77,8 +77,9 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
   soft-float и не сохраняет XMM, поэтому x86 SIMD в ядре недопустим (и target с
   выключенным SSE его не кодирует).
   - Рукопожатие без `Certificate`/`CertificateVerify` отклоняется и без локального патча
-    `embedded-tls`: `https_get` требует, чтобы `VERIFIED_HANDSHAKES` (`src/net/tls.rs`)
-    сдвинулся за время handshake.
+    `embedded-tls`: userspace-клиент требует отдельный флаг успешной аутентификации
+    каждого соединения (`crates/pagh-http/src/tls.rs`). Reference `https_get`
+    проверяет сдвиг `VERIFIED_HANDSHAKES` (`src/net/tls.rs`).
 
 ## Жёсткие инварианты (их нарушение выглядит как «аппаратный» баг)
 
@@ -114,7 +115,8 @@ kernel-e2e-legacy -> tools/e2e_*.ps1         # Windows-only legacy harnesses (ne
    используют `assert_kernel!` (печать + продолжение) и обязаны восстанавливать всё
    состояние, которое трогают (PMM, кучу, IF, VFS). Проверки `selftest_lx` печатают
    `LXSELFTEST <name> PASS/FAIL` и возвращаются.
-9. **Фича-гейты**: `default = ["network_packages"]` включает apt; harness'ы `lx_selftest` /
+9. **Фича-гейты**: `default = ["network_packages"]` разрешает launcher userspace `ppkg`;
+   пакетные/TLS-модули ядра требуют явный `kernel_pkg_reference`. Harness'ы `lx_selftest` /
    `lx_livetest` / `lx_bigindex` / `lx_tlsbig` должны оставаться скомпилированными-out (и не
    менять загрузку), когда не включены. TLS fail-closed: рукопожатие прерывается, если
    цепочка не валидируется против закоммиченного CA-бандла, SAN не авторизует хост, clock
@@ -271,16 +273,30 @@ critical/high verified security finding или регрессией, блоки�
   (behavior change), so minor bump, not patch`. Bump идёт в том же PR (или финальном
   коммите stacked-серии), который выпускает фичу, — не когда-нибудь потом. (tags
   2.3.0 → 2.4.0 → 2.4.1 → 2.4.2 → 2.5.0, each with a GitHub release); `Cargo.toml` —
-  источник истины, и фича в полёте несёт свой MINOR bump в PR, который её выпускает —
-  2.4.0 пришёл с format-guard PR, а ещё не смерженная ветка не должна здесь отражаться.
+  источник истины. Версия поднимается один раз для готовящегося релиза: если `dev`
+  уже несёт следующий неопубликованный MINOR, новые фичи входят в него без нового
+  bump. Номер следующего MINOR открывается после выпуска текущего либо по явному
+  решению мейнтейнера вынести работу в отдельный релиз. Ещё не смерженная ветка
+  не должна описываться как уже выпущенный релиз.
 - **PATCH** — фиксы, диагностика, доки, тулинг, обновления зависимостей без
   изменения поведения. Docs-only коммиты (этот файл, README'шки) версию не бампают.
 
-**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — MINOR-bump первого коммита
-серии гибридного IPC (этап S1: только `#[repr(C)]`-ABI и host-свойство, без сисколлов);
-**`main` reads 2.24.0** — это stable-релиз `v2.24.0` (2026-11-20). `dev` был слит в `main`
-через `--no-ff` (PR #146) на 2.24.0, после чего копил следующий релиз, пока bump не сделан в PR,
-который его выпускает. `main` до этого читал 2.22.9 — hotfix раунда 4: read-only out-указатель
+**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — готовящийся
+релиз с гибридным IPC. Перенос `ppkg` и HTTP/TLS в userspace входит в тот же
+неопубликованный релиз (`rust-apps/ppkg`, `crates/pagh-pkg-core`,
+`crates/pagh-http`). Обычное ядро запускает `/mnt/usr/bin/ppkg` в ring 3;
+reference-конвейер ядра доступен только через `kernel_pkg_reference` для старых
+`lx_*`-харнессов. Boot staging несёт ELF отдельным Limine-модулем; provisioning
+устанавливает его только при отсутствии исполняемого файла. Подробности и команды
+приёмки — `docs/ppkg-userspace.md`.
+Релиз также включает read-only FAT32/exFAT/ISO9660, опциональные `pagh-sh` и
+`pagh-coreutils`, пайплайны в загрузочной консоли и Linux syscall `fork`,
+`close_range`, UDP `sendmmsg`. QEMU-приёмка OpenCode проверяет установку 2.7.0
+по HTTPS и запуск после перезагрузки, а для 2.6.6 — мышь и восстановление сессии
+SQLite. Workflow публикует ядро и отдельный production ELF `ppkg` одного тега.
+**`main` reads 2.25.0** — стабильный релиз `v2.25.0`. В предыдущем
+стабильном релизе `v2.24.0` (2026-11-20) `dev` был слит в `main` через
+`--no-ff` (PR #146). До `v2.24.0` `main` читал 2.22.9 — hotfix раунда 4: read-only out-указатель
 сисколла больше не вешает CPU, FPU/SSE изолированы между
 процессами, установщик не разворачивает чужие pre-existing symlink'и, `SFMASK` как в
 Linux, fd-таблица ограничена на всех путях. До него 2.22.8 — перевод комментариев и
@@ -589,11 +605,12 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   исправлены в 2.18.2. **Не проверено: реальное железо** (следующий полевой тест его
   прогонит); не реализованы хабы (только корневые порты) и изохронные передачи.
   USB mass storage S1 (BOT/SCSI, `usbN`/`usbNpM`, `/dev/uevent` v2,
-  `mount(2)`/`umount2(2)`, hot-unplug) влит в `dev` (PR #170): только
-  512-байтовый логический блок, LBA ≤ 32 бит, LUN 0, хабы/UAS/EHCI вне
-  Phase 1; QEMU `usb-storage` проверен вручную (serial `usb-msc:`/`part:` и
-  ring-3 проба `tools/usb_probe.c`), автоматического `e2e.py usb-storage` и
-  host-свойств трёх чистых модулей пока нет; реальное железо — нет.
+  `mount(2)`/`umount2(2)`, hot-unplug) влит в `dev` (PR #170). Phase 2 добавляет
+  FAT32/exFAT/ISO9660 read-only: USB mount требует `MS_RDONLY`, мутации дают `EROFS`.
+  Есть автоматический `tools/e2e.py usb-storage` с generated FAT32 и ring-3 пробой
+  `tools/usb_probe.c`, чистые mount/block/exFAT/FAT32/ISO9660 host-тесты. Транспорт:
+  BOT, блок 512 байт, LBA32, LUN 0; запись новых ФС, физический ISO-привод,
+  4K/LBA64/LUN>0/UAS/хабы/EHCI и проверка реальных устройств остаются вне этапа.
   USB-RNDIS (тетеринг
   телефона) добавлен в 2.23.0: он использует тот же xHCI-контроллер, поддерживает
   INITIALIZE/QUERY/SET/keepalive и bulk-пару, но не опрашивает interrupt-IN
@@ -626,9 +643,10 @@ slice 4; 2.10.0 — procfs slice 3; 2.9.x — правда о памяти и `/
   override для `stat` (ramfs `/tmp` с фазы 2 хранит `mode`/`owner` на узле); SMEP —
   единственная аппаратная митигация (SMAP/KPTI отсутствуют). `access(2)` проверяет real
   ids; `stat` сообщает реальные метаданные inode.
-- **В работе, а не в `dev`** (не описывайте как готовое): USB mass storage UX
+- **Отложено, а не в `dev`**: USB mass storage app UX
   (S2–S5: композитор читает `/dev/uevent`, Files показывает устройства и зовёт
-  `mount(2)`/`umount2(2)`) и всё, что от него зависит (чтение флешки вместо RAM-диска);
+  `mount(2)`/`umount2(2)`) и чтение флешки через Files вместо RAM-диска. Read-only
+  USB mount и ring-3 чтение через системный путь уже доступны;
   привязка терминального окна к kernel-сессии по умолчанию (открытый PR #147 — до него окно
   запускает собственный shell-потомок через pipe'ы, `--mirror-vt` остаётся диагностикой);
   PTY/полный job control и per-window `^Z`/`fg`/`bg` (управляющий терминал один, его

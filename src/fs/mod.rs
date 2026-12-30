@@ -1,9 +1,14 @@
 //! Подсистема файловых систем хранения.
 
 pub mod device;
+pub mod exfat;
 pub mod ext2;
+pub mod fat32;
 pub mod format_policy;
+pub mod identify;
+pub mod iso9660;
 pub mod journal;
+pub mod mount;
 pub mod mount_choice;
 
 /// Ошибки подсистемы файловых систем.

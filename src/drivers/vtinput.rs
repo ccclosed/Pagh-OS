@@ -5,15 +5,33 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::vt_keys::KeyParser;
+use super::vt_text::{Event, Input};
 use crate::sync::spinlock::Spinlock;
 
 /// Декодеры VT-байтов по сессиям: `[0]` — boot-консоль, `[i >= 1]` — окно.
-static PARSERS: [Spinlock<KeyParser>; crate::drivers::session_route::MAX_SESSIONS] =
-    [const { Spinlock::new(KeyParser::new()) }; crate::drivers::session_route::MAX_SESSIONS];
+static INPUTS: [Spinlock<Input>; crate::drivers::session_route::MAX_SESSIONS] =
+    [const { Spinlock::new(Input::new()) }; crate::drivers::session_route::MAX_SESSIONS];
 
-fn parser_for(session: usize) -> &'static Spinlock<KeyParser> {
-    &PARSERS[if session < PARSERS.len() { session } else { 0 }]
+fn input_for(session: usize) -> &'static Spinlock<Input> {
+    &INPUTS[if session < INPUTS.len() { session } else { 0 }]
+}
+
+/// Забрать следующее текстовое/клавиатурное событие VT-сессии.
+pub fn take_input_event_for(session: usize) -> Option<Event> {
+    input_for(session).lock().pop()
+}
+
+/// Есть ли событие VT, ожидающее shell или cooked stdin.
+pub fn has_input_for(session: usize) -> bool {
+    input_for(session).lock().pending()
+}
+
+fn finish_text(session: usize) {
+    input_for(session).lock().finish_utf8();
+}
+
+fn feed_input(session: usize, bytes: &[u8]) {
+    input_for(session).lock().feed(bytes);
 }
 
 /// Забыть состояние ввода сессии (выход/переоткрытие окна).
@@ -72,10 +90,10 @@ pub fn session_focused() -> bool {
 
 /// Забыть состояние сессии (выход/переоткрытие окна): фокус и недособранная
 pub fn reset_session(session: usize) {
-    if session == crate::drivers::session_route::BOOT_SESSION || session >= PARSERS.len() {
+    if session == crate::drivers::session_route::BOOT_SESSION || session >= INPUTS.len() {
         return;
     }
-    parser_for(session).lock().reset();
+    *input_for(session).lock() = Input::new();
     crate::drivers::ps2_kbd::reset_session(session);
     FOCUS[session].store(false, Ordering::Relaxed);
     release_client(session);
@@ -147,18 +165,7 @@ fn deliver_to_job(session: usize, fg: u64, bytes: &[u8]) -> bool {
     // Cooked-режим: сигнальные байты — в сигналы (ISIG), остальное — в
     let mut kept = [0u8; 64];
     let mut kept_len = 0usize;
-    let mut flush = |bytes: &[u8], session: usize| {
-        let mut parser = parser_for(session).lock();
-        if session == crate::drivers::session_route::BOOT_SESSION {
-            parser.feed(bytes, &mut |scancode| {
-                crate::drivers::ps2_kbd::inject_scancode_from_vt(scancode);
-            });
-        } else {
-            parser.feed(bytes, &mut |scancode| {
-                crate::drivers::ps2_kbd::push_session_scancode(session, scancode);
-            });
-        }
-    };
+    let mut flush = |bytes: &[u8], session: usize| feed_input(session, bytes);
     for &byte in bytes {
         match byte {
             0x03 | 0x1A | 0x1C => {
@@ -179,6 +186,7 @@ fn deliver_to_job(session: usize, fg: u64, bytes: &[u8]) -> bool {
                     flush(&kept[..kept_len], session);
                     kept_len = 0;
                 }
+                finish_text(session);
                 let pgid = crate::drivers::tty::foreground_pgid_for(session);
                 let _ = crate::arch::x86_64::linux::signal::send_signal_to_pgid_all(pgid, sig);
             }
@@ -198,7 +206,7 @@ fn deliver_to_job(session: usize, fg: u64, bytes: &[u8]) -> bool {
     true
 }
 
-/// Перевести VT-байты в скан-коды и разбудить shell. Возвращает `len` — запись
+/// Передать VT-байты session input path. Возвращает `len` — write принято;
 pub fn write(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
@@ -210,31 +218,25 @@ pub fn write(bytes: &[u8]) -> usize {
         note_client(crate::task::scheduler::current_pid());
     }
     // Пока foreground — Linux-программа (`lxrun`), её stdin читается из
-    let session = crate::drivers::session::current();
     let fg = crate::drivers::ps2_kbd::fg_pid(session);
     if deliver_to_job(session, fg, bytes) {
         return bytes.len();
     }
-    {
-        let mut parser = parser_for(session).lock();
-        parser.feed(bytes, &mut |scancode| {
-            crate::drivers::ps2_kbd::inject_scancode_from_vt(scancode);
-        });
-    }
-    // `inject_scancode_from_vt` выставляет `has_scancode()`; idle-shell просыпается
+    feed_input(session, bytes);
+    // Shell проверяет эту очередь на следующем проходе своего цикла.
     bytes.len()
 }
 
 /// Сбросить недособранную ESC-последовательность и защёлку владельца
 pub fn reset() {
-    for parser in PARSERS.iter() {
-        parser.lock().reset();
+    for input in INPUTS.iter() {
+        input.lock().reset_parser();
     }
     CLIENT_ACTIVE.store(false, Ordering::Relaxed);
     CLIENT_PID.store(0, Ordering::Relaxed);
 }
 
-/// `/dev/vtinput1`: VT-байты **терминальной сессии** — в её кольцо ввода.
+/// `/dev/vtinput1`: VT-байты **терминальной сессии** — в её typed input queue.
 /// 1. **Защёлкивает владельца физической клавиатуры** (`client_active`), как и
 pub fn write_session(session: usize, bytes: &[u8]) -> usize {
     if bytes.is_empty() || session == crate::drivers::session_route::BOOT_SESSION {
@@ -250,11 +252,6 @@ pub fn write_session(session: usize, bytes: &[u8]) -> usize {
     if deliver_to_job(session, fg, bytes) {
         return bytes.len();
     }
-    {
-        let mut parser = parser_for(session).lock();
-        parser.feed(bytes, &mut |scancode| {
-            crate::drivers::ps2_kbd::push_session_scancode(session, scancode);
-        });
-    }
+    feed_input(session, bytes);
     bytes.len()
 }

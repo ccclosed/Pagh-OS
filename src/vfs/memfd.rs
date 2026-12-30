@@ -110,6 +110,9 @@ impl MemFd {
 }
 
 impl VfsNode for MemFd {
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        Some((2, self.ino, 0))
+    }
     fn name(&self) -> &str {
         &self.name
     }

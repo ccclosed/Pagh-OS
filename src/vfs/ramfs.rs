@@ -4,9 +4,10 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use super::{VfsError, VfsNode, VfsResult};
+use super::{FileTimes, VfsError, VfsNode, VfsResult};
+use crate::memory::{layout, pmm, vmm};
 use crate::sync::spinlock::Spinlock;
 
 /// Номера inode ram-узлов начинаются высоко над диапазоном ext2, чтобы пары
@@ -25,6 +26,7 @@ pub struct RamDir {
     mode: AtomicU32,
     /// `(uid, gid)` владельца: созданный не-root процессом узел принадлежит ему,
     owner: Spinlock<(u32, u32)>,
+    times: Spinlock<FileTimes>,
     children: Spinlock<BTreeMap<String, Arc<dyn VfsNode>>>,
 }
 
@@ -41,6 +43,7 @@ impl RamDir {
             ino: next_ino(),
             mode: AtomicU32::new(mode),
             owner: Spinlock::new((0, 0)),
+            times: Spinlock::new(FileTimes::now()),
             children: Spinlock::new(BTreeMap::new()),
         }
     }
@@ -72,6 +75,15 @@ impl VfsNode for RamDir {
 
     fn set_owner(&self, uid: u32, gid: u32) -> VfsResult<()> {
         *self.owner.lock() = (uid, gid);
+        Ok(())
+    }
+
+    fn times(&self) -> Option<FileTimes> {
+        Some(*self.times.lock())
+    }
+
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.times.lock().update(atime, mtime, ctime);
         Ok(())
     }
 
@@ -118,13 +130,9 @@ impl VfsNode for RamDir {
         match ch.get(name) {
             None => Err(VfsError::NotFound),
             Some(node) => {
-                if node.is_directory() {
-                    if let Ok(list) = node.readdir() {
-                        if !list.is_empty() {
-                            // Linux сказал бы ENOTEMPTY; NotSupported сохраняет
-                            return Err(VfsError::NotSupported);
-                        }
-                    }
+                if node.is_directory() && !node.readdir()?.is_empty() {
+                    // Как у ext2: syscall-слой переводит отказ rmdir в ENOTEMPTY.
+                    return Err(VfsError::AlreadyExists);
                 }
                 ch.remove(name);
                 Ok(())
@@ -142,7 +150,8 @@ pub struct RamFile {
     mode: AtomicU32,
     /// Владелец записи: нужен sticky-проверке `/tmp` (`unlink` чужого файла).
     owner: Spinlock<(u32, u32)>,
-    data: Spinlock<Vec<u8>>,
+    times: Spinlock<FileTimes>,
+    data: Spinlock<RamData>,
 }
 
 impl RamFile {
@@ -152,12 +161,16 @@ impl RamFile {
             ino: next_ino(),
             mode: AtomicU32::new(0o644),
             owner: Spinlock::new((0, 0)),
-            data: Spinlock::new(Vec::new()),
+            times: Spinlock::new(FileTimes::now()),
+            data: Spinlock::new(RamData::default()),
         }
     }
 }
 
 impl VfsNode for RamFile {
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        Some((1, self.ino, 0))
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -181,18 +194,29 @@ impl VfsNode for RamFile {
         *self.owner.lock() = (uid, gid);
         Ok(())
     }
+    fn times(&self) -> Option<FileTimes> {
+        Some(*self.times.lock())
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.times.lock().update(atime, mtime, ctime);
+        Ok(())
+    }
     fn size(&self) -> u64 {
-        self.data.lock().len() as u64
+        self.data.lock().len as u64
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         let data = self.data.lock();
         let off = offset as usize;
-        if off >= data.len() {
-            return Ok(0);
+        let n = buf.len().min(data.len.saturating_sub(off));
+        let mut done = 0;
+        while done < n {
+            let pos = off + done;
+            let chunk = &data.pages[pos / PAGE].bytes()[pos % PAGE..];
+            let take = chunk.len().min(n - done);
+            buf[done..done + take].copy_from_slice(&chunk[..take]);
+            done += take;
         }
-        let n = core::cmp::min(buf.len(), data.len() - off);
-        buf[..n].copy_from_slice(&data[off..off + n]);
         Ok(n)
     }
 
@@ -202,25 +226,104 @@ impl VfsNode for RamFile {
         let end = off
             .checked_add(buf.len())
             .ok_or(VfsError::InvalidArgument)?;
-        let old_len = data.len();
-        if old_len < end {
-            // Дыра sparse-записи (off > len) заливается нулями через resize, как
-            data.try_reserve(end - old_len)
-                .map_err(|_| VfsError::IoError)?;
-            data.resize(end, 0);
+        if buf.is_empty() {
+            return Ok(0);
         }
-        data[off..end].copy_from_slice(buf);
+        if end > data.len {
+            data.resize(end)?;
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = off + done;
+            let chunk = &mut data.pages[pos / PAGE].bytes_mut()[pos % PAGE..];
+            let take = chunk.len().min(buf.len() - done);
+            chunk[..take].copy_from_slice(&buf[done..done + take]);
+            done += take;
+        }
         Ok(buf.len())
     }
 
     fn truncate(&self, size: u64) -> VfsResult<()> {
-        let mut data = self.data.lock();
-        let old_len = data.len();
-        if size as usize > old_len {
-            data.try_reserve(size as usize - old_len)
-                .map_err(|_| VfsError::IoError)?;
+        self.data.lock().resize(size as usize)
+    }
+}
+
+/// Данные `/tmp` не конкурируют с временными буферами `read`/`write`
+/// за непрерывные участки кучи. На куче остаётся только вектор адресов.
+const PAGE: usize = layout::PAGE_SIZE as usize;
+// Совокупный предел сохраняет прежний потолок фиксированной кучи. В том
+// числе учитываются файлы, удалённые из каталога, но ещё открытые клиентом.
+const MAX_PAGES: usize = 512 * 1024 * 1024 / PAGE;
+const RESERVE_PAGES: usize = 32 * 1024 * 1024 / PAGE;
+static USED_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Единственный владелец кадра. В отличие от memfd он не выдаётся в PTE.
+struct RamPage(u64);
+
+impl RamPage {
+    fn new() -> Option<Self> {
+        let frame = pmm::alloc_frame()?;
+        // SAFETY: новый приватный кадр доступен через HHDM. Инициализируем
+        // все байты до выдачи ссылки, в том числе за текущей границей EOF.
+        unsafe { core::ptr::write_bytes(vmm::phys_to_virt(frame) as *mut u8, 0, PAGE) };
+        USED_PAGES.fetch_add(1, Ordering::Relaxed);
+        Some(Self(frame))
+    }
+
+    fn bytes(&self) -> &[u8; PAGE] {
+        // SAFETY: кадр жив и инициализирован; ссылка не переживает блокировку RamData.
+        unsafe { &*(vmm::phys_to_virt(self.0) as *const [u8; PAGE]) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8; PAGE] {
+        // SAFETY: уникальное заимствование владельца, других отображений кадра нет.
+        unsafe { &mut *(vmm::phys_to_virt(self.0) as *mut [u8; PAGE]) }
+    }
+}
+
+impl Drop for RamPage {
+    fn drop(&mut self) {
+        pmm::free_frame(self.0);
+        USED_PAGES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct RamData {
+    pages: Vec<RamPage>,
+    len: usize,
+}
+
+impl RamData {
+    fn resize(&mut self, len: usize) -> VfsResult<()> {
+        let needed = len.div_ceil(PAGE);
+        let old = self.pages.len();
+        if needed > old {
+            // На одном CPU лок RamData маскирует IF до конца роста: другая
+            // запись не может потратить тот же остаток между проверкой и new.
+            let remaining = MAX_PAGES.saturating_sub(USED_PAGES.load(Ordering::Relaxed));
+            if needed - old > remaining.min(pmm::free_frames().saturating_sub(RESERVE_PAGES)) {
+                return Err(VfsError::NoSpace);
+            }
+            self.pages
+                .try_reserve(needed - old)
+                .map_err(|_| VfsError::NoSpace)?;
+            while self.pages.len() < needed {
+                let Some(page) = RamPage::new() else {
+                    self.pages.truncate(old);
+                    return Err(VfsError::NoSpace);
+                };
+                self.pages.push(page);
+            }
+        } else if len < self.len {
+            self.pages.truncate(needed);
+            if needed == 0 {
+                self.pages = Vec::new();
+            } else if len % PAGE != 0 {
+                self.pages[needed - 1].bytes_mut()[len % PAGE..].fill(0);
+            }
         }
-        data.resize(size as usize, 0);
+        self.len = len;
         Ok(())
     }
 }

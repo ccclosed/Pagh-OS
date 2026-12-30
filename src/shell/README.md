@@ -1,7 +1,18 @@
-# `src/shell/` — интерактивный shell, paint, nano
+# `src/shell/` — интерактивный shell, nano
+
+Команда `ppkg` передаёт аргументы `/mnt/usr/bin/ppkg` обычным Linux ELF-путём
+`run_lxrun`. Отсутствие бинарника даёт явную ошибку; kernel-fallback отсутствует.
+HTTP/TLS, индексы, верификация и распаковка исполняются в процессе приложения.
+Чистая модель `ppkg_progress.rs` также используется userspace-драйвером; старый
+`progress.rs` компилируется только для `kernel_pkg_reference`.
 
 Framebuffer-shell с редактированием строки, историей, таб-комплишном, цветным выводом;
-оконная рисовалка `paint`; полноэкранный редактор `nano+`. Вход — `shell::shell_main()`, вызывается из `boot.rs` после поднятия ФС/сети.
+полноэкранный редактор `nano+`. Вход — `shell::shell_main()`, вызывается из `boot.rs` после поднятия ФС/сети.
+
+Отдельный экспериментальный userspace-shell —
+[`rust-apps/pagh-sh`](../../rust-apps/pagh-sh/README.md): ручной запуск, PATH,
+`Command::spawn`/`Child::wait`, `cd`/`pwd`/`exit`/`help`. Он не подменяет этот
+загрузочный REPL, не переносит его встроенные утилиты и не меняет tty/job control.
 
 ## Файлы
 
@@ -21,6 +32,7 @@ Framebuffer-shell с редактированием строки, историе
 | `complete.rs` | Чистое таб-дополнение: `longest_common_prefix`, `Completion::{None, Single, Multiple}`, `complete_command`, `complete_path` |
 | `keys.rs` | Декодер PS/2 Set 1: `KeyEvent`, `Decoder` (0xE0-префикс, Shift/Ctrl/CapsLock), таблица ASCII, `CTRL_C_LATCH`, `CTRL_Z_LATCH` |
 | `jobs.rs` | Таблица заданий shell'а: `Job { pid, pgid, command, stopped }` под `Spinlock`, `record`/`remove`/`snapshot`/`last`/`set_stopped`; наполняется `lxrun`/`fg`/`bg` |
+| `pipeline.rs` | Чистый разбор `|`, кавычек и экранирования; максимум 16 стадий, отказ на пустой стадии/`||` до запуска. Host-свойства — `properties/pipeline.rs` |
 | `render.rs` | `Style`, цветовые константы, `with_style`, `prompt`, `error_line`, `success_line` (framebuffer — цвет, serial — plain) |
 | `selection.rs` | Выделение мышью: диапазон клеток, **фон-только** подсветка (глиф сохраняет свой цвет), копирование текста из модели экрана; `Ctrl+A` — выделить строку (на пустой строке — весь видимый вывод), `Ctrl+X` — вырезать, `Ctrl+Y`/`Ctrl+V` — вставить |
 | `selection_math.rs` | Чистая (`core`) геометрия выделения: `covers_visible_rows`/`promoted_columns` — протяжка сверху донизу становится Area (все строки целиком), внутристрочная остаётся символьной; акцент `ACCENT` (0x3DAEE9, как у клиента `pagh-terminal`); host-свойство P75 |
@@ -29,7 +41,6 @@ Framebuffer-shell с редактированием строки, историе
 | `lxpath.rs` | Чистый (core+alloc) поиск программы по PATH для `lxrun <program>` и shell-fallback: `DEFAULT_PATH` (`/mnt/usr/bin:/usr/bin:/bin`), `is_bare_name` (execvp-правило `/`), `search_dirs` (env-компоненты первыми, затем default; пустые пропускаются, дубли схлопываются), `candidates`, `display_dirs`; host-свойство `lxpath_paths` |
 | `getopt.rs` | Чистый (core+alloc) POSIX/GNU getopt: таблица `OptSpec` (`short`/`long`/`short_value`/…), группировка `-la`, `--`, `--name=value`, приклеенный/отдельный аргумент, `Item::{Opt, Operand}`, честная `Error` на неизвестную опцию; host-свойство `getopt_args` |
 | `suggest.rs` | Bounded Levenshtein `edit_distance`, `nearest_command` для «did you mean» |
-| `paint.rs` | Оконная рисовалка (~1470 строк): title bar, toolbar, taskbar, canvas `Vec<u32>` |
 | `nano.rs` | `nano+` полноэкранный редактор: `Editor`, undo/redo, поиск/замена/goto, clipboard, мигающая каретка, сайдбар с деревом файлов (`^B`) |
 | `tree.rs` | Дерево файлов для сайдбара редактора: плоский список видимых строк с отступами, раскрытие/сворачивание каталогов, навигация с клавиатуры; обход VFS с ограничением глубины и числа записей |
 | `nano_config.rs` | Персист `NanoConfig` в `/mnt/.nanorc`; темы Dark/Light/Blue; CLI `nano --settings` |
@@ -50,7 +61,8 @@ Framebuffer-shell с редактированием строки, историе
   `commands::{find_path_program, run_lxrun}`
 - `getopt::{parse, OptSpec, Item, Error, short, long, short_value}`
 - `suggest::{edit_distance, nearest_command}`
-- `paint::run()`, `nano::run(path)`; `rust` = алиас `lxrun`, `cargo`/`rustc` = установленные бинарники через Linux-слой
+- `nano::run(path)`; `rust` = совместимый алиас `lxrun`, `cargo` = оболочка установленного `/mnt/usr/bin/cargo`.
+  Установленный `rustc` запускается обычным поиском по PATH: shell передаёт неизвестную встроенным командам программу общему ELF-загрузчику.
 
 ## Как работает REPL
 
@@ -61,17 +73,38 @@ Framebuffer-shell с редактированием строки, историе
    каждый миллисекунд, но **проход выполняется только если что-то изменилось**: пришёл
    сканкод, сдвинулась мышь (`MouseState.seq`, кнопки тоже бампают seq), сменилась
    секунда status bar или фаза мигания каретки. Иначе `continue` — иначе каждый тик
-   заканчивался бы кадровым `flush()` (копия всей тени), и «простаивающий» шелл жёг бы
-   ядро. На проходе: `ps2_mouse::poll()`, `cursor::hide()`, перерисовка status bar
-   (OS, CWD, uptime, координаты мыши), дренаж сканкодов и в конце `cursor::move_to()` +
-   ровно один `framebuffer::flush()`.
+   заканчивался бы перерисовкой. На проходе: `ps2_mouse::poll()`, перерисовка status bar
+   (OS, CWD, uptime, координаты мыши), дренаж сканкодов и в конце один
+   `framebuffer::flush()`.
 5. События: вставка, Backspace/Delete, стрелки/Home/End, Up/Down история, Tab, Enter →
    `execute_command`.
-6. `execute_command`: split по `&&`, токенизация, `registry::lookup` → вызов хендлера.
+6. `execute_command`: для строки с `|` — `pipeline::parse`, иначе прежний split по `&&`
+   и токенизация; одиночная команда идёт в `registry::lookup` → вызов хендлера.
    Не встроенное голое имя (без `/`) — PATH-поиск `lxpath`+`commands::find_path_program`
    и запуск найденного Linux ELF общим путём `commands::run_lxrun` (как `lxrun`, без
    префикса); не найдено → `command not found in PATH (searched: …)` + `nearest_command`
    «did you mean». Имя с `/` остаётся путём: `Unknown command`.
+
+### Конвейеры внешних программ
+
+`curl -fsSL https://opencode.ai/v2/install | bash` и `cmd|cmd` запускают внешние
+Linux ELF, а не одноимённые встроенные команды. Все имена разрешаются до первого
+spawn, каждой стадии выдаётся собственная fd-таблица с нужными `PipeEndpoint` на
+stdin/stdout; stderr остаётся консольным. Все стадии запускаются **до ожидания**,
+поэтому поток длиннее 64-КиБ pipe не блокирует запуск читателя. Ошибка загрузки
+отменяет уже подготовленные стадии, не оставляя бесконечного писателя без читателя.
+
+У цепочки одна foreground process group. Shell ждёт все непосредственно запущенные
+стадии (не фоновых потомков программы), собирает их exit-статусы и печатает
+`[pipeline] pid=… exit=…`; `fg` сохраняет список стадий. Раннее закрытие читателя
+видно писателю как `EPIPE`/`SIGPIPE`. Верхний предел — 16 стадий.
+
+В строках с `|` одинарные/двойные кавычки и `\` защищают пробелы и разделители;
+пустой аргумент `''` сохраняется. Нет раскрытия `$VAR`, glob, подстановок, редиректов
+и POSIX shell-статуса/`pipefail`; `&&` по-прежнему означает последовательность,
+а не полноценное условное исполнение. Для совместимости autorun слово после
+`--launch-target` вида `APP=PROG|ARG…` не делится на стадии. Проверки в госте —
+`tools/e2e_pipeline.script`; host-тест также сверяет настоящий desktop-autorun.
 
 **Выделение и буфер обмена**: левая кнопка мыши с протяжкой выделяет текст консоли.
 Подсветка — **фон-только wash** (`drivers::cell_wash`): в собственный фон каждой
@@ -99,18 +132,17 @@ built its range from grid row 0`).
 `caret.rs` ставит мигающую голубую черту (`0x00FFFF`) ровно в клетку логического курсора —
 включая середину строки, перенос и скролл; раньше она всегда стояла в конце строки.
 Каретка — наложение: её стирают перед любой перепечаткой текста и переставляют после.
-Программный курсор мыши рисуется в ту же тень **до** кадрового `flush` (`cursor::move_to`
-стоит прямо перед ним); `move_to` идемпотентен, `hide`/`move_to` выталкивают только
-свой 12×19 прямоугольник. Так стрелка видна всё время между кадрами, а не мигает между
-`hide` и `flush`.
+Координаты стрелки мыши обновляет `inputd`. Драйвер framebuffer накладывает её при
+выводе на физический экран, включая перерисовки VT во время foreground-задания.
 
 **Клавиатура**: `keys::Decoder` применяет Shift в таблице `scancode_to_ascii`, а
 CapsLock — уже поверх результата (`caps` инвертирует регистр буквы, поэтому
 caps+shift = строчная). Старая формула `caps != shift` учитывала Shift дважды и делала
 Shift+букву строчной при выключенном CapsLock. Пока клавиатурой владеет VT-клиент
-(`/dev/vtinput`), физические скан-коды в это кольцо не кладутся — shell получает их
-один раз через vtinput (`drivers::vtinput::client_active`); когда клиент завершился,
-цикл shell снимает защёлку (`reap_dead_client`) и прямой путь возвращается.
+(`/dev/vtinput`), физические скан-коды в это кольцо не кладутся — shell получает
+ввод один раз через per-session VT input queue; ASCII/special keys декодируются
+как клавиши, UTF-8 идёт как `char`. Когда клиент завершился, цикл shell снимает
+защёлку (`reap_dead_client`) и прямой физический путь возвращается.
 
 ### Tab-комплишн
 Без whitespace → `complete_command`; иначе `readdir()` родителя токена через VFS →
@@ -165,12 +197,15 @@ x86_64 (`elf_classify::looks_like_linux_elf`); полный вердикт вс�
 тестовый ring-3 процесс), `ifconfig`, `ping`, `nc`, `selftest` (`test::run_all()`),
 `cd`, `pwd`, `cp` (cap 16 MiB), `mv` (только файлы), `stat`, `chmod` (октальный режим),
 `chown` (числовой `uid[:gid]`), `sleep`, `nano`, `lua`,
-`python`/`python3`, `pythonc`, `cargo`, `rustc`, `rust`, `paint`,
+`python`/`python3`, `pythonc`, `cargo`, `rust`,
 `pkg <host> <path> [port]` (HTTP GET .deb → ar → decompress → tar → install в /mnt),
 `ppkg <update|install|show|list|setmirror>` (`install` принимает `--quiet` и
-`--progress=ansi|cr|plain`, рисуя DNF-style прогресс), `lxrun [path|program] [args]`
-(Linux ELF в ring 3; голое имя без `/` ищется по PATH, полный путь — как раньше; fixed env
-`TERM=xterm`, `PATH=/mnt/usr/bin`; забирает терминал у shell'а на время работы — см.
+`--progress=ansi|cr|plain`, рисуя DNF-style прогресс), `lxrun [NAME=value ...] [path|program] [args]`
+(Linux ELF в ring 3; голое имя без `/` ищется по PATH, полный путь — как раньше;
+по умолчанию `TERM=xterm`, `PATH=/mnt/usr/bin`; присваивания до имени программы
+действуют на один запуск, последнее значение побеждает, пробелы разделяют слова;
+аргументы попадают в serial и историю, секреты так не передавать;
+забирает терминал у shell'а на время работы — см.
 «Job control»), `jobs`, `fg`, `bg`, `warn <on|off>` (тумблер fb-зеркала warn-логов), `usb`
 (состояние xHCI и PORTSC каждого порта), `disk`
 (`list`/`setup`/`mount <n>`/`format <n> [--force]`/`cancel` — блочные устройства и
@@ -215,10 +250,8 @@ scanout) и терминальное окно desktop'а (сессия 1, offscr
   трогают boot-shell; окно не печатает баннер в serial и не исполняет
   `autorun`; вывод команд окна в serial тоже подавлен (`serial::_kprint`),
   потому что serial — общий лог ядра;
-* `nano`/`paint` работают без изменений логики: они рисуют через общий
-  framebuffer-API, а `nano` уже читал клавишу общим helper'ом; единственная
-  механическая правка — та же строка чтения клавиши в `paint.rs`, переведённая
-  на `super::try_read_scancode` (маршрутизация I/O, не поведение редактора);
+* `nano` работает без изменений логики: рисует через общий framebuffer-API,
+  читает клавиши через `super::try_read_scancode`, маршрутизирующий ввод сессии;
 * `exit` завершает задачу сессии; последний `close` устройств окна ставит
   запрос выхода, и задача выходит сама на границе цикла.
 
@@ -263,26 +296,6 @@ JOB-статус (`CompatState::tty_job`) наследуется `fork`/`clone`,
 терминалом не останавливаются: иначе фоновый запуск при живом shell'е подвесил бы
 boot/E2E, который их ждёт.
 
-## paint — архитектура
-
-![paint: холст, палитра, toolbar и taskbar](../../docs/paint.png)
-
-- Одиночное модальное приложение, общего window manager нет: `PaintApp` держит свой chrome —
-  `WinMode::{Windowed, Maximized}`, кнопки Minimize/Maximize/Close, драг титлбара (кламп
-  в десктоп), фон десктопа, taskbar с кнопкой «Paint».
-- Общие layout-хелперы `tool_buttons()`/`brush_ui()` — рендер и hit-test физически не могут разойтись.
-- Canvas: `Vec<u32>` (1 пиксель = u32, белый) + one-level undo (второй undo = redo).
-  Windowed-режим = 5/6 экрана по центру; maximize/restore сохраняет перекрывающиеся пиксели.
-- Инструменты (клавиши p/e/l/r/f/c/d/b/i): Pencil, Eraser, Line, Rect, FilledRect, Circle,
-  Disc, Fill (scanline flood fill), Picker. Brush 1..=64. ЛКМ = рисовать, ПКМ = белый (только Pencil/Eraser).
-- Shape-preview: rubber-band прямо в framebuffer, откат через `blit_canvas_rect`.
-- Геометрия: Bresenham, brush-thick midpoint circle, локальный `isqrt` (Ньютон).
-- Сохранение: магия `PAGHIMG1` + LE u32 размеры + LE u32/пиксель в `/mnt/paint.img`.
-- Цикл: halt на idle; Esc — выход; события мыши по изменению `MouseState.seq`;
-  taskbar репейнтится не чаще раза в 6 тиков. Кадр заканчивается одним
-  `framebuffer::flush()` (тень консоли — см. `drivers/README.md`), поэтому canvas,
-  toolbar и taskbar действительно доходят до устройства; `flush` без изменений — no-op.
-
 ## nano
 
 ![nano+: сайдбар с деревом файлов, редактируемый файл и подсказки клавиш](../../docs/nano.png)
@@ -301,7 +314,7 @@ boot/E2E, который их ждёт.
 открытия/сохранения (`Editor::refresh_dirty`), поэтому «набрал символ и стёр его» больше не
 помечает файл изменённым.
 
-**Мышь**: `move_to`/`hide_deferred` — часть кадра; клик в тексте ставит каретку и
+**Мышь**: клик в тексте ставит каретку и
 начинает выделение, протяжка выделяет (подсветка инверсией, каретка едет за
 указателем), клик по строке сайдбара открывает файл, клик по каталогу переносит
 фокус. Кнопки читаются по фронту (`left && !prev_left`), потому что драйвер отдаёт
@@ -316,8 +329,9 @@ boot/E2E, который их ждёт.
 Любая стрелка/Home/End снимает выделение — иначе следующая же Delete стёрла бы
 невидимый диапазон. Перерисовка **инкрементальная**: строка под курсором, футер и
 каретка; полный кадр — только при скролле, смене файла, промпте и т.п. (полный кадр
-на каждую клавишу давал лаги и полунарисованные кадры). Не-ASCII → `?` (дисплей
-лосси, ввод ASCII); каретка — такая же голубая черта, как в shell.
+на каждую клавишу давал лаги и полунарисованные кадры). Редактор сохраняет UTF-8
+при вводе и редактировании, но в области документа `clipped_ascii` пока показывает
+`?` вместо символов за пределами ASCII. Каретка такая же, как в shell.
 
 ## Зависимости
 
@@ -335,5 +349,4 @@ boot/E2E, который их ждёт.
   следующий сегмент (для настоящего `&&` это неверно, но так устроен код).
 - `cmd_mv` работает только с файлами (каталоги отклоняются).
 - Дедуп истории — только подряд идущих.
-- Контракт cursor/framebuffer: `hide()` до любого ренда под курсором, потом `move_to`;
-  замыкания `framebuffer::with` не логируют (дедлок на нереентерабельном спинлоке).
+- Замыкания `framebuffer::with` не логируют (дедлок на нереентерабельном спинлоке).

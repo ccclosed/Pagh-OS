@@ -4,6 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+use crate::drivers::block::translate_partition_range;
 use crate::drivers::BlockDevice;
 use crate::sync::spinlock::Spinlock;
 
@@ -42,11 +43,7 @@ impl PartitionSlice {
     }
 
     fn translate(&self, block: u64, len: usize) -> Result<u64, ()> {
-        let end = block.checked_add((len as u64).div_ceil(512)).ok_or(())?;
-        if end > self.sectors {
-            return Err(());
-        }
-        self.start.checked_add(block).ok_or(())
+        translate_partition_range(self.start, self.sectors, block, len).map_err(|_| ())
     }
 }
 
@@ -57,12 +54,18 @@ impl BlockDevice for PartitionSlice {
 
     fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()> {
         let abs = self.translate(block, buf.len())?;
-        self.parent.read_block(abs, buf)
+        self.parent
+            .read_exact(abs, buf)
+            .map(|()| buf.len())
+            .map_err(|_| ())
     }
 
     fn write_block(&self, block: u64, buf: &[u8]) -> Result<usize, ()> {
         let abs = self.translate(block, buf.len())?;
-        self.parent.write_block(abs, buf)
+        self.parent
+            .write_exact(abs, buf)
+            .map(|()| buf.len())
+            .map_err(|_| ())
     }
 
     fn sector_count(&self) -> u64 {
@@ -70,11 +73,15 @@ impl BlockDevice for PartitionSlice {
     }
 
     fn flush(&self) -> Result<(), ()> {
-        self.parent.flush()
+        self.parent.flush_checked().map_err(|_| ())
     }
 
     fn is_dead(&self) -> bool {
         self.parent.is_dead()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.parent.is_read_only()
     }
 }
 
@@ -95,13 +102,12 @@ const GPT_TYPE_LINUX: [u8; 16] = [
 ];
 
 fn read_sectors(dev: &dyn BlockDevice, first: u64, bytes: usize) -> Option<alloc::vec::Vec<u8>> {
-    let sectors = bytes.div_ceil(512).max(1);
-    let mut buf = alloc::vec![0u8; sectors * 512];
-    // Read sector by sector: the trait is sector-addressed, and asking for a
-    for i in 0..sectors as u64 {
-        let off = (i * 512) as usize;
-        dev.read_block(first + i, &mut buf[off..off + 512]).ok()?;
-    }
+    let sectors = bytes.checked_add(511)?.checked_div(512)?.max(1);
+    let byte_len = sectors.checked_mul(512)?;
+    let mut buf = alloc::vec![0u8; byte_len];
+    // The byte helper keeps this parser correct for both whole and partial
+    // sector windows while retaining a bounded scratch buffer in the FS layer.
+    crate::fs::device::read_bytes(dev, first.checked_mul(512)?, &mut buf).ok()?;
     Some(buf)
 }
 

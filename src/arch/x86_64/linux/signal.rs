@@ -6,15 +6,15 @@
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::check_user_ptr_writable;
 use super::errno::Errno;
 use super::regs::SavedRegs;
 use super::signal_frame::{
-    decode_rt_sigframe, default_action, encode_rt_sigframe, frame_location, is_user_handler,
-    DefaultAction, RestoredFrame, RT_SIGFRAME_SIZE, SIGINFO_OFFSET, SIGKILL, SIG_DFL, SIG_IGN,
-    UC_OFFSET, UNBLOCKABLE_MASK, USER_RFLAGS,
+    decode_rt_sigframe, default_action, encode_rt_sigframe, frame_location, handler_mask,
+    is_user_handler, DefaultAction, RestoredFrame, RT_SIGFRAME_SIZE, SIGINFO_OFFSET, SIGKILL,
+    SIG_DFL, SIG_IGN, UC_OFFSET, USER_RFLAGS,
 };
 use super::trap_frame::{plan_irq_delivery, IrqFrame};
-use super::{check_user_ptr, check_user_ptr_writable};
 
 use crate::task::compat;
 use crate::task::scheduler;
@@ -132,6 +132,10 @@ pub fn has_handler_for(pid: u64, sig: u64) -> bool {
 
 /// Внешнее убийство группы потоков, которой принадлежит `pid`, с записью статуса
 fn force_terminate_group(pid: u64, sig: u64) {
+    crate::arch::cpu::without_interrupts(|| terminate_locked(pid, sig));
+}
+
+fn terminate_locked(pid: u64, sig: u64) {
     let tgid = compat::tgid_of(pid);
     for member in compat::group_member_pids(tgid, pid) {
         scheduler::request_exit(member);
@@ -339,7 +343,9 @@ pub fn deliver_one_pending_syscall(regs: &mut SavedRegs, result: u64) {
     // Пользовательский обработчик: построить фрейм ниже прерванного RSP.
     let user_rsp = unsafe { ((regs as *mut SavedRegs as *const u64).add(15)).read() };
     let frame = frame_location(user_rsp, &action, &altstack);
-    if check_user_ptr_writable(frame, RT_SIGFRAME_SIZE).is_err() {
+    if super::mem_sys::populate_user_out(frame, RT_SIGFRAME_SIZE).is_err()
+        || check_user_ptr_writable(frame, RT_SIGFRAME_SIZE).is_err()
+    {
         crate::warn!(
             "[signal] pid={} sig={} frame {:#x} unmapped -> SIGSEGV exit",
             scheduler::current_pid(),
@@ -369,9 +375,11 @@ pub fn deliver_one_pending_syscall(regs: &mut SavedRegs, result: u64) {
         ip: regs.rcx,
         flags: regs.r11,
     };
-    let newmask = (old_blocked | action.mask) & !UNBLOCKABLE_MASK;
     let mut buf = [0u8; RT_SIGFRAME_SIZE as usize];
-    encode_rt_sigframe(&mut buf, action.restorer, sig, &saved, newmask, &altstack);
+    let restore = compat::with_current_compat(|cs| cs.suspend_mask.take())
+        .flatten()
+        .unwrap_or(old_blocked);
+    encode_rt_sigframe(&mut buf, action.restorer, sig, &saved, restore, &altstack);
     // SAFETY: весь диапазон фрейма проверен как отображённый и доступный
     // пользователю через `check_user_ptr` выше, а задача эксклюзивно владеет своим
     // пользовательским стеком, пока выполняется.
@@ -386,7 +394,7 @@ pub fn deliver_one_pending_syscall(regs: &mut SavedRegs, result: u64) {
     regs.rcx = action.handler; // цель RIP для sysretq
     regs.r11 = USER_RFLAGS;
     regs.rax = result;
-    compat::block_during_handler(action.mask);
+    compat::block_during_handler(handler_mask(sig, &action));
     crate::info!(
         "[signal] pid={} delivered sig={} handler={:#x} frame={:#x} (restorer={:#x})",
         scheduler::current_pid(),
@@ -487,7 +495,9 @@ pub fn tick_action(cur_rsp: u64) -> TickAction {
     }
     let user_rsp = frame.rsp;
     let frame_addr = frame_location(user_rsp, &action, &altstack);
-    if check_user_ptr_writable(frame_addr, RT_SIGFRAME_SIZE).is_err() {
+    if super::mem_sys::populate_user_out(frame_addr, RT_SIGFRAME_SIZE).is_err()
+        || check_user_ptr_writable(frame_addr, RT_SIGFRAME_SIZE).is_err()
+    {
         crate::warn!(
             "[signal] pid={} sig={} tick delivery: frame {:#x} unmapped -> SIGSEGV exit",
             pid,
@@ -498,9 +508,15 @@ pub fn tick_action(cur_rsp: u64) -> TickAction {
         return TickAction::Kill;
     }
     let saved = frame.user_context();
-    let newmask = (old_blocked | action.mask) & !UNBLOCKABLE_MASK;
     let mut buf = [0u8; RT_SIGFRAME_SIZE as usize];
-    encode_rt_sigframe(&mut buf, action.restorer, taken, &saved, newmask, &altstack);
+    encode_rt_sigframe(
+        &mut buf,
+        action.restorer,
+        taken,
+        &saved,
+        old_blocked,
+        &altstack,
+    );
     // SAFETY: `check_user_ptr` выше доказал, что весь регион RT_SIGFRAME_SIZE
     // отображён и доступен пользователю, а задача эксклюзивно владеет своим
     // пользовательским стеком, пока она текущая (тик идёт на её стеке ядра).
@@ -513,7 +529,7 @@ pub fn tick_action(cur_rsp: u64) -> TickAction {
         action.handler,
         USER_RFLAGS,
     ));
-    compat::block_during_handler(action.mask);
+    compat::block_during_handler(handler_mask(taken, &action));
     crate::info!(
         "[signal] pid={} tick-delivered sig={} handler={:#x} frame={:#x} (interrupted rip={:#x})",
         pid,
@@ -566,6 +582,40 @@ pub fn sys_rt_sigreturn(regs: &mut SavedRegs) -> Result<u64, Errno> {
 }
 
 // ─── Интроспекция циклов ожидания ────────────────────────────────────────────
+
+/// Атомарная замена маски с ожиданием обработчика. Временная маска нужна
+/// до выбора сигнала; прежняя возвращается в ucontext обработчика.
+pub fn sys_rt_sigsuspend(set: u64, size: u64) -> Result<u64, Errno> {
+    if size != 8 {
+        return Err(Errno::EINVAL);
+    }
+    super::check_user_ptr(set, 8)?;
+    // SAFETY: проверены восемь байтов sigset_t; выравнивание не требуется.
+    let mask =
+        unsafe { ptr::read_unaligned(set as *const u64) } & !super::signal_frame::UNBLOCKABLE_MASK;
+    compat::with_current_compat(|cs| {
+        cs.suspend_mask = Some(cs.sig_blocked);
+        cs.sig_blocked = mask;
+    })
+    .ok_or(Errno::EINVAL)?;
+    loop {
+        if let Some((sig, action, _, _)) = compat::peek_deliverable_signal() {
+            if is_user_handler(&action)
+                || (action.handler == SIG_DFL && default_action(sig) == DefaultAction::Term)
+            {
+                return Err(Errno::EINTR);
+            }
+            if compat::pick_pending_signal().is_some() {
+                PENDING_APPROX.fetch_sub(1, Ordering::Relaxed);
+                if action.handler == SIG_DFL && default_action(sig) == DefaultAction::Stop {
+                    stop_current_group(sig);
+                }
+            }
+        } else {
+            scheduler::yield_current();
+        }
+    }
+}
 
 /// Есть ли у ТЕКУЩЕГО процесса сигнал, который был бы доставлен на следующем
 pub fn has_deliverable_current() -> bool {

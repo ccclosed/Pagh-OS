@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::arch::x86_64::linux::epoll_sys::EpollEntry;
 use crate::arch::x86_64::linux::errno::Errno;
+use crate::arch::x86_64::linux::lock_sys;
 use crate::arch::x86_64::linux::sock_shutdown;
 use crate::sync::spinlock::Spinlock;
 use crate::vfs::VfsNode;
@@ -98,8 +99,37 @@ pub enum ScmReadResult {
     Eof,
 }
 impl PipeEndpoint {
+    /// Ровно один читатель и писатель. Shell сразу передаёт их разным
+    /// процессам; `pipe2` кладёт оба конца в таблицу вызывающего.
+    pub(crate) fn pair(nonblocking: bool) -> (Arc<Self>, Arc<Self>) {
+        let state = Arc::new(Spinlock::new(PipeState::new()));
+        let end = |read_end| {
+            Arc::new(Self {
+                state: Arc::clone(&state),
+                read_end,
+                nonblocking,
+            })
+        };
+        (end(true), end(false))
+    }
+
     pub fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    /// MSG_PEEK для локального TCP: оставляет счётчик чтения и очередь целыми.
+    pub fn peek(&self, dst: &mut [u8]) -> PipeReadResult {
+        let s = self.state.lock();
+        if !s.bytes.is_empty() {
+            let n = dst.len().min(s.bytes.len());
+            for (slot, b) in dst.iter_mut().zip(&s.bytes) {
+                *slot = *b;
+            }
+            PipeReadResult::Data(n)
+        } else if sock_shutdown::read_at_eof(s.writers, s.read_shut, s.write_shut) {
+            PipeReadResult::Eof
+        } else {
+            PipeReadResult::WouldBlock
+        }
     }
     pub fn read(&self, dst: &mut [u8]) -> PipeReadResult {
         let mut s = self.state.lock();
@@ -404,6 +434,8 @@ pub enum OpenObject {
     },
     /// Открытый каталог со снимком детей и курсором `getdents64`.
     Dir {
+        /// Открытый inode для операций *at, stat и файловых времён по fd.
+        node: Arc<dyn VfsNode>,
         /// Абсолютный путь, под которым открыт каталог (для `fchdir`).
         path: String,
         /// Дочерние узлы, снятые снимком при открытии.
@@ -487,10 +519,12 @@ impl OpenObject {
                 offset: *offset,
             },
             OpenObject::Dir {
+                node,
                 path,
                 children,
                 index,
             } => OpenObject::Dir {
+                node: Arc::clone(node),
                 path: path.clone(),
                 children: children.clone(),
                 index: *index,
@@ -519,8 +553,10 @@ impl OpenObject {
 }
 
 /// Таблица файловых дескрипторов процесса.
-#[derive(Clone)]
 pub struct FdTable {
+    /// Linux привязывает POSIX-блокировки к files_struct. CLONE_FILES
+    /// разделяет таблицу, fork копирует объекты, но получает нового владельца.
+    pub(crate) lock_owner: u64,
     slots: FdSlots<OpenObject>,
     /// Дескрипторы с флагом close-on-exec (O_CLOEXEC / FD_CLOEXEC).
     cloexec: BTreeSet<u32>,
@@ -528,21 +564,56 @@ pub struct FdTable {
     flags: BTreeMap<u32, u64>,
 }
 
+fn next_lock_owner() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Clone for FdTable {
+    fn clone(&self) -> Self {
+        Self {
+            lock_owner: next_lock_owner(),
+            slots: self.slots.clone(),
+            cloexec: self.cloexec.clone(),
+            flags: self.flags.clone(),
+        }
+    }
+}
+
+impl Drop for FdTable {
+    fn drop(&mut self) {
+        lock_sys::release(self.lock_owner, None);
+    }
+}
+
 impl FdTable {
     /// Наименьший дескриптор, который может вернуть свежий `alloc`; 0/1/2
     const FIRST_DYNAMIC_FD: usize = 3;
 
-    /// Создать таблицу с заранее привязанными стандартными потоками: fd 0 =
+    /// Создать таблицу со стандартными потоками консоли.
     pub fn with_standard_streams() -> Self {
+        Self::with_pipes(None, None)
+    }
+
+    /// Стадия конвейера получает только свои концы на 0/1; stderr всегда
+    /// остаётся на терминале. Временных дублей в слотах 3+ нет.
+    pub(crate) fn with_pipes(
+        input: Option<Arc<PipeEndpoint>>,
+        output: Option<Arc<PipeEndpoint>>,
+    ) -> Self {
         let mut initial: Vec<Option<OpenObject>> = Vec::with_capacity(Self::FIRST_DYNAMIC_FD);
-        initial.push(Some(OpenObject::Stdin)); // fd 0
-        initial.push(Some(OpenObject::Console)); // fd 1
+        initial.push(Some(input.map_or(OpenObject::Stdin, OpenObject::PipeRead)));
+        initial.push(Some(
+            output.map_or(OpenObject::Console, OpenObject::PipeWrite),
+        ));
         initial.push(Some(OpenObject::Console)); // fd 2
         let mut flags = BTreeMap::new();
         flags.insert(0, O_RDONLY);
         flags.insert(1, O_WRONLY);
         flags.insert(2, O_WRONLY);
         Self {
+            lock_owner: next_lock_owner(),
             slots: FdSlots::from_slots(initial),
             cloexec: BTreeSet::new(),
             flags,
@@ -631,17 +702,7 @@ impl FdTable {
     }
 
     pub fn pipe(&mut self, nonblocking: bool) -> Result<(u32, u32), Errno> {
-        let state = Arc::new(Spinlock::new(PipeState::new()));
-        let r = Arc::new(PipeEndpoint {
-            state: Arc::clone(&state),
-            read_end: true,
-            nonblocking,
-        });
-        let w = Arc::new(PipeEndpoint {
-            state,
-            read_end: false,
-            nonblocking,
-        });
+        let (r, w) = PipeEndpoint::pair(nonblocking);
         let extra = if nonblocking { O_NONBLOCK } else { 0 };
         let rfd = self.alloc_with_flags(OpenObject::PipeRead(r), O_RDONLY | extra)?;
         // F-r4-life-3: если второй конец не влез в предел, первый обязан быть
@@ -660,8 +721,18 @@ impl FdTable {
         self.slots.len()
     }
 
-    /// Закрыть `fd`. Возвращает `Err(Errno::EBADF)`, если дескриптор отсутствует
+    /// Закрытие ЛЮБОГО fd этого inode снимает все POSIX-блокировки владельца.
+    fn release_locks(&self, fd: u32) {
+        if let Some(OpenObject::File { node, .. }) = self.get(fd) {
+            if let Some(id) = node.lock_identity() {
+                lock_sys::release(self.lock_owner, Some(id));
+            }
+        }
+    }
+
+    /// Закрыть `fd`. Возвращает `Err(Errno::EBADF)`, если дескриптор отсутствует.
     pub fn close(&mut self, fd: u32) -> Result<(), Errno> {
+        self.release_locks(fd);
         let res = self.slots.close(fd).map_err(|_| Errno::EBADF);
         if res.is_ok() {
             self.cloexec.remove(&fd);
@@ -705,6 +776,10 @@ impl FdTable {
             .get(&oldfd)
             .copied()
             .unwrap_or_else(|| default_object_flags(&dup));
+        if oldfd == newfd {
+            return Ok(oldfd);
+        }
+        self.release_locks(newfd);
         self.slots
             .try_set(newfd, super::fd_alloc::FD_TABLE_LIMIT, dup)
             .map_err(|_| Errno::EBADF)?;
@@ -757,8 +832,7 @@ impl FdTable {
     pub fn close_cloexec(&mut self) {
         let fds = core::mem::take(&mut self.cloexec);
         for fd in fds {
-            let _ = self.slots.close(fd);
-            self.flags.remove(&fd);
+            let _ = self.close(fd);
         }
     }
 

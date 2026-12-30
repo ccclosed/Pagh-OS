@@ -96,6 +96,46 @@ macro_rules! assert_eq_kernel {
     };
 }
 
+/// Scratch-маппинги теста принадлежат отдельному PML4, а не ядерному корню.
+/// `unmap` снимает лист, но оставляет PT/PD/PDPT: их забирает только teardown
+/// нижней половины. Тест не должен передавать этот PML4 другой живой задаче.
+/// Сон допустим: тик сохраняет текущий CR3 selftest-задачи, а новые kernel-потоки
+/// стартуют на `kernel_pml4_phys`, не наследуя временное пространство.
+fn with_scratch_user_space(test: fn()) {
+    use crate::arch::cpu::without_interrupts;
+    use crate::memory::vmm;
+
+    let pml4 = match vmm::new_user_pml4() {
+        Ok(pml4) => pml4,
+        Err(_) => {
+            assert_kernel!(false, "selftest: scratch PML4 allocation failed");
+            return;
+        }
+    };
+    let saved = without_interrupts(|| {
+        let saved = vmm::current_pml4_phys();
+        // SAFETY: свежий корень сохраняет общую верхнюю половину: код, heap
+        // и текущий kernel-стек доступны; PML4 принадлежит только этому тесту.
+        unsafe { vmm::load_cr3(pml4) };
+        saved
+    });
+    test();
+    without_interrupts(|| {
+        assert_eq_kernel!(
+            vmm::current_pml4_phys(),
+            pml4,
+            "selftest: scratch routine restored its own CR3"
+        );
+        // SAFETY: сначала возвращаем исходный корень, затем освобождаем
+        // scratch; тик не может увидеть уже освобождённый активный PML4.
+        unsafe { vmm::load_cr3(saved) };
+        assert_kernel!(
+            crate::task::scheduler::drop_exclusive_user_space(pml4),
+            "selftest: scratch PML4 has no remaining task references"
+        );
+    });
+}
+
 mod pmm_tests {
     use crate::memory::pmm;
     pub fn total_frames() {
@@ -356,11 +396,12 @@ mod vmm_prop_tests {
     use x86_64::structures::paging::{PageTable, PageTableFlags};
     use x86_64::VirtAddr;
 
-    /// Higher-half canonical candidates for Property 3. These sit above the
-    const KERNEL_TEST_VIRTS: [u64; 3] = [
-        0xFFFF_8F00_0000_0000,
-        0xFFFF_8F00_0010_0000,
-        0xFFFF_8F00_0020_0000,
+    /// Supervisor-лист в приватной нижней половине: общие higher-half таблицы
+    /// ядра нельзя освобождать вместе со scratch PML4.
+    const SUPERVISOR_TEST_VIRTS: [u64; 3] = [
+        0x0000_5F00_0000_0000,
+        0x0000_5F00_0010_0000,
+        0x0000_5F00_0020_0000,
     ];
 
     /// Lower-half (user) canonical candidates for Property 4.
@@ -382,10 +423,12 @@ mod vmm_prop_tests {
 
     /// Property 3: map then translate returns the mapped frame (Req 9.1); after
     pub fn map_translate_unmap_consistency() {
-        let before = pmm::free_frames();
+        super::with_scratch_user_space(map_translate_unmap_inner);
+    }
 
-        // Choose a safe, currently-unmapped higher-half test address.
-        let test_virt = match first_unmapped(&KERNEL_TEST_VIRTS) {
+    fn map_translate_unmap_inner() {
+        // Supervisor-доступ проверяется без изменения общих таблиц ядра.
+        let test_virt = match first_unmapped(&SUPERVISOR_TEST_VIRTS) {
             Some(v) => v,
             None => {
                 // Every candidate is already mapped; skip without clobbering.
@@ -429,18 +472,16 @@ mod vmm_prop_tests {
             "after unmap virt_to_phys returns no translation"
         );
 
-        // Return the leaf data frame. The PMM free count is *not* restored
+        // Лист возвращаем здесь; приватные промежуточные таблицы — в helper.
         pmm::free_frame(frame);
-
-        // The single leaf frame round-trips; intermediate tables (if any were
-        assert_kernel!(
-            pmm::free_frames() <= before,
-            "vmm map/translate: leaf frame freed (intermediate tables may leak)"
-        );
     }
 
     /// Property 4 / Req 9.3: a USER_ACCESSIBLE leaf forces USER_ACCESSIBLE on
     pub fn user_accessible_propagates_to_intermediates() {
+        super::with_scratch_user_space(user_accessible_propagates_inner);
+    }
+
+    fn user_accessible_propagates_inner() {
         // Choose a safe, currently-unmapped lower-half (user) test address.
         let test_virt = match first_unmapped(&USER_TEST_VIRTS) {
             Some(v) => v,
@@ -615,6 +656,10 @@ mod cow_ownership_tests {
 
     /// The real leaf-release/re-flag helpers on two PTEs of one shared frame.
     pub fn leaf_release_and_reflag() {
+        super::with_scratch_user_space(leaf_release_and_reflag_inner);
+    }
+
+    fn leaf_release_and_reflag_inner() {
         let virts = free_user_virts();
         if virts.len() < 2 {
             crate::skip_kernel!(
@@ -639,9 +684,10 @@ mod cow_ownership_tests {
             | vmm::COW_BIT;
 
         if vmm::map(frame, va1, cow_flags).is_err() || vmm::map(frame, va2, cow_flags).is_err() {
-            // Roll back whatever got mapped; the frame itself was never freed.
-            let _ = vmm::release_user_leaf(va1);
-            let _ = vmm::release_user_leaf(va2);
+            // COW-ссылки ещё не зарегистрированы. Снимаем оба алиаса без
+            // release, затем возвращаем единственный принадлежащий нам кадр.
+            let _ = vmm::unmap(va1);
+            let _ = vmm::unmap(va2);
             pmm::free_frame(frame);
             crate::skip_kernel!("vmm map failed", "cow leaf release: scratch map failed");
             return;
@@ -986,6 +1032,83 @@ mod scheduler_tests {
         scheduler::tick();
         assert_kernel!(scheduler::ticks() > t0, "tick");
     }
+
+    /// `kernel_thread_spawn` под временным пользовательским CR3 не должен
+    /// унаследовать его в `Tcb.cr3`: поток обязан стартовать на PML4 ядра.
+    pub fn kernel_thread_spawn_uses_kernel_pml4() {
+        use crate::arch::x86_64::apic::TICK_HZ;
+        use crate::memory::layout::kernel_stack_for_pid;
+        use crate::memory::vmm;
+
+        fn noop() {}
+
+        let (entry_if, saved) = quiesce();
+        let tmp_pml4 = match vmm::new_user_pml4() {
+            Ok(p) => p,
+            Err(_) => {
+                resume(entry_if, saved);
+                assert_kernel!(false, "scheduler: temporary user PML4 allocation failed");
+                return;
+            }
+        };
+        let kernel_pml4 = vmm::kernel_pml4_phys();
+        let pid = crate::arch::cpu::without_interrupts(|| {
+            let previous = vmm::current_pml4_phys();
+            // SAFETY: tmp_pml4 is a fresh user PML4 with the kernel half cloned,
+            // and previous is restored before interrupts are unmasked again.
+            unsafe {
+                vmm::load_cr3(tmp_pml4);
+            }
+            let pid = scheduler::kernel_thread_spawn(noop);
+            // SAFETY: restore the PML4 that was active before the temporary switch.
+            unsafe {
+                vmm::load_cr3(previous);
+            }
+            pid
+        });
+
+        let mut queued = false;
+        match scheduler::schedule() {
+            Some(mut tcb) => {
+                assert_eq_kernel!(tcb.pid, pid, "scheduler: spawned kernel thread is queued");
+                assert_eq_kernel!(
+                    tcb.cr3,
+                    kernel_pml4,
+                    "scheduler: spawned kernel thread starts on the kernel PML4"
+                );
+                // cleanup даже при выявленной регрессии не передаёт тестовый PML4
+                // реаперу, тест остаётся владельцем tmp_pml4.
+                tcb.cr3 = kernel_pml4;
+                scheduler::requeue(tcb);
+                queued = true;
+            }
+            None => assert_kernel!(false, "scheduler: spawned kernel thread is queued"),
+        }
+        if queued {
+            // Reap the never-scheduled thread through the normal exit path so
+            // its kernel stack and FXSAVE area are released by the tick reaper.
+            scheduler::request_exit(pid);
+        }
+        let (_guard, stack_base, _top) = kernel_stack_for_pid(pid);
+        vmm::drop_user_space(tmp_pml4);
+        resume(entry_if, saved);
+
+        if queued {
+            let was_enabled = interrupts_enabled();
+            let mut waited = 0u64;
+            while vmm::virt_to_phys(stack_base).is_some() && waited < TICK_HZ {
+                scheduler::sleep_ticks(1);
+                waited = waited.saturating_add(1);
+            }
+            if !was_enabled {
+                disable_interrupts();
+            }
+            assert_kernel!(
+                vmm::virt_to_phys(stack_base).is_none(),
+                "scheduler: temporary kernel thread was reaped"
+            );
+        }
+    }
 }
 
 mod elf_tests {
@@ -1021,7 +1144,26 @@ mod elf_tests {
         d
     }
     pub fn valid() {
-        assert_kernel!(ElfLoader::load(&make_elf(0x401000)).is_ok(), "valid elf");
+        let (before, loaded, released, after) = crate::arch::cpu::without_interrupts(|| {
+            let before = crate::memory::pmm::free_frames();
+            let loaded = match ElfLoader::load(&make_elf(0x401000)) {
+                Ok(proc) => {
+                    let released =
+                        crate::task::scheduler::drop_exclusive_user_space(proc.pml4_phys);
+                    Some(released)
+                }
+                Err(_) => None,
+            };
+            let after = crate::memory::pmm::free_frames();
+            (before, loaded.is_some(), loaded.unwrap_or(false), after)
+        });
+        assert_kernel!(loaded, "valid elf");
+        assert_kernel!(released, "valid elf: address space released");
+        assert_eq_kernel!(
+            after,
+            before,
+            "valid elf: load and drop leave PMM free_frames unchanged"
+        );
     }
     pub fn bad_magic() {
         let d = alloc::vec![0u8; 64];
@@ -1436,12 +1578,23 @@ mod elf_prop_tests {
     /// The rollback guard itself, with real frames: mapping three pages and then
     /// dropping the guard must return every frame to the PMM **and** leave no live
     pub fn mapped_frames_guard_rolls_back() {
+        crate::arch::cpu::without_interrupts(|| {
+            let before = crate::memory::pmm::free_frames();
+            super::with_scratch_user_space(mapped_frames_guard_rolls_back_inner);
+            assert_eq_kernel!(
+                crate::memory::pmm::free_frames(),
+                before,
+                "guard test: scratch teardown returns data and page tables"
+            );
+        });
+    }
+
+    fn mapped_frames_guard_rolls_back_inner() {
         use crate::vfs::elf::MappedFrames;
         use x86_64::structures::paging::PageTableFlags;
         // A user address well away from the loader's own fixtures.
         const BASE: u64 = 0x0000_6000_0000_0000;
 
-        let before = crate::memory::pmm::free_frames();
         let mut guard = MappedFrames::new();
         for i in 0..3u64 {
             let frame = match crate::memory::pmm::alloc_frame() {
@@ -1467,16 +1620,17 @@ mod elf_prop_tests {
             crate::memory::vmm::virt_to_phys(BASE).is_some(),
             "guard test: the page is mapped before the rollback"
         );
+        let mapped_free = crate::memory::pmm::free_frames();
         drop(guard);
         assert_kernel!(
             crate::memory::vmm::virt_to_phys(BASE).is_none(),
             "guard test: rollback unmaps the page"
         );
-        // `vmm::map` also allocated the PDPT/PD/PT chain for this fresh range (3
-        let consumed = before.saturating_sub(crate::memory::pmm::free_frames());
-        assert_kernel!(
-            consumed <= 3,
-            "guard test: rollback returns every data frame it mapped (only page tables remain)"
+        // Guard владеет тремя data-кадрами; приватные PT/PD/PDPT — helper.
+        assert_eq_kernel!(
+            crate::memory::pmm::free_frames(),
+            mapped_free + 3,
+            "guard test: rollback returns exactly the three mapped data frames"
         );
     }
 }
@@ -1894,15 +2048,22 @@ mod procfs_tests {
             "procfs: /proc/version is one line"
         );
 
-        // Only implemented drivers: proc, ramfs, ext2 — the VFS modules.
+        // The storage stage adds the three read-only foreign filesystems.
         let filesystems = read_path("/proc/filesystems");
         let filesystems_text = core::str::from_utf8(&filesystems).unwrap_or("");
         assert_eq_kernel!(
             filesystems_text.lines().count(),
-            3,
-            "procfs: /proc/filesystems lists the three implemented drivers"
+            6,
+            "procfs: /proc/filesystems lists all six implemented drivers"
         );
-        for row in ["nodev\tproc\n", "nodev\tramfs\n", "\text2\n"] {
+        for row in [
+            "nodev\tproc\n",
+            "nodev\tramfs\n",
+            "\text2\n",
+            "\tvfat\n",
+            "\tiso9660\n",
+            "\texfat\n",
+        ] {
             assert_kernel!(
                 filesystems_text.contains(row),
                 "procfs: /proc/filesystems has the documented row"
@@ -2155,8 +2316,8 @@ mod procfs_tests {
                     "procfs: /proc/mounts lists the ext2 mount"
                 );
                 assert_kernel!(
-                    text.contains("/proc /proc proc rw 0 0"),
-                    "procfs: /proc/mounts lists procfs"
+                    text.contains("/proc /proc proc ro 0 0"),
+                    "procfs: /proc/mounts lists procfs as read-only"
                 );
                 assert_kernel!(
                     text.contains("/ / rootfs rw 0 0"),
@@ -2214,6 +2375,7 @@ mod procfs_tests {
         let file_fd = compat::with_pid_compat(FAKE, |cs| {
             let fd = cs
                 .fds
+                .lock()
                 .alloc_with_flags(
                     OpenObject::File {
                         node: Arc::clone(&meminfo),
@@ -2223,7 +2385,7 @@ mod procfs_tests {
                     O_RDONLY,
                 )
                 .ok()?;
-            cs.fds.set_cloexec(fd, true);
+            cs.fds.lock().set_cloexec(fd, true);
             Some(fd)
         })
         .flatten()
@@ -2282,6 +2444,7 @@ mod procfs_tests {
         // `f_flags`; fdinfo must show only the flags the descriptor keeps.
         let created_fd = compat::with_pid_compat(FAKE, |cs| {
             cs.fds
+                .lock()
                 .alloc_with_flags(
                     OpenObject::File {
                         node: Arc::clone(&meminfo),
@@ -2300,7 +2463,7 @@ mod procfs_tests {
             "flags:\t00",
             "procfs fdinfo: O_CREAT/O_TRUNC are cleared from f_flags"
         );
-        compat::with_pid_compat(FAKE, |cs| cs.fds.close(created_fd));
+        compat::with_pid_compat(FAKE, |cs| cs.fds.lock().close(created_fd));
 
         // Stdio has no VFS mount/inode; 0 is the documented sentinel, never a
         let stdio = text_of(&alloc::format!("/proc/{FAKE}/fdinfo/0"));
@@ -2316,7 +2479,7 @@ mod procfs_tests {
         );
 
         // ── dynamic lookup: closed fd and dead pid are ENOENT ───────────────
-        compat::with_pid_compat(FAKE, |cs| cs.fds.close(file_fd));
+        compat::with_pid_compat(FAKE, |cs| cs.fds.lock().close(file_fd));
         assert_kernel!(
             matches!(vfs::lookup_path(&file_path), Err(VfsError::NotFound)),
             "procfs fdinfo: a closed fd is ENOENT"
@@ -2454,6 +2617,7 @@ mod procfs_tests {
                 prot: crate::arch::x86_64::linux::mem::PROT_READ,
                 anon: false,
                 backing: Some(MmapBacking {
+                    shared: None,
                     path: String::from("/mnt/lxselftest.data"),
                     ino: MMAP_INO,
                     file_offset: MMAP_OFF,
@@ -3405,6 +3569,321 @@ pub mod mock_block {
     }
 }
 
+// ─── Read-only FAT32 guest regression ───────────────────────────────────────
+mod storage_ro_tests {
+    use crate::drivers::BlockDevice;
+    use crate::sync::spinlock::Spinlock;
+    use crate::vfs::VfsError;
+    use alloc::collections::BTreeMap;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    const SECTOR_SIZE: usize = 512;
+    const TOTAL_SECTORS: u64 = 70_000;
+    const RESERVED_SECTORS: u16 = 32;
+    const FAT_SECTORS: u32 = 600;
+    const FAT_COPIES: u8 = 2;
+    const DATA_START: u64 = RESERVED_SECTORS as u64 + FAT_SECTORS as u64 * FAT_COPIES as u64;
+    const FILE_SIZE: usize = 700;
+
+    /// Only populated sectors consume memory; the FAT32-sized device itself is sparse.
+    struct SparseBlockDevice {
+        sectors: Spinlock<BTreeMap<u64, [u8; SECTOR_SIZE]>>,
+        write_attempts: AtomicU32,
+    }
+
+    impl SparseBlockDevice {
+        fn fat32(bytes_per_sector: u16) -> Arc<Self> {
+            let mut sectors = BTreeMap::new();
+
+            let mut boot = [0u8; SECTOR_SIZE];
+            boot[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+            boot[3..11].copy_from_slice(b"PAGHRO  ");
+            put_u16(&mut boot, 11, bytes_per_sector);
+            boot[13] = 1; // one sector per cluster
+            put_u16(&mut boot, 14, RESERVED_SECTORS);
+            boot[16] = FAT_COPIES;
+            put_u16(&mut boot, 17, 0); // FAT32 has no fixed root-entry table
+            put_u16(&mut boot, 19, 0); // use the 32-bit total-sector field
+            boot[21] = 0xF8;
+            put_u16(&mut boot, 22, 0); // use the 32-bit FAT-size field
+            put_u16(&mut boot, 24, 63);
+            put_u16(&mut boot, 26, 255);
+            put_u32(&mut boot, 32, TOTAL_SECTORS as u32);
+            put_u32(&mut boot, 36, FAT_SECTORS);
+            put_u32(&mut boot, 44, 2); // root directory cluster
+            put_u16(&mut boot, 48, 1); // FSInfo sector
+            put_u16(&mut boot, 50, 6); // backup boot sector
+            boot[64] = 0x80;
+            boot[66] = 0x29;
+            boot[71..82].copy_from_slice(b"PAGH TEST  ");
+            boot[82..90].copy_from_slice(b"FAT32   ");
+            boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+            sectors.insert(0, boot);
+            sectors.insert(6, boot);
+
+            let mut fsinfo = [0u8; SECTOR_SIZE];
+            put_u32(&mut fsinfo, 0, 0x4161_5252);
+            put_u32(&mut fsinfo, 484, 0x6141_7272);
+            put_u32(&mut fsinfo, 508, 0xAA55_0000);
+            sectors.insert(1, fsinfo);
+            sectors.insert(7, fsinfo);
+
+            let mut fat = [0u8; SECTOR_SIZE];
+            put_u32(&mut fat, 0, 0x0FFF_FFF8);
+            put_u32(&mut fat, 4, 0x0FFF_FFFF);
+            put_u32(&mut fat, 8, 0x0FFF_FFFF); // root cluster 2 ends
+            put_u32(&mut fat, 12, 5); // file cluster 3 continues at cluster 5
+            put_u32(&mut fat, 20, 0x0FFF_FFFF); // file cluster 5 ends
+            sectors.insert(RESERVED_SECTORS as u64, fat);
+            sectors.insert(RESERVED_SECTORS as u64 + FAT_SECTORS as u64, fat);
+
+            let mut root = [0u8; SECTOR_SIZE];
+            root[0..11].copy_from_slice(b"FRAG    TXT");
+            root[11] = 0x20; // regular file
+            put_u16(&mut root, 20, 0); // high cluster word
+            put_u16(&mut root, 26, 3); // first cluster
+            put_u32(&mut root, 28, FILE_SIZE as u32);
+            sectors.insert(DATA_START, root);
+
+            let mut first = [0u8; SECTOR_SIZE];
+            first.fill(b'A');
+            sectors.insert(DATA_START + 1, first); // cluster 3
+
+            let mut second = [0u8; SECTOR_SIZE];
+            second[..FILE_SIZE - SECTOR_SIZE].fill(b'B');
+            sectors.insert(DATA_START + 3, second); // cluster 5; cluster 4 is a gap
+
+            Arc::new(Self {
+                sectors: Spinlock::new(sectors),
+                write_attempts: AtomicU32::new(0),
+            })
+        }
+
+        fn write_attempts(&self) -> u32 {
+            self.write_attempts.load(Ordering::Relaxed)
+        }
+    }
+
+    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    impl BlockDevice for SparseBlockDevice {
+        fn name(&self) -> &str {
+            "sparse-fat32-ro"
+        }
+
+        fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()> {
+            if buf.is_empty() || buf.len() % SECTOR_SIZE != 0 {
+                return Err(());
+            }
+            let count = (buf.len() / SECTOR_SIZE) as u64;
+            if block
+                .checked_add(count)
+                .filter(|end| *end <= TOTAL_SECTORS)
+                .is_none()
+            {
+                return Err(());
+            }
+
+            let sectors = self.sectors.lock();
+            for (index, output) in buf.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+                match sectors.get(&(block + index as u64)) {
+                    Some(sector) => output.copy_from_slice(sector),
+                    None => output.fill(0),
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn write_block(&self, _block: u64, _buf: &[u8]) -> Result<usize, ()> {
+            self.write_attempts.fetch_add(1, Ordering::Relaxed);
+            Err(())
+        }
+
+        fn sector_count(&self) -> u64 {
+            TOTAL_SECTORS
+        }
+    }
+
+    pub fn fat32_fragmented_short_name_is_read_only() {
+        let device = SparseBlockDevice::fat32(512);
+        let block_device: Arc<dyn BlockDevice> = device.clone();
+        assert_kernel!(
+            crate::fs::fat32::probe(&*block_device),
+            "FAT32 probe recognizes the sparse test volume"
+        );
+
+        let root = match crate::fs::fat32::mount(block_device) {
+            Ok(root) => Some(root),
+            Err(_) => {
+                assert_kernel!(false, "FAT32 mount accepts valid sparse geometry");
+                None
+            }
+        };
+
+        if let Some(root) = root {
+            assert_kernel!(root.is_read_only(), "FAT32 root reports read-only");
+            assert_eq_kernel!(
+                root.fs_magic(),
+                Some(0x4D44),
+                "FAT32 root reports the MSDOS filesystem magic"
+            );
+            assert_kernel!(
+                root.readdir()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .any(|entry| entry.name().eq_ignore_ascii_case("FRAG.TXT"))
+                    })
+                    .unwrap_or(false),
+                "FAT32 readdir exposes the short-name file"
+            );
+
+            let file = match root.lookup("FRAG.TXT") {
+                Ok(file) => Some(file),
+                Err(_) => {
+                    assert_kernel!(false, "FAT32 lookup finds the 8.3 short name");
+                    None
+                }
+            };
+
+            if let Some(file) = file {
+                assert_kernel!(!file.is_directory(), "short-name entry is a regular file");
+                assert_kernel!(file.is_read_only(), "FAT32 file reports read-only");
+                assert_eq_kernel!(
+                    file.fs_magic(),
+                    Some(0x4D44),
+                    "FAT32 file preserves filesystem magic"
+                );
+                assert_eq_kernel!(file.size(), FILE_SIZE as u64, "FAT32 file size is visible");
+
+                let mut contents = [0u8; FILE_SIZE];
+                let bytes_read = file.read(0, &mut contents);
+                assert_eq_kernel!(bytes_read, Ok(FILE_SIZE), "FAT32 reads the whole file");
+                assert_kernel!(
+                    contents[..SECTOR_SIZE].iter().all(|byte| *byte == b'A'),
+                    "first file cluster has the expected bytes"
+                );
+                assert_kernel!(
+                    contents[SECTOR_SIZE..].iter().all(|byte| *byte == b'B'),
+                    "read follows the fragmented FAT chain to cluster 5"
+                );
+
+                let mut crossing = [0u8; 200];
+                let crossing_read = file.read(500, &mut crossing);
+                assert_eq_kernel!(
+                    crossing_read,
+                    Ok(crossing.len()),
+                    "FAT32 read crosses the fragmented cluster boundary"
+                );
+                assert_kernel!(
+                    crossing[..12].iter().all(|byte| *byte == b'A')
+                        && crossing[12..].iter().all(|byte| *byte == b'B'),
+                    "cross-boundary read joins cluster 3 to non-adjacent cluster 5"
+                );
+                assert_eq_kernel!(
+                    file.read(FILE_SIZE as u64, &mut crossing),
+                    Ok(0),
+                    "FAT32 read at EOF returns zero bytes"
+                );
+
+                assert_eq_kernel!(
+                    file.write(0, b"X"),
+                    Err(VfsError::ReadOnly),
+                    "FAT32 file write returns ReadOnly"
+                );
+                assert_eq_kernel!(
+                    file.truncate(0),
+                    Err(VfsError::ReadOnly),
+                    "FAT32 file truncate returns ReadOnly"
+                );
+                assert_eq_kernel!(
+                    file.set_mode(0o600),
+                    Err(VfsError::ReadOnly),
+                    "FAT32 chmod returns ReadOnly"
+                );
+                assert_eq_kernel!(
+                    file.set_owner(1, 1),
+                    Err(VfsError::ReadOnly),
+                    "FAT32 chown returns ReadOnly"
+                );
+                assert_kernel!(
+                    matches!(root.link("LINK.TXT", &file), Err(VfsError::ReadOnly)),
+                    "FAT32 hardlink returns ReadOnly"
+                );
+            }
+
+            assert_kernel!(
+                matches!(root.create_file("NEW.TXT"), Err(VfsError::ReadOnly)),
+                "FAT32 file creation returns ReadOnly"
+            );
+            assert_kernel!(
+                matches!(root.create_dir("NEW"), Err(VfsError::ReadOnly)),
+                "FAT32 directory creation returns ReadOnly"
+            );
+            assert_kernel!(
+                matches!(
+                    root.create_symlink("LINK", b"FRAG.TXT"),
+                    Err(VfsError::ReadOnly)
+                ),
+                "FAT32 symlink creation returns ReadOnly"
+            );
+            assert_eq_kernel!(
+                root.remove("FRAG.TXT"),
+                Err(VfsError::ReadOnly),
+                "FAT32 directory removal returns ReadOnly"
+            );
+        }
+
+        assert_eq_kernel!(
+            device.write_attempts(),
+            0,
+            "FAT32 mount, reads and rejected mutations make no block write attempts"
+        );
+    }
+
+    pub fn boot_choice_marker_refuses_fat32_without_writing() {
+        let device = SparseBlockDevice::fat32(512);
+        let block_device: Arc<dyn BlockDevice> = device.clone();
+        assert_kernel!(
+            !crate::boot_menu::record_choice(
+                &*block_device,
+                crate::fs::mount_choice::Action::Mount,
+            ),
+            "boot choice marker rejects a FAT32 volume"
+        );
+        assert_eq_kernel!(
+            device.write_attempts(),
+            0,
+            "rejected FAT32 boot choice makes no block write attempts"
+        );
+    }
+
+    pub fn malformed_fat32_geometry_is_rejected_without_writes() {
+        let device = SparseBlockDevice::fat32(0);
+        let block_device: Arc<dyn BlockDevice> = device.clone();
+        assert_kernel!(
+            !crate::fs::fat32::probe(&*block_device),
+            "FAT32 probe rejects a zero bytes-per-sector field"
+        );
+        assert_kernel!(
+            crate::fs::fat32::mount(block_device).is_err(),
+            "FAT32 mount rejects a zero bytes-per-sector field"
+        );
+        assert_eq_kernel!(
+            device.write_attempts(),
+            0,
+            "malformed FAT32 geometry is rejected without block writes"
+        );
+    }
+}
+
 // ─── property-процедуры ext2 + WAL journal ──────────────────────────────────
 mod fs_prop_tests {
     use super::mock_block::{MockBlockDevice, Op};
@@ -3739,6 +4218,76 @@ mod fs_prop_tests {
         // Round-trip through the VFS node API too.
         let root = fs.root_node();
         let node = root.lookup("hello.txt").expect("vfs lookup");
+        // MAP_SHARED: независимые lookup одного inode возвращают один кадр.
+        // Запись через отображение видна read, запись VFS видна отображению.
+        if let (Ok(left), Ok(right)) = (
+            node.pin_file_page(0),
+            root.lookup("hello.txt").and_then(|n| n.pin_file_page(0)),
+        ) {
+            assert_eq_kernel!(left.0, right.0, "P18: shared ext2 aliases");
+            let p = crate::memory::vmm::phys_to_virt(left.0) as *mut u8;
+            // SAFETY: обе ссылки держат выделенный кадр, тест владеет mock-ФС.
+            unsafe {
+                core::ptr::write_volatile(p, b'H');
+            }
+            let mut first = [0u8];
+            assert_kernel!(
+                node.read(0, &mut first) == Ok(1) && first[0] == b'H',
+                "P18: shared to read"
+            );
+            assert_kernel!(node.sync_file().is_ok(), "P18: shared writeback");
+            let mut stored = [0u8];
+            assert_kernel!(
+                Ext2Fs::mount_fs(dev.clone()).and_then(|m| m.read_file(ino, 0, &mut stored))
+                    == Ok(1)
+                    && stored == [b'H'],
+                "P18: shared remount"
+            );
+            assert_kernel!(
+                node.write(0, &content[..1]) == Ok(1),
+                "P18: write to shared"
+            );
+            // SAFETY: ссылка right ещё жива, чтение из начала кадра.
+            assert_eq_kernel!(
+                unsafe { core::ptr::read_volatile(p) },
+                content[0],
+                "P18: write to shared visible"
+            );
+        } else {
+            assert_kernel!(false, "P18: cannot pin shared file");
+        }
+        assert_kernel!(node.sync_file().is_ok(), "P18: unpinned writeback");
+
+        if let Some(key) = root.watch_key() {
+            let queue = crate::vfs::notify::Instance::new();
+            assert_kernel!(
+                queue.add(key, root.clone(), 0x302).is_ok(),
+                "P18: add directory watch"
+            );
+            if let Ok(file) = root.create_file("notify") {
+                let _ = file.write(0, b"x");
+                let _ = root.remove("notify");
+                assert_kernel!(
+                    queue.take(16).is_some_and(|v| v.is_empty()) && queue.ready(),
+                    "P18: short read keeps event"
+                );
+                let events = queue.take(256).unwrap_or_default();
+                assert_kernel!(
+                    events.len() == 96
+                        && events[4] == 0
+                        && events[5] == 1
+                        && events[36] == 2
+                        && events[69] == 2
+                        && &events[16..23] == b"notify\0"
+                        && !queue.ready(),
+                    "P18: inotify create/modify/delete"
+                );
+            } else {
+                assert_kernel!(false, "P18: create watched file");
+            }
+        } else {
+            assert_kernel!(false, "P18: missing directory watch identity");
+        }
         let mut vbuf = vec![0u8; content.len()];
         let vn = node.read(0, &mut vbuf).expect("vfs read");
         assert_kernel!(
@@ -5347,7 +5896,10 @@ mod linux_tty_tests {
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
-        vmm::map(frame, SCRATCH_VA, flags).ok()?;
+        if vmm::map(frame, SCRATCH_VA, flags).is_err() {
+            pmm::free_frame(frame);
+            return None;
+        }
         Some(frame)
     }
 
@@ -5384,6 +5936,10 @@ mod linux_tty_tests {
     }
 
     pub fn foreground_group_and_access_control() {
+        super::with_scratch_user_space(foreground_group_and_access_control_inner);
+    }
+
+    fn foreground_group_and_access_control_inner() {
         // ── Save the live terminal state ────────────────────────────────────
         let saved_fg = ktty::foreground_pgid();
         let saved_tostop = ktty::tostop();
@@ -5588,6 +6144,10 @@ mod linux_tty_tests {
 
     /// Per-session tty: у boot-консоли (0) и окна (1) РАЗНЫЕ foreground-группы,
     pub fn per_session_terminals_and_winsize() {
+        super::with_scratch_user_space(per_session_terminals_and_winsize_inner);
+    }
+
+    fn per_session_terminals_and_winsize_inner() {
         use crate::arch::x86_64::linux::signal_frame::SIGWINCH;
         use crate::arch::x86_64::linux::tty::{decode_winsize, encode_winsize, Winsize};
 
@@ -5820,7 +6380,10 @@ mod netdata_tests {
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
-        vmm::map(frame, SCRATCH_VA, flags).ok()?;
+        if vmm::map(frame, SCRATCH_VA, flags).is_err() {
+            pmm::free_frame(frame);
+            return None;
+        }
         Some(frame)
     }
 
@@ -5887,8 +6450,15 @@ mod netdata_tests {
     }
 
     pub fn if_ioctl_reports_live_interface() {
-        // `None` — страница уже отображена прошлым проходом (selftest 2) либо
+        super::with_scratch_user_space(if_ioctl_reports_live_interface_inner);
+    }
+
+    fn if_ioctl_reports_live_interface_inner() {
         let frame = map_scratch();
+        if frame.is_none() {
+            assert_kernel!(false, "netdata: scratch page allocation failed");
+            return;
+        }
 
         // Чужие запросы не обслуживаются этим слоем: прежний ENOTTY.
         assert_eq_kernel!(
@@ -6191,12 +6761,22 @@ mod linux_stop_tests {
         }
     }
 
-    /// Bounded helper: wait a few ticks, note whether the target is parked, then
+    /// Wait for the actual stop state, then resume. A fixed delay races with
+    /// preemption during the delivery path's logging on a busy/TCG guest.
+    /// On timeout still send SIGCONT so a failing test cannot strand the caller.
     fn resumer_entry() {
-        scheduler::sleep_ticks(5);
         let target = RESUMER_TARGET.load(Ordering::Relaxed);
-        if scheduler::is_stopped(target) {
-            RESUMER_SAW_PARKED.store(true, Ordering::Relaxed);
+        let deadline =
+            scheduler::ticks().saturating_add(crate::arch::x86_64::apic::ms_to_ticks(2000));
+        loop {
+            if scheduler::is_stopped(target) {
+                RESUMER_SAW_PARKED.store(true, Ordering::Relaxed);
+                break;
+            }
+            if scheduler::ticks() >= deadline {
+                break;
+            }
+            scheduler::sleep_ticks(1);
         }
         let _ = signal::send_signal(target, SIGCONT);
     }
@@ -6230,7 +6810,10 @@ mod linux_stop_tests {
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
-        vmm::map(frame, STATUS_VA, flags).ok()?;
+        if vmm::map(frame, STATUS_VA, flags).is_err() {
+            pmm::free_frame(frame);
+            return None;
+        }
         Some(frame)
     }
 
@@ -6244,6 +6827,10 @@ mod linux_stop_tests {
     /// Run `wait4(pid, &status, options, 0)` against the scratch page and return
     fn wait_status(pid: u64, options: u64) -> Option<u32> {
         let frame = map_status_page();
+        if frame.is_none() && vmm::virt_to_phys(STATUS_VA).is_none() {
+            assert_kernel!(false, "stop-test: scratch status page allocation failed");
+            return None;
+        }
         let r = sys_wait4(pid, STATUS_VA, options, 0);
         // SAFETY: the page is mapped, writable, user-accessible and zeroed; the
         // syscall wrote at most 4 bytes into it.
@@ -6264,6 +6851,10 @@ mod linux_stop_tests {
     }
 
     pub fn stop_continue_and_kill() {
+        super::with_scratch_user_space(stop_continue_and_kill_inner);
+    }
+
+    fn stop_continue_and_kill_inner() {
         let me = scheduler::current_pid();
 
         // ── A. Scheduler-level stop/continue on a CPU-bound task ────────────
@@ -6599,7 +7190,10 @@ mod linux_tick_tests {
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
-        vmm::map(frame, TICK_STACK_VA, flags).ok()?;
+        if vmm::map(frame, TICK_STACK_VA, flags).is_err() {
+            pmm::free_frame(frame);
+            return None;
+        }
         Some(frame)
     }
 
@@ -6663,8 +7257,16 @@ mod linux_tick_tests {
     }
 
     pub fn tick_delivery_plan() {
+        super::with_scratch_user_space(tick_delivery_plan_inner);
+    }
+
+    fn tick_delivery_plan_inner() {
         let me = scheduler::current_pid();
         let page = map_stack_page();
+        if page.is_none() {
+            assert_kernel!(false, "tick-test: scratch stack allocation failed");
+            return;
+        }
         install_self_state();
 
         // Guard the whole routine: everything queued below must be non-fatal, or
@@ -7340,6 +7942,144 @@ mod security_tests {
         compat::remove_compat(CHILD);
         compat::remove_compat(THREAD);
         compat::remove_compat(me);
+        if let Some(previous) = saved {
+            compat::install_compat(me, previous);
+        }
+    }
+
+    /// CLONE_FILES делит open/close/FD_CLOEXEC и время жизни одной таблицы.
+    pub fn fd_table_inheritance() {
+        use crate::task::fd::OpenObject;
+        const SHARED: u64 = 0x7E00_00E1;
+        const PRIVATE: u64 = 0x7E00_00E2;
+        const FORKED: u64 = 0x7E00_00E3;
+        const PML4: u64 = 0x7F00_5000;
+        let me = scheduler::current_pid();
+        let saved = compat::remove_compat(me);
+        let mut state = CompatState::new(
+            FdTable::with_standard_streams(),
+            Arc::new(crate::sync::spinlock::Spinlock::new(
+                crate::arch::x86_64::linux::mem::VmRegionSet::new(0, 0),
+            )),
+            me,
+        );
+        state.pml4 = PML4;
+        compat::install_compat(me, state);
+        let mut frame = crate::arch::x86_64::linux::regs::SavedRegs {
+            rax: crate::arch::x86_64::linux::abi::nr::VFORK,
+            ..Default::default()
+        };
+        assert_eq_kernel!(
+            crate::arch::x86_64::linux::linux_dispatch(&mut frame, 0),
+            crate::arch::x86_64::linux::errno::encode_errno(
+                crate::arch::x86_64::linux::errno::Errno::ENOSYS
+            ),
+            "vfork: direct dispatch without a user RSP slot is refused"
+        );
+        frame.rax = crate::arch::x86_64::linux::abi::nr::FORK;
+        assert_eq_kernel!(
+            crate::arch::x86_64::linux::linux_dispatch(&mut frame, 0),
+            crate::arch::x86_64::linux::errno::encode_errno(
+                crate::arch::x86_64::linux::errno::Errno::ENOSYS
+            ),
+            "fork: direct dispatch without a user RSP slot is refused"
+        );
+        assert_kernel!(
+            compat::clone_current_compat_with_files(SHARED, None, 0, PML4, true),
+            "fds: clone shares table with CLONE_FILES"
+        );
+        assert_kernel!(
+            !compat::has_child(me, SHARED as i64),
+            "wait4: thread is not a child process"
+        );
+        assert_kernel!(
+            compat::clone_current_compat_with_files(PRIVATE, None, 0, PML4, false),
+            "fds: CLONE_VM alone copies fd table"
+        );
+        assert_kernel!(
+            compat::fork_current_compat(FORKED, 0, PML4 + 4096),
+            "fds: fork copies fd table"
+        );
+        let fd = compat::with_current_compat(|cs| cs.fds.lock().alloc(OpenObject::Console).ok())
+            .flatten();
+        assert_kernel!(fd.is_some(), "fds: parent opens after threads are created");
+        if let Some(fd) = fd {
+            assert_eq_kernel!(
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(true),
+                "fds: worker sees newly opened parent fd"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(PRIVATE, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(false),
+                "fds: private clone does not see later open"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(FORKED, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(false),
+                "fds: fork does not see later open"
+            );
+            compat::with_pid_compat(SHARED, |cs| cs.fds.lock().set_cloexec(fd, true));
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().is_cloexec(fd)),
+                Some(true),
+                "fds: FD_CLOEXEC shared with table"
+            );
+            let closed = compat::with_pid_compat(SHARED, |cs| cs.fds.lock().close(fd).is_ok());
+            assert_eq_kernel!(closed, Some(true), "fds: worker can close parent fd");
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().get(fd).is_none()),
+                Some(true),
+                "fds: close visible to parent"
+            );
+            let worker_fd =
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().alloc(OpenObject::Stdin).ok())
+                    .flatten();
+            assert_eq_kernel!(
+                worker_fd,
+                Some(fd),
+                "fds: shared table reuses one free slot"
+            );
+            use crate::arch::x86_64::linux::{io, io_sys};
+            assert_eq_kernel!(
+                io_sys::sys_close_range(
+                    fd as u64,
+                    fd as u64,
+                    (io::CLOSE_RANGE_UNSHARE | io::CLOSE_RANGE_CLOEXEC) as u64
+                ),
+                Ok(0),
+                "fds: unshare before CLOEXEC"
+            );
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().is_cloexec(fd)),
+                Some(true),
+                "fds: parent sees CLOEXEC"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().is_cloexec(fd)),
+                Some(false),
+                "fds: worker kept its old flags"
+            );
+            assert_eq_kernel!(
+                io_sys::sys_close_range(fd as u64, fd as u64, 0),
+                Ok(0),
+                "fds: close in private table"
+            );
+            assert_eq_kernel!(
+                compat::with_pid_compat(SHARED, |cs| cs.fds.lock().get(fd).is_some()),
+                Some(true),
+                "fds: worker kept its fd"
+            );
+            compat::remove_compat(SHARED);
+            assert_eq_kernel!(
+                compat::with_current_compat(|cs| cs.fds.lock().get(fd).is_some()),
+                Some(false),
+                "fds: worker exit leaves parent table unchanged"
+            );
+        }
+        for pid in [SHARED, PRIVATE, FORKED, me] {
+            compat::remove_compat(pid);
+        }
         if let Some(previous) = saved {
             compat::install_compat(me, previous);
         }
@@ -8038,18 +8778,8 @@ mod desktop_b_tests {
 
             // ── 4b. Регистровые команды в respawn'нутой сессии ─────────────
             // их вывод должен появиться в сетке ИМЕННО этой сессии.
-            let session_text = |needle: &str| -> bool {
-                crate::drivers::framebuffer::writer_for(1)
-                    .with(|w| w.text_snapshot())
-                    .map(|snap| {
-                        let mut text = alloc::string::String::new();
-                        for (ch, _, _) in snap.cells.iter() {
-                            text.push(*ch as char);
-                        }
-                        text.contains(needle)
-                    })
-                    .unwrap_or(false)
-            };
+            let session_text =
+                |needle: &str| super::terminal_session_tests::grid_text_for(1).contains(needle);
             for (line, needle) in [(&b"df\n"[..], "Filesystem"), (&b"ps\n"[..], "STAT COMMAND")] {
                 put(CMD, line);
                 assert_eq_kernel!(
@@ -9178,7 +9908,7 @@ mod desktop_b_tests {
                 "vtconsole: close deactivates publishing"
             );
 
-            // vtinput: команда уходит в shell как set-1-скан-коды.
+            // vtinput: команда уходит в shell как typed key/text events.
             put_cstr(0, b"/dev/vtinput");
             let ifd = match io_sys::sys_open(SCRATCH_VA, O_WRONLY, 0) {
                 Ok(fd) => fd,
@@ -9202,6 +9932,7 @@ mod desktop_b_tests {
                 "dedup: vtinput write from userspace marks the VT client"
             );
             while ps2_kbd::take_scancode().is_some() {}
+            while crate::drivers::vtinput::take_input_event_for(0).is_some() {}
             evdev::reset();
             // Производитель только кладёт байт в очередь `inputd`; доставку
             ps2_kbd::inject_scancode(0x1E); // физический `a` make (USB-путь)
@@ -9234,12 +9965,11 @@ mod desktop_b_tests {
                 "vtinput: write accepts the whole buffer"
             );
             assert_kernel!(
-                ps2_kbd::has_scancode(),
-                "vtinput: bytes were translated into the shell scancode ring"
+                crate::drivers::vtinput::has_input_for(0),
+                "vtinput: bytes were translated into the shell text/key queue"
             );
             assert_eq_kernel!(io_sys::sys_close(ifd), Ok(0), "vtinput: close");
-            // Сбросить только ESC-парсер; кольцо scancode'ов намеренно НЕ
-            // трогаем — shell должен выполнить команду после selftest.
+            // Сбросить только parser state; готовая команда остаётся для shell.
             crate::drivers::vtinput::reset();
         })
         .is_some();
@@ -9304,6 +10034,601 @@ mod desktop_b_tests {
     }
 
     /// Регрессия ОБЩЕГО пути `read(2)`/`write(2)`: буфер, ни одна страница
+    pub fn madvise_dontneed_zero_refault() {
+        let frames_before = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| {
+            let base = match mem_sys::sys_mmap(
+                0,
+                4 * 4096,
+                3,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ) {
+                Ok(base) => base,
+                Err(_) => {
+                    assert_kernel!(false, "madvise: mmap");
+                    return;
+                }
+            };
+            if mem_sys::populate_user_out(base, 3 * 4096).is_err() {
+                assert_kernel!(false, "madvise: populate source");
+                return;
+            }
+            // SAFETY: три writable страницы подпёрты populate_user_out выше.
+            unsafe {
+                core::ptr::write_bytes(base as *mut u8, 0xA5, 3 * 4096);
+            }
+            let child = vmm::new_user_pml4().ok();
+            let cloned = child
+                .is_some_and(|p| vmm::fork_user_space_cow(vmm::current_pml4_phys(), p).is_ok());
+            assert_kernel!(cloned, "madvise: create COW sibling");
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base + 1, 4096, 4),
+                Err(Errno::EINVAL),
+                "madvise: bad alignment"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base + 4096, 1, 4),
+                Ok(0),
+                "madvise: discard partial-page length"
+            );
+            assert_kernel!(
+                vmm::virt_to_phys(base + 4096).is_none(),
+                "madvise: discarded page no longer resident"
+            );
+            assert_kernel!(
+                vmm::virt_to_phys(base + 3 * 4096).is_none(),
+                "madvise: untouched lazy page stays lazy"
+            );
+            assert_eq_kernel!(
+                mem_sys::populate_user_in(base + 4096, 4096),
+                Ok(()),
+                "madvise: zero refault"
+            );
+            // SAFETY: все три страницы снова резидентны; чтение не меняет COW.
+            let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, 3 * 4096) };
+            assert_kernel!(
+                bytes[..4096].iter().all(|b| *b == 0xA5)
+                    && bytes[4096..8192].iter().all(|b| *b == 0)
+                    && bytes[8192..].iter().all(|b| *b == 0xA5),
+                "madvise: zero only the rounded discarded range"
+            );
+            if let Some(child) = child {
+                if cloned {
+                    if let Some(phys) = vmm::virt_to_phys_in(child, base + 4096) {
+                        // SAFETY: sibling retains its COW reference to this RAM frame.
+                        let old = unsafe { core::ptr::read(vmm::phys_to_virt(phys) as *const u8) };
+                        assert_eq_kernel!(old, 0xA5, "madvise: COW sibling keeps original bytes");
+                    } else {
+                        assert_kernel!(false, "madvise: sibling translation");
+                    }
+                }
+                vmm::drop_user_space(child);
+            }
+            assert_eq_kernel!(
+                mem_sys::sys_mprotect(base + 4096, 4096, PROT_READ as u64),
+                Ok(0),
+                "madvise: make page readonly"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base + 4096, 4096, 4),
+                Ok(0),
+                "madvise: readonly discard"
+            );
+            assert_eq_kernel!(
+                mem_sys::populate_user_in(base + 4096, 1),
+                Ok(()),
+                "madvise: readonly zero refault"
+            );
+            assert_eq_kernel!(
+                crate::arch::x86_64::linux::check_user_ptr_writable(base + 4096, 1),
+                Err(Errno::EFAULT),
+                "madvise: discard does not grant write permission"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base, 4 * 4096, 4),
+                Ok(0),
+                "madvise: discard mixed resident/lazy pages"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_madvise(base, 4 * 4096, 4),
+                Ok(0),
+                "madvise: repeated discard is idempotent"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_munmap(base, 4 * 4096),
+                Ok(0),
+                "madvise: munmap keeps its region contract"
+            );
+        });
+        restore_synth(me, saved);
+        assert_kernel!(ran.is_some(), "madvise: user address space created");
+        assert_eq_kernel!(pmm::free_frames(), frames_before, "madvise: no PMM leak");
+    }
+
+    /// Резолвер glibc передаёт в recvfrom до 64 КиБ ранее не тронутой
+    /// памяти. Проверяем и этот путь, и оптимизацию через FIONREAD.
+    pub fn lazy_udp_recvfrom() {
+        use crate::arch::x86_64::linux::{
+            abi::nr, errno::encode_errno, inet_sock, linux_dispatch, regs::SavedRegs,
+        };
+        use crate::net::{self, IpAddr, IpEndpoint, Ipv4Addr};
+        use crate::task::fd::OpenObject;
+        use core::sync::atomic::Ordering;
+
+        const LEN: u64 = 65536;
+        const FIONREAD: u64 = 0x541b;
+        if net::iface_name().is_none() {
+            crate::skip_kernel!("network", "recvfrom: no network stack");
+            return;
+        }
+        let frames = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| {
+            let Ok(fd) = inet_sock::sys_socket_in(2, 2) else {
+                assert_kernel!(false, "recvfrom: socket(AF_INET, SOCK_DGRAM)");
+                return;
+            };
+            let handle = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+                Some(OpenObject::InetUdp(sock)) => Some(sock.handle.load(Ordering::Relaxed)),
+                _ => None,
+            })
+            .flatten();
+            let Some(handle) = handle else {
+                assert_kernel!(false, "recvfrom: UDP fd installed");
+                return;
+            };
+            let Ok(base) = mem_sys::sys_mmap(
+                0,
+                LEN + 8192,
+                (PROT_READ | PROT_WRITE) as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ) else {
+                assert_kernel!(false, "recvfrom: lazy mmap");
+                return;
+            };
+            // Пересечь 17 страниц, sockaddr разместить отдельно в ленивом хвосте.
+            let buf = base + 0xee0;
+            let addr = base + LEN + 4096;
+            let src = IpEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)), 53);
+            let recv = |dst, peer, len| {
+                let mut regs = SavedRegs {
+                    rax: nr::RECVFROM,
+                    rdi: fd,
+                    rsi: dst,
+                    rdx: LEN,
+                    r10: 0x40, // MSG_DONTWAIT: никогда не спим внутри selftest
+                    r8: peer,
+                    r9: len,
+                    ..SavedRegs::default()
+                };
+                linux_dispatch(&mut regs, 0)
+            };
+            put_u32(0x200, 16);
+            put_i32(0x300, fd as i32);
+            put(0x304, &1i16.to_ne_bytes()); // POLLIN
+            let poll = || io_sys::sys_poll(SCRATCH_VA + 0x300, 1, 0);
+            assert_eq_kernel!(poll(), Ok(0), "recvfrom: initially empty");
+            assert_kernel!(
+                net::selftest_udp_input(handle, src, &[0x5a; 61]),
+                "recvfrom: enqueue response"
+            );
+            assert_kernel!(
+                net::selftest_udp_input(handle, src, &[]),
+                "recvfrom: enqueue empty datagram"
+            );
+            assert_eq_kernel!(poll(), Ok(1), "recvfrom: POLLIN");
+            assert_eq_kernel!(
+                recv(0, 0, 0),
+                encode_errno(Errno::EFAULT),
+                "recvfrom: bad buffer"
+            );
+            for _ in 0..2 {
+                assert_eq_kernel!(
+                    io_sys::sys_ioctl(fd, FIONREAD, SCRATCH_VA + 0x204),
+                    Ok(0),
+                    "recvfrom: ioctl"
+                );
+                assert_eq_kernel!(
+                    get_u32(0x204),
+                    61,
+                    "recvfrom: FIONREAD preserves first packet"
+                );
+            }
+            assert_kernel!(
+                vmm::virt_to_phys(buf).is_none(),
+                "recvfrom: buffer starts lazy"
+            );
+            let n = recv(buf, addr, SCRATCH_VA + 0x200);
+            assert_eq_kernel!(n, 61, "recvfrom: demand-paged 64 KiB");
+            assert_eq_kernel!(get_u32(0x200), 16, "recvfrom: sockaddr_in length");
+            if n == 61 && vmm::virt_to_phys(buf).is_some() && vmm::virt_to_phys(addr).is_some() {
+                // SAFETY: успешная копия в две резидентные страницы свежего PML4;
+                // оба диапазона лежат целиком внутри своих страниц.
+                let payload = unsafe { core::slice::from_raw_parts(buf as *const u8, 61) };
+                let peer = unsafe { core::slice::from_raw_parts(addr as *const u8, 8) };
+                assert_eq_kernel!(payload, &[0x5a; 61], "recvfrom: payload");
+                assert_eq_kernel!(
+                    peer,
+                    &[2, 0, 0, 53, 10, 0, 2, 3],
+                    "recvfrom: family, port and address"
+                );
+            } else {
+                assert_kernel!(false, "recvfrom: both output pages backed");
+            }
+            assert_eq_kernel!(
+                io_sys::sys_ioctl(fd, FIONREAD, SCRATCH_VA + 0x204),
+                Ok(0),
+                "recvfrom: empty packet ioctl"
+            );
+            assert_eq_kernel!(get_u32(0x204), 0, "recvfrom: empty datagram length");
+            assert_eq_kernel!(poll(), Ok(1), "recvfrom: empty datagram still readable");
+            assert_eq_kernel!(
+                recv(buf, 0, u64::MAX),
+                0,
+                "recvfrom: NULL address ignores length"
+            );
+            assert_eq_kernel!(poll(), Ok(0), "recvfrom: queue drained");
+            assert_eq_kernel!(
+                recv(buf, 0, 0),
+                encode_errno(Errno::EAGAIN),
+                "recvfrom: DONTWAIT on empty queue"
+            );
+            assert_eq_kernel!(io_sys::sys_close(fd), Ok(0), "recvfrom: close");
+            // Вызов через диспетчер: прямой sys_socket_in не поймает ошибку
+            // выбора AF_UNIX для AF_INET6. На проводе ответ от IPv4-сервера.
+            let mut socket = SavedRegs {
+                rax: nr::SOCKET,
+                rdi: 10,          // AF_INET6
+                rsi: 2 | 0x80000, // SOCK_DGRAM | SOCK_CLOEXEC
+                rdx: 17,          // IPPROTO_UDP
+                ..SavedRegs::default()
+            };
+            let fd6 = linux_dispatch(&mut socket, 0);
+            let handle6 = compat::with_current_compat(|cs| match cs.fds.lock().get(fd6 as u32) {
+                Some(OpenObject::InetUdp(sock)) => Some(sock.handle.load(Ordering::Relaxed)),
+                _ => None,
+            })
+            .flatten();
+            if let Some(h) = handle6 {
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, &[1]),
+                    "recvfrom: dual-stack input"
+                );
+                put(0x400, &[0xaa; 28]);
+                put_u32(0x200, 28);
+                let mut rx = SavedRegs {
+                    rax: nr::RECVFROM,
+                    rdi: fd6,
+                    rsi: buf,
+                    rdx: 1,
+                    r10: 0x40,
+                    r8: SCRATCH_VA + 0x400,
+                    r9: SCRATCH_VA + 0x200,
+                    ..SavedRegs::default()
+                };
+                assert_eq_kernel!(linux_dispatch(&mut rx, 0), 1, "recvfrom: dual-stack reply");
+                assert_eq_kernel!(get_u32(0x200), 28, "recvfrom: sockaddr_in6 length");
+                let mut want = [0u8; 28];
+                want[..4].copy_from_slice(&[10, 0, 0, 53]);
+                want[18..24].copy_from_slice(&[0xff, 0xff, 10, 0, 2, 3]);
+                let got: [u8; 28] = core::array::from_fn(|i| get_u8(0x400 + i as u64));
+                assert_eq_kernel!(got, want, "recvfrom: IPv4-mapped DNS peer");
+
+                // musl принимает ответы резолвера через recvmsg и проверяет
+                // адрес nameserver. Короткий iovec должен выставить MSG_TRUNC,
+                // а следующий вызов уже не должен видеть хвост той же посылки.
+                let recvmsg = |flags| {
+                    let mut msg = SavedRegs {
+                        rax: nr::RECVMSG,
+                        rdi: fd6,
+                        rsi: SCRATCH_VA + 0x500,
+                        rdx: flags,
+                        ..SavedRegs::default()
+                    };
+                    linux_dispatch(&mut msg, 0)
+                };
+                put(0x400, &[0xaa; 28]);
+                put_iovec(0x600, SCRATCH_VA + 0x700, 1);
+                put_iovec(0x610, SCRATCH_VA + 0x710, 2);
+                put_msghdr(0x500, SCRATCH_VA + 0x600, 2, SCRATCH_VA + 0x800, 32);
+                put_u64(0x500, SCRATCH_VA + 0x400);
+                put_u32(0x508, 28);
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, b"abcd"),
+                    "recvmsg: UDP input"
+                );
+                assert_eq_kernel!(recvmsg(0x40), 3, "recvmsg: bytes copied");
+                assert_eq_kernel!(get_u8(0x700), b'a', "recvmsg: first iovec");
+                assert_eq_kernel!(
+                    [get_u8(0x710), get_u8(0x711)],
+                    *b"bc",
+                    "recvmsg: second iovec"
+                );
+                assert_eq_kernel!(get_u32(0x508), 28, "recvmsg: sockaddr_in6 length");
+                let got: [u8; 28] = core::array::from_fn(|i| get_u8(0x400 + i as u64));
+                assert_eq_kernel!(got, want, "recvmsg: IPv4-mapped DNS peer");
+                assert_eq_kernel!(get_u64(0x528), 0, "recvmsg: no ancillary data");
+                assert_eq_kernel!(get_u32(0x530), 0x20, "recvmsg: output MSG_TRUNC only");
+                assert_eq_kernel!(
+                    recvmsg(0x40),
+                    encode_errno(Errno::EAGAIN),
+                    "recvmsg: discarded tail"
+                );
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, b"xy"),
+                    "recvmsg: next packet"
+                );
+                assert_eq_kernel!(recvmsg(0x40), 2, "recvmsg: complete packet");
+                assert_eq_kernel!(get_u32(0x530), 0, "recvmsg: clears MSG_TRUNC");
+                put_msghdr(0x500, 0, 0, 0, 0);
+                assert_kernel!(
+                    net::selftest_udp_input(h, src, b"xyz"),
+                    "recvmsg: length probe"
+                );
+                assert_eq_kernel!(
+                    recvmsg(0x60),
+                    3,
+                    "recvmsg: input MSG_TRUNC returns full length"
+                );
+                assert_eq_kernel!(
+                    recvmsg(0x40),
+                    encode_errno(Errno::EAGAIN),
+                    "recvmsg: zero capacity consumed packet"
+                );
+            } else {
+                assert_kernel!(false, "socket: AF_INET6 dispatched to UDP");
+            }
+            if (fd6 as i64) >= 0 {
+                assert_eq_kernel!(
+                    io_sys::sys_close(fd6),
+                    Ok(0),
+                    "recvfrom: close dual-stack fd"
+                );
+            }
+            assert_eq_kernel!(
+                mem_sys::sys_munmap(base, LEN + 8192),
+                Ok(0),
+                "recvfrom: munmap"
+            );
+        });
+        restore_synth(me, saved);
+        assert_kernel!(ran.is_some(), "recvfrom: scratch user space");
+        assert_eq_kernel!(pmm::free_frames(), frames, "recvfrom: no PMM leak");
+    }
+
+    /// Жизненный цикл страниц `/tmp`: нулевая дыра, переход через границу,
+    /// обрезка внутри страницы, отказ роста и открытый после unlink файл.
+    pub fn ramfs_page_lifetime() {
+        use crate::vfs::{ramfs::RamDir, VfsError, VfsNode};
+
+        let dir = RamDir::new("private");
+        let Ok(file) = dir.create_file("data") else {
+            assert_kernel!(false, "ramfs: create file");
+            return;
+        };
+        let before = pmm::free_frames();
+        assert_eq_kernel!(file.write(4094, b"abcd"), Ok(4), "ramfs: page split");
+        assert_eq_kernel!(pmm::free_frames() + 2, before, "ramfs: two owned pages");
+        let mut bytes = [0xff; 6];
+        assert_eq_kernel!(file.read(4092, &mut bytes), Ok(6), "ramfs: read split");
+        assert_eq_kernel!(bytes, *b"\0\0abcd", "ramfs: zero-filled gap");
+        assert_eq_kernel!(file.truncate(4095), Ok(()), "ramfs: shrink");
+        assert_eq_kernel!(pmm::free_frames() + 1, before, "ramfs: released tail");
+        assert_eq_kernel!(file.truncate(4098), Ok(()), "ramfs: regrow");
+        assert_eq_kernel!(
+            file.truncate(u64::MAX),
+            Err(VfsError::NoSpace),
+            "ramfs: budget"
+        );
+        assert_eq_kernel!(
+            file.write(u64::MAX, b"x"),
+            Err(VfsError::InvalidArgument),
+            "ramfs: overflow"
+        );
+        assert_eq_kernel!(file.size(), 4098, "ramfs: failure keeps EOF");
+        assert_eq_kernel!(dir.remove("data"), Ok(()), "ramfs: unlink");
+        assert_eq_kernel!(
+            file.read(4092, &mut bytes),
+            Ok(6),
+            "ramfs: open after unlink"
+        );
+        assert_eq_kernel!(bytes, *b"\0\0a\0\0\0", "ramfs: truncated bytes stay zero");
+        drop(file);
+        assert_eq_kernel!(
+            pmm::free_frames(),
+            before,
+            "ramfs: final close releases frames"
+        );
+    }
+
+    /// glibc readdir даёт getdents64 свежий ленивый буфер на 32 КиБ.
+    /// Используем собственный снимок каталога, не трогая пользовательский `/tmp`.
+    pub fn lazy_getdents() {
+        use crate::task::fd::OpenObject;
+        use crate::vfs::{ramfs::RamDir, VfsNode};
+
+        let frames = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| {
+            let dir = Arc::new(RamDir::new("dir"));
+            let Ok(child) = dir.create_file("data") else {
+                assert_kernel!(false, "getdents: create child");
+                return;
+            };
+            let Some(Ok(fd)) = compat::with_current_compat(|cs| {
+                cs.fds.lock().alloc(OpenObject::Dir {
+                    node: dir,
+                    path: "/tmp".into(),
+                    children: alloc::vec![child],
+                    index: 0,
+                })
+            }) else {
+                assert_kernel!(false, "getdents: open directory");
+                return;
+            };
+            const LEN: u64 = 32768;
+            let Ok(base) = mem_sys::sys_mmap(
+                0,
+                LEN,
+                (PROT_READ | PROT_WRITE) as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ) else {
+                assert_kernel!(false, "getdents: lazy mmap");
+                return;
+            };
+            let read = |dst, n| io_sys::sys_getdents64(fd as u64, dst, n);
+            assert_eq_kernel!(
+                read(base, 23),
+                Err(Errno::EINVAL),
+                "getdents: no partial records"
+            );
+            assert_eq_kernel!(
+                mem_sys::sys_mprotect(base, 4096, PROT_READ as u64),
+                Ok(0),
+                "getdents: protect"
+            );
+            assert_eq_kernel!(read(base, LEN), Err(Errno::EFAULT), "getdents: readonly");
+            let buf = base + 8192 - 20;
+            assert_kernel!(
+                vmm::virt_to_phys(buf).is_none(),
+                "getdents: lazy destination"
+            );
+            let got = read(buf, LEN - (buf - base));
+            assert_eq_kernel!(got, Ok(24), "getdents: fault did not advance cursor");
+            if got == Ok(24) {
+                let name = io_sys::read_user_cstr(buf + 19);
+                assert_eq_kernel!(name.as_deref(), Ok("data"), "getdents: name across pages");
+            }
+            assert_kernel!(
+                vmm::virt_to_phys(base + 12288).is_none(),
+                "getdents: unused pages stay lazy"
+            );
+            assert_eq_kernel!(read(buf, 4096), Ok(0), "getdents: EOF");
+            assert_eq_kernel!(io_sys::sys_close(fd as u64), Ok(0), "getdents: close");
+            assert_eq_kernel!(mem_sys::sys_munmap(base, LEN), Ok(0), "getdents: munmap");
+        });
+        restore_synth(me, saved);
+        assert_kernel!(ran.is_some(), "getdents: user space");
+        assert_eq_kernel!(pmm::free_frames(), frames, "getdents: no PMM leak");
+    }
+
+    /// GNU tar открывает каталог назначения единожды. Последующие операции
+    /// относительны к нему; GNU chmod может оставить mode в r10 (не аргумент).
+    pub fn relative_file_syscalls() {
+        use crate::arch::x86_64::linux::{
+            abi::nr, errno::encode_errno, linux_dispatch, regs::SavedRegs,
+        };
+
+        let frames = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| {
+            const ROOT: u64 = SCRATCH_VA;
+            const SUB: u64 = ROOT + 128;
+            const FILE: u64 = ROOT + 256;
+            const TARGET: u64 = ROOT + 384;
+            const AT_REMOVEDIR: u64 = 0x200;
+            const AT_EMPTY_PATH: u64 = 0x1000;
+            put_cstr(0, b"/tmp/.pagh-selftest-at");
+            put_cstr(128, b"bin");
+            put_cstr(256, b"bin/tool");
+            put_cstr(384, b"/dev/null");
+            put_cstr(512, b"");
+            // Не трогаем прежнее содержимое, если это имя уже занято.
+            if io_sys::sys_mkdir(ROOT, 0o700).is_err() {
+                assert_kernel!(false, "at: create private directory");
+                return;
+            }
+            if let Ok(dirfd) = io_sys::sys_open(ROOT, O_RDONLY, 0) {
+                let call = |nr, arg, r10| {
+                    let mut regs = SavedRegs {
+                        rax: nr,
+                        rdi: dirfd,
+                        rsi: FILE,
+                        rdx: arg,
+                        r10,
+                        ..SavedRegs::default()
+                    };
+                    linux_dispatch(&mut regs, 0)
+                };
+                assert_eq_kernel!(io_sys::sys_mkdirat(dirfd, SUB, 0o700), Ok(0), "at: mkdirat");
+                if let Ok(fd) = io_sys::sys_openat(dirfd, FILE, O_RDWR | 0o100 | 0o200, 0o600) {
+                    assert_eq_kernel!(
+                        io_sys::sys_openat(fd, SUB, O_RDONLY, 0),
+                        Err(Errno::ENOTDIR),
+                        "at: file is not directory"
+                    );
+                    assert_eq_kernel!(
+                        io_sys::sys_newfstatat(fd, ROOT + 512, ROOT + 768, AT_EMPTY_PATH),
+                        Ok(0),
+                        "at: fstat empty path"
+                    );
+                    assert_eq_kernel!(
+                        call(nr::FACCESSAT, 1, 0o755),
+                        encode_errno(Errno::EACCES),
+                        "at: no execute bit"
+                    );
+                    assert_eq_kernel!(call(nr::FCHMODAT, 0o755, 0o755), 0, "at: chmod ignores r10");
+                    assert_eq_kernel!(
+                        call(nr::FACCESSAT, 1, u64::MAX),
+                        0,
+                        "at: access ignores r10"
+                    );
+                    assert_eq_kernel!(
+                        call(nr::FACCESSAT2, 1, u64::MAX),
+                        encode_errno(Errno::EINVAL),
+                        "at: access2 checks r10"
+                    );
+                    assert_eq_kernel!(
+                        io_sys::sys_renameat2(dirfd, FILE, u64::MAX, TARGET, 1),
+                        Err(Errno::EXDEV),
+                        "at: cross-mount rename"
+                    );
+                    assert_eq_kernel!(
+                        io_sys::sys_unlinkat(dirfd, SUB, AT_REMOVEDIR),
+                        Err(Errno::ENOTEMPTY),
+                        "at: nonempty directory"
+                    );
+                    assert_eq_kernel!(io_sys::sys_close(fd), Ok(0), "at: close file");
+                    assert_eq_kernel!(
+                        io_sys::sys_unlinkat(dirfd, FILE, 0),
+                        Ok(0),
+                        "at: unlink file"
+                    );
+                } else {
+                    assert_kernel!(false, "at: openat create");
+                }
+                assert_eq_kernel!(
+                    io_sys::sys_unlinkat(dirfd, SUB, AT_REMOVEDIR),
+                    Ok(0),
+                    "at: remove subdir"
+                );
+                assert_eq_kernel!(io_sys::sys_close(dirfd), Ok(0), "at: close directory");
+                assert_eq_kernel!(
+                    io_sys::sys_openat(dirfd, SUB, O_RDONLY, 0),
+                    Err(Errno::EBADF),
+                    "at: closed directory"
+                );
+            } else {
+                assert_kernel!(false, "at: open directory");
+            }
+            assert_eq_kernel!(
+                io_sys::sys_rmdir(ROOT),
+                Ok(0),
+                "at: remove private directory"
+            );
+        });
+        restore_synth(me, saved);
+        assert_kernel!(ran.is_some(), "at: user space");
+        assert_eq_kernel!(pmm::free_frames(), frames, "at: no PMM leak");
+    }
+
     pub fn lazy_anon_user_buffers() {
         let frames_before = pmm::free_frames();
         // 3 страницы данных через pipe: ёмкость 64 КиБ, запись не блокируется.
@@ -9716,7 +11041,7 @@ mod desktop_b_tests {
             // execve вычищает ровно close_cloexec-множество (task/process.rs).
             assert_kernel!(
                 compat::with_current_compat(|cs| {
-                    cs.fds.close_cloexec();
+                    cs.fds.lock().close_cloexec();
                 })
                 .is_some(),
                 "scm: simulates exec close-on-exec sweep"
@@ -10281,6 +11606,76 @@ mod desktop_b_tests {
         );
     }
 
+    /// Две независимые таблицы fd открывают один inode. Подмена текущей таблицы
+    /// позволяет проверить настоящий F_GETLK/F_SETLK без смены CR3 или сна.
+    pub fn record_locks() {
+        use crate::arch::x86_64::linux::record_lock::*;
+        let frames = pmm::free_frames();
+        let (me, saved) = install_synth();
+        let ran = with_user_space(|| -> Result<(), Errno> {
+            put_cstr(0x80, b"record-lock");
+            let fd = io_sys::sys_memfd_create(SCRATCH_VA + 0x80, 0)?;
+            let alias = io_sys::sys_dup(fd)?;
+            let flock = SCRATCH_VA + 1;
+            let ask = |kind: i16| {
+                put(1, &[0u8; FLOCK_SIZE]);
+                put(1, &kind.to_ne_bytes());
+                put_u64(9, 0x4000_0001);
+                put_u64(17, 1);
+            };
+            ask(F_WRLCK);
+            io_sys::sys_fcntl(fd, F_SETLK, flock)?;
+            io_sys::sys_fcntl(alias, F_GETLK, flock)?;
+            assert_eq_kernel!(get_i16(1), F_UNLCK, "fcntl: alias has the same lock owner");
+            let parent = compat::with_current_compat(|cs| {
+                let child = cs.fds.lock().clone();
+                core::mem::replace(&mut cs.fds, Arc::new(Spinlock::new(child)))
+            })
+            .ok_or(Errno::EBADF)?;
+            ask(F_RDLCK);
+            io_sys::sys_fcntl(fd, F_GETLK, flock)?;
+            assert_eq_kernel!(
+                get_i16(1),
+                F_WRLCK,
+                "fcntl: fork sees exclusive parent lock"
+            );
+            assert_eq_kernel!(get_u32(25), me as u32, "fcntl: F_GETLK reports owner pid");
+            assert_eq_kernel!(
+                get_u64(9),
+                0x4000_0001,
+                "fcntl: F_GETLK returns byte offset"
+            );
+            ask(F_RDLCK);
+            assert_eq_kernel!(
+                io_sys::sys_fcntl(fd, F_SETLK, flock),
+                Err(Errno::EAGAIN),
+                "fcntl: overlapping read conflicts"
+            );
+            parent.lock().close(alias as u32)?;
+            io_sys::sys_fcntl(fd, F_SETLKW, flock)?;
+            assert_eq_kernel!(
+                io_sys::sys_fcntl(fd, F_GETLK, 0),
+                Err(Errno::EFAULT),
+                "fcntl: reject null flock"
+            );
+            let child = compat::with_current_compat(|cs| core::mem::replace(&mut cs.fds, parent))
+                .ok_or(Errno::EBADF)?;
+            ask(F_WRLCK);
+            assert_eq_kernel!(
+                io_sys::sys_fcntl(fd, F_SETLK, flock),
+                Err(Errno::EAGAIN),
+                "fcntl: other reader prevents writer"
+            );
+            drop(child);
+            io_sys::sys_fcntl(fd, F_SETLK, flock)?;
+            io_sys::sys_close(fd)?;
+            Ok(())
+        });
+        restore_synth(me, saved);
+        assert_eq_kernel!(ran, Some(Ok(())), "fcntl: record lock round trip");
+        assert_eq_kernel!(frames, pmm::free_frames(), "fcntl: returned scratch frames");
+    }
+
     /// `shutdown(2)` (nr 48) на AF_UNIX: полузакрытие, EOF/EPIPE у обеих
     pub fn shutdown_half_close() {
         let frames_before = pmm::free_frames();
@@ -10484,7 +11879,7 @@ mod terminal_session_tests {
     use crate::vfs::VfsNode as _;
 
     /// Снять текстовую сетку конкретного писателя (не текущей задачи).
-    fn snapshot(writer: &framebuffer::FbWriter) -> Option<alloc::vec::Vec<(u8, u32, u32)>> {
+    fn snapshot(writer: &framebuffer::FbWriter) -> Option<alloc::vec::Vec<framebuffer::TextCell>> {
         writer.with(|w| w.text_snapshot()).map(|s| s.cells)
     }
 
@@ -10510,13 +11905,15 @@ mod terminal_session_tests {
     }
 
     /// То же для произвольной сессии (изоляция: у каждой свой экран).
-    fn grid_text_for(session: usize) -> alloc::string::String {
+    pub(super) fn grid_text_for(session: usize) -> alloc::string::String {
         let mut out = alloc::string::String::new();
         if let Some(snap) = framebuffer::writer_for(session).with(|w| w.text_snapshot()) {
             for row in 0..snap.rows {
                 for col in 0..snap.cols {
-                    let (ch, _, _) = snap.cells[row * snap.cols + col];
-                    out.push(ch as char);
+                    let (ch, _, _, _, flags) = snap.cells[row * snap.cols + col];
+                    if flags & crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT == 0 {
+                        out.push(char::from_u32(ch).unwrap_or('\u{FFFD}'));
+                    }
                 }
                 out.push('\n');
             }
@@ -10613,13 +12010,47 @@ mod terminal_session_tests {
             "surface holds XRGB red=0x12 green=0x34 blue=0x56"
         );
 
-        // Текст через `fb_print!` маршрутизируется в сессию: её сетка получает
-        crate::fb_print!("S");
-        let session_cells = snapshot(framebuffer::writer_for(1)).expect("session snapshot");
+        // Вторая клетка широкого глифа не должна превращаться в пробел при копировании.
+        crate::fb_print!("SЯ界Z");
+        let writer = framebuffer::writer_for(S);
         assert_eq_kernel!(
-            session_cells.first().map(|c| c.0),
-            Some(b'S'),
-            "fb_print! wrote into the session console"
+            writer.read_row(0, 0, 5),
+            "SЯ界Z",
+            "fb_print! preserves Unicode in session clipboard text"
+        );
+        assert_kernel!(
+            grid_text().starts_with("SЯ界Z"),
+            "session snapshot preserves Unicode without continuation padding"
+        );
+        assert_eq_kernel!(
+            writer
+                .cell_model(2, 0)
+                .map(|(ch, _, _, w, flags)| (ch, w, flags)),
+            Some(('界' as u32, 2, 0)),
+            "the CJK glyph occupies two columns"
+        );
+        assert_eq_kernel!(
+            writer.cell_model(3, 0).map(|cell| cell.4),
+            Some(crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT),
+            "the second column is a continuation"
+        );
+        let right_half = || super::selection_wash_tests::cell_pixels(2, 0, 1);
+        let original = right_half();
+        writer.paint_caret(3, 0, true, 0xFF_0000, framebuffer::CHAR_HEIGHT);
+        writer.paint_caret(3, 0, false, 0, 0);
+        assert_eq_kernel!(
+            right_half(),
+            original,
+            "hiding the caret restores the wide glyph"
+        );
+        let (_, rows) = writer.text_grid();
+        writer.set_cursor_cell(0, rows.saturating_sub(1));
+        crate::fb_print!("\n");
+        assert_kernel!(writer.scroll_view(1), "the Unicode row entered history");
+        assert_eq_kernel!(
+            right_half(),
+            original,
+            "scrollback uses both halves of the stored glyph"
         );
         assert_eq_kernel!(
             snapshot(framebuffer::writer_for(0)),
@@ -10691,10 +12122,14 @@ mod terminal_session_tests {
             wait_until(2000, || !session::live(S)),
             "last close reaps the session"
         );
+        assert_kernel!(
+            !framebuffer::writer_for(S).is_ready(),
+            "the old writer is gone before the session slot becomes reusable"
+        );
 
         // Повторный open поднимает сессию заново (контракт vtfb1).
         assert_kernel!(
-            session::note_open(S) != session::SessionOpen::Busy,
+            session::note_open(S) == session::SessionOpen::Started,
             "a repeated open respawns the session"
         );
         assert_kernel!(session::live(S), "session is live again after reopen");
@@ -10745,6 +12180,7 @@ mod terminal_session_tests {
             ("disk list", "DEVICE"),
             ("help", "Available commands"),
             ("echo win-cmd-ok", "win-cmd-ok"),
+            ("echo win-utf8-Ж", "win-utf8-Ж"),
         ];
         for (cmd, needle) in cases {
             let before = grid_occurrences(needle);
@@ -11365,7 +12801,7 @@ mod ipc_scheme_tests {
 
         match scheme::sys_scheme_create(0, 0, 0, 0) {
             Ok(fd) => {
-                let id = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
+                let id = compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
                     Some(OpenObject::Scheme(s)) => Some(s.id()),
                     _ => None,
                 })
@@ -11376,7 +12812,7 @@ mod ipc_scheme_tests {
                     scheme::lookup(id).is_some(),
                     "S5a: registry resolves the id"
                 );
-                let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
                 assert_kernel!(
                     scheme::lookup(id).is_none(),
                     "S5a: closing the last fd drops the scheme"
@@ -11391,7 +12827,7 @@ mod ipc_scheme_tests {
             "S5a: out pointer is validated"
         );
         assert_kernel!(
-            compat::with_current_compat(|cs| cs.fds.get(3).is_none()).unwrap_or(false),
+            compat::with_current_compat(|cs| cs.fds.lock().get(3).is_none()).unwrap_or(false),
             "S5a: a failed create rolls its fd back"
         );
 
@@ -11524,7 +12960,7 @@ mod ipc_call_tests {
         if ready {
             let scheme = scheme::create(me);
             let fd = match compat::with_current_compat(|cs| {
-                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+                cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
             }) {
                 Some(Ok(fd)) => fd,
                 _ => {
@@ -11740,6 +13176,7 @@ mod ipc_call_tests {
 /// S5c: блокирующий клиентский путь `submit_and_wait` с сервером-потоком.
 mod ipc_call_block_tests {
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use x86_64::structures::paging::PageTableFlags;
 
@@ -11757,6 +13194,8 @@ mod ipc_call_block_tests {
     const CQE_VA: u64 = 0x4000_4000;
 
     static SERVER_SCHEME: Spinlock<Option<Arc<Scheme>>> = Spinlock::new(None);
+    static SERVER_PML4: AtomicU64 = AtomicU64::new(0);
+    static SERVER_DONE: AtomicBool = AtomicBool::new(false);
 
     fn user_flags() -> PageTableFlags {
         PageTableFlags::PRESENT
@@ -11787,36 +13226,72 @@ mod ipc_call_block_tests {
         unsafe { core::ptr::read_volatile(va as *const u8) }
     }
 
-    /// Сервер: принять один вызов, записать payload и ответить.
+    /// Сервер: войти в собственный CompatState.pml4, принять один вызов,
+    /// записать payload, ответить и вернуть CR3 ядра до SERVER_DONE.
     fn server_entry() {
-        let scheme = match SERVER_SCHEME.lock().clone() {
-            Some(s) => s,
-            None => return,
-        };
-        loop {
-            let mut sqe = Sqe::default();
-            match scheme::recv(&scheme, &mut sqe) {
-                Ok(_) => {
-                    for i in 0..8u64 {
-                        // SAFETY: READ capture maps the client payload writable
-                        // at sqe.args[1] in this server's window.
-                        unsafe {
-                            core::ptr::write_volatile((sqe.args[1] + i) as *mut u8, 0xCC);
+        assert_eq_kernel!(
+            vmm::current_pml4_phys(),
+            vmm::kernel_pml4_phys(),
+            "S5c: server thread starts on the kernel PML4"
+        );
+        let server_pid = scheduler::current_pid();
+        let server_pml4 = compat::compat_pml4(server_pid).unwrap_or(0);
+        assert_kernel!(server_pml4 != 0, "S5c: server sees its published PML4");
+        assert_eq_kernel!(
+            SERVER_PML4.load(Ordering::Acquire),
+            server_pml4,
+            "S5c: server CompatState publishes the expected PML4"
+        );
+        if server_pml4 != 0 {
+            let scheme = SERVER_SCHEME.lock().clone();
+            if let Some(scheme) = scheme {
+                loop {
+                    let handled = with_cr3(server_pml4, || {
+                        assert_eq_kernel!(
+                            vmm::current_pml4_phys(),
+                            server_pml4,
+                            "S5c: server runs on its CompatState PML4"
+                        );
+                        let mut sqe = Sqe::default();
+                        let mut handled = false;
+                        if scheme::recv(&scheme, &mut sqe).is_ok() {
+                            for i in 0..8u64 {
+                                // SAFETY: READ capture maps the client payload writable
+                                // at sqe.args[1] in this server's window.
+                                unsafe {
+                                    core::ptr::write_volatile((sqe.args[1] + i) as *mut u8, 0xCC);
+                                }
+                            }
+                            let cqe = Cqe {
+                                tag: sqe.tag,
+                                opcode: abi::CQE_OP_REGULAR,
+                                flags: 0,
+                                result: 8,
+                                extra: [0, 0],
+                            };
+                            let _ = scheme::respond(&scheme, &cqe);
+                            handled = true;
                         }
+                        handled
+                    });
+                    if handled {
+                        break;
                     }
-                    let cqe = Cqe {
-                        tag: sqe.tag,
-                        opcode: abi::CQE_OP_REGULAR,
-                        flags: 0,
-                        result: 8,
-                        extra: [0, 0],
-                    };
-                    let _ = scheme::respond(&scheme, &cqe);
-                    return;
+                    scheduler::sleep_ticks(1);
                 }
-                Err(_) => scheduler::sleep_ticks(1),
             }
         }
+        // with_cr3 уже вернул ядерный CR3; снятие ссылки и SERVER_DONE
+        // атомарны относительно тика, поэтому клиент не освободит PML4 раньше.
+        crate::arch::cpu::without_interrupts(|| {
+            assert_eq_kernel!(
+                vmm::current_pml4_phys(),
+                vmm::kernel_pml4_phys(),
+                "S5c: server restored the kernel PML4"
+            );
+            SERVER_PML4.store(0, Ordering::Release);
+            SERVER_DONE.store(true, Ordering::Release);
+        });
     }
 
     pub fn submit_blocks_until_response() {
@@ -11891,7 +13366,7 @@ mod ipc_call_block_tests {
 
             let scheme = scheme::create(me);
             let fd = match compat::with_current_compat(|cs| {
-                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+                cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
             }) {
                 Some(Ok(fd)) => fd,
                 _ => {
@@ -11903,7 +13378,12 @@ mod ipc_call_block_tests {
 
             let window = compat::with_current_compat(|cs| Arc::clone(&cs.ipc_window))
                 .expect("S5c: server window");
-            with_cr3(server_pml4, || {
+            // На однопроцессорнике тик не должен успеть запустить поток до
+            // публикации его CompatState (окно spawn -> install_compat).
+            let server_pid = crate::arch::cpu::without_interrupts(|| {
+                SERVER_PML4.store(server_pml4, Ordering::Release);
+                SERVER_DONE.store(false, Ordering::Release);
+                // kernel-поток стартует на ядерном CR3 (Tcb.cr3 = kernel_pml4_phys).
                 let server_pid = scheduler::kernel_thread_spawn(server_entry);
                 // Поток-сервер должен видеть то же IPC-окно, что и «процесс
                 // сервера»: capture_user берёт окно из CompatState текущего.
@@ -11915,37 +13395,60 @@ mod ipc_call_block_tests {
                 server_task.pml4 = server_pml4;
                 server_task.ipc_window = Arc::clone(&window);
                 compat::install_compat(server_pid, server_task);
-
-                let mut sqe = Sqe::default();
-                sqe.opcode = abi::SQE_OP_READ;
-                sqe.args[1] = PAYLOAD_VA;
-                sqe.args[2] = 8;
-                let result = scheme::submit_and_wait(&scheme, CLIENT, &mut sqe, CQE_VA);
-                compat::remove_compat(server_pid);
-                match result {
-                    Ok(tag) => {
-                        with_cr3(client_pml4, || {
-                            for i in 0..8u64 {
-                                assert_eq_kernel!(
-                                    read_u8(PAYLOAD_VA + i),
-                                    0xCC,
-                                    "S5c: server write reached the client"
-                                );
-                            }
-                            let mut bytes = [0u8; CQE_SIZE];
-                            for (i, b) in bytes.iter_mut().enumerate() {
-                                *b = read_u8(CQE_VA + i as u64);
-                            }
-                            assert_eq_kernel!(
-                                abi::decode_cqe(&bytes).map(|c| (c.tag, c.result)),
-                                Ok((tag, 8)),
-                                "S5c: CQE is in the client slot"
-                            );
-                        });
-                    }
-                    Err(_) => assert_kernel!(false, "S5c: submit_and_wait failed"),
-                }
+                server_pid
             });
+
+            let mut sqe = Sqe::default();
+            sqe.opcode = abi::SQE_OP_READ;
+            sqe.args[1] = PAYLOAD_VA;
+            sqe.args[2] = 8;
+            let result = scheme::submit_and_wait(&scheme, CLIENT, &mut sqe, CQE_VA);
+            while !SERVER_DONE.load(Ordering::Acquire) {
+                scheduler::sleep_ticks(1);
+            }
+            let (_guard, server_stack, _top) =
+                crate::memory::layout::kernel_stack_for_pid(server_pid);
+            let mut waited = 0u64;
+            while vmm::virt_to_phys(server_stack).is_some()
+                && waited < crate::arch::x86_64::apic::TICK_HZ
+            {
+                scheduler::sleep_ticks(1);
+                waited = waited.saturating_add(1);
+            }
+            let server_reaped = vmm::virt_to_phys(server_stack).is_none();
+            assert_kernel!(
+                server_reaped,
+                "S5c: temporary server thread was reaped before cleanup"
+            );
+            assert_eq_kernel!(
+                SERVER_PML4.load(Ordering::Acquire),
+                0,
+                "S5c: server dropped its PML4 reference before SERVER_DONE"
+            );
+            compat::remove_compat(server_pid);
+            match result {
+                Ok(tag) => {
+                    with_cr3(client_pml4, || {
+                        for i in 0..8u64 {
+                            assert_eq_kernel!(
+                                read_u8(PAYLOAD_VA + i),
+                                0xCC,
+                                "S5c: server write reached the client"
+                            );
+                        }
+                        let mut bytes = [0u8; CQE_SIZE];
+                        for (i, b) in bytes.iter_mut().enumerate() {
+                            *b = read_u8(CQE_VA + i as u64);
+                        }
+                        assert_eq_kernel!(
+                            abi::decode_cqe(&bytes).map(|c| (c.tag, c.result)),
+                            Ok((tag, 8)),
+                            "S5c: CQE is in the client slot"
+                        );
+                    });
+                }
+                Err(_) => assert_kernel!(false, "S5c: submit_and_wait failed"),
+            }
             *SERVER_SCHEME.lock() = None;
             for frame in &client_frames {
                 assert_eq_kernel!(
@@ -11955,15 +13458,22 @@ mod ipc_call_block_tests {
                 );
             }
             // fd закрываем: серверная схема и её очередь уходят вместе с ним.
-            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd));
         }
 
         compat::remove_compat(CLIENT);
+        compat::remove_compat(me);
         if client_pml4 != 0 {
             vmm::drop_user_space(client_pml4);
         }
-        // server_pml4 принадлежит Tcb серверного потока: его освободит reaper.
-        compat::remove_compat(me);
+        if server_pml4 != 0 {
+            // Сервер восстановил ядерный CR3 до SERVER_DONE, а Tcb.cr3 ядра
+            // (reaper его не дропает), поэтому тест освобождает PML4 один раз.
+            assert_kernel!(
+                scheduler::drop_exclusive_user_space(server_pml4),
+                "S5c: server PML4 released after SERVER_DONE"
+            );
+        }
         if let Some(previous) = saved {
             compat::install_compat(me, previous);
         }
@@ -11973,6 +13483,7 @@ mod ipc_call_block_tests {
 /// S5d: namespace-префикс и долгоживущий fmap-маппинг схемы.
 mod ipc_namespace_tests {
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use x86_64::structures::paging::PageTableFlags;
 
@@ -11993,6 +13504,8 @@ mod ipc_namespace_tests {
     const SERVER_BUF_VA: u64 = 0x4000_6000;
 
     static SERVER_SCHEME: Spinlock<Option<Arc<Scheme>>> = Spinlock::new(None);
+    static SERVER_PML4: AtomicU64 = AtomicU64::new(0);
+    static SERVER_DONE: AtomicBool = AtomicBool::new(false);
 
     fn user_flags() -> PageTableFlags {
         PageTableFlags::PRESENT
@@ -12096,29 +13609,32 @@ mod ipc_namespace_tests {
 
             match scheme::sys_ipc_openat(0, PATH_BUF, 0, 0) {
                 Ok(fd) => {
-                    let got = compat::with_current_compat(|cs| match cs.fds.get(fd as u32) {
-                        Some(OpenObject::SchemeLocal { scheme, number }) => {
-                            Some((scheme.id(), *number))
-                        }
-                        _ => None,
-                    })
-                    .flatten();
+                    let got =
+                        compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+                            Some(OpenObject::SchemeLocal { scheme, number }) => {
+                                Some((scheme.id(), *number))
+                            }
+                            _ => None,
+                        })
+                        .flatten();
                     let want = scheme::lookup_name("testsch").map(|s| (s.id(), 42u64));
                     assert_eq_kernel!(got, want, "S5d: NAME:42 opens the scheme-local object");
-                    let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                    let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
                 }
                 Err(_) => assert_kernel!(false, "S5d: namespace open failed"),
             }
 
+            // При возврате в VFS относительное имя требует AT_FDCWD:
+            // fd 0 — stdin, от него openat закономерно получает ENOTDIR.
             assert_eq_kernel!(
-                scheme::sys_ipc_openat(0, BAD_PATH_BUF, 0, 0),
+                scheme::sys_ipc_openat((-100i64) as u64, BAD_PATH_BUF, 0, 0),
                 Err(crate::arch::x86_64::linux::errno::Errno::ENOENT),
                 "S5d: an unknown prefix falls through to the VFS"
             );
 
             scheme::unbind_name("testsch");
             if let Ok(fd) = created {
-                let _ = compat::with_current_compat(|cs| cs.fds.close(fd as u32));
+                let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd as u32));
             }
         });
 
@@ -12135,29 +13651,81 @@ mod ipc_namespace_tests {
         );
     }
 
-    /// Сервер: принять MMAP_PREP и ответить ProvideMmap на свой буфер.
+    /// Сервер: войти в собственный CompatState.pml4, принять MMAP_PREP,
+    /// ответить ProvideMmap на свой буфер и вернуть CR3 ядра до SERVER_DONE.
     fn server_entry() {
-        let scheme = match SERVER_SCHEME.lock().clone() {
-            Some(s) => s,
-            None => return,
-        };
-        loop {
-            let mut sqe = Sqe::default();
-            match scheme::recv(&scheme, &mut sqe) {
-                Ok(_) => {
-                    let cqe = Cqe {
-                        tag: sqe.tag,
-                        opcode: abi::CQE_OP_PROVIDE_MMAP,
-                        flags: 0,
-                        result: 0,
-                        extra: [SERVER_BUF_VA, 1],
-                    };
-                    let _ = scheme::respond(&scheme, &cqe);
-                    return;
+        assert_eq_kernel!(
+            vmm::current_pml4_phys(),
+            vmm::kernel_pml4_phys(),
+            "S5d: server thread starts on the kernel PML4"
+        );
+        let server_pid = scheduler::current_pid();
+        let server_pml4 = SERVER_PML4.load(Ordering::Acquire);
+        let compat_server_pml4 = compat::compat_pml4(server_pid).unwrap_or(0);
+        assert_kernel!(server_pml4 != 0, "S5d: server sees its published PML4");
+        assert_eq_kernel!(
+            compat_server_pml4,
+            server_pml4,
+            "S5d: server CompatState publishes the same PML4"
+        );
+        if server_pml4 != 0 && compat_server_pml4 == server_pml4 {
+            let scheme = SERVER_SCHEME.lock().clone();
+            if let Some(scheme) = scheme {
+                loop {
+                    let mut handled = false;
+                    crate::arch::cpu::without_interrupts(|| {
+                        // SAFETY: server_pml4 is this test server's own user PML4,
+                        // published before spawn; reload it on every attempt because
+                        // the scheduler restores Tcb.cr3 (kernel PML4) after sleep.
+                        unsafe {
+                            vmm::load_cr3(server_pml4);
+                        }
+                        assert_eq_kernel!(
+                            vmm::current_pml4_phys(),
+                            server_pml4,
+                            "S5d: server runs on its CompatState PML4"
+                        );
+                        let mut sqe = Sqe::default();
+                        if scheme::recv(&scheme, &mut sqe).is_ok() {
+                            let cqe = Cqe {
+                                tag: sqe.tag,
+                                opcode: abi::CQE_OP_PROVIDE_MMAP,
+                                flags: 0,
+                                result: 0,
+                                extra: [SERVER_BUF_VA, 1],
+                            };
+                            let _ = scheme::respond(&scheme, &cqe);
+                            handled = true;
+                        }
+                        // SAFETY: restore the kernel PML4 before leaving the
+                        // interrupt-disabled section or sleeping; the thread's
+                        // Tcb owns the kernel PML4, not this test's user space.
+                        unsafe {
+                            vmm::load_cr3(vmm::kernel_pml4_phys());
+                        }
+                    });
+                    if handled {
+                        break;
+                    }
+                    scheduler::sleep_ticks(1);
                 }
-                Err(_) => scheduler::sleep_ticks(1),
             }
         }
+        // Восстановление kernel CR3 и снятие ссылки на server PML4 атомарны
+        // относительно тика: клиент не может освободить PML4 до SERVER_DONE.
+        crate::arch::cpu::without_interrupts(|| {
+            // SAFETY: the loop restored the kernel PML4 before sleeping.
+            unsafe {
+                vmm::load_cr3(vmm::kernel_pml4_phys());
+            }
+            assert_eq_kernel!(
+                vmm::current_pml4_phys(),
+                vmm::kernel_pml4_phys(),
+                "S5d: server restored the kernel PML4"
+            );
+            SERVER_PML4.store(0, Ordering::Release);
+            SERVER_DONE.store(true, Ordering::Release);
+        });
     }
 
     pub fn fmap_roundtrip() {
@@ -12245,7 +13813,7 @@ mod ipc_namespace_tests {
         if ready {
             let scheme = scheme::create(me);
             let fd = match compat::with_current_compat(|cs| {
-                cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+                cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
             }) {
                 Some(Ok(fd)) => fd,
                 _ => {
@@ -12255,7 +13823,12 @@ mod ipc_namespace_tests {
             };
             *SERVER_SCHEME.lock() = Some(Arc::clone(&scheme));
 
-            with_cr3(server_pml4, || {
+            // На однопроцессорнике тик не должен успеть запустить поток до
+            // публикации его CompatState (окно spawn -> install_compat).
+            let server_pid = crate::arch::cpu::without_interrupts(|| {
+                SERVER_PML4.store(server_pml4, Ordering::Release);
+                SERVER_DONE.store(false, Ordering::Release);
+                // kernel-поток стартует на ядерном CR3 (Tcb.cr3 = kernel_pml4_phys).
                 let server_pid = scheduler::kernel_thread_spawn(server_entry);
                 // У сервера собственное окно IPC: захват CQE-слота клиента
                 // мапится в его адресное пространство.
@@ -12266,78 +13839,106 @@ mod ipc_namespace_tests {
                 );
                 server_task.pml4 = server_pml4;
                 compat::install_compat(server_pid, server_task);
+                server_pid
+            });
 
-                let mut sqe = Sqe::default();
-                sqe.opcode = abi::SQE_OP_MMAP_PREP;
-                sqe.args[1] = 8;
-                sqe.args[2] = u64::from(abi::PROT_READ | abi::PROT_WRITE);
-                let result = scheme::submit_and_wait(&scheme, me, &mut sqe, CQE_VA);
-                compat::remove_compat(server_pid);
+            let mut sqe = Sqe::default();
+            sqe.opcode = abi::SQE_OP_MMAP_PREP;
+            sqe.args[1] = 8;
+            sqe.args[2] = u64::from(abi::PROT_READ | abi::PROT_WRITE);
+            let result = scheme::submit_and_wait(&scheme, me, &mut sqe, CQE_VA);
+            while !SERVER_DONE.load(Ordering::Acquire) {
+                scheduler::sleep_ticks(1);
+            }
+            let (_guard, server_stack, _top) =
+                crate::memory::layout::kernel_stack_for_pid(server_pid);
+            let mut waited = 0u64;
+            while vmm::virt_to_phys(server_stack).is_some()
+                && waited < crate::arch::x86_64::apic::TICK_HZ
+            {
+                scheduler::sleep_ticks(1);
+                waited = waited.saturating_add(1);
+            }
+            let server_reaped = vmm::virt_to_phys(server_stack).is_none();
+            assert_kernel!(
+                server_reaped,
+                "S5d: temporary server thread was reaped before cleanup"
+            );
+            assert_eq_kernel!(
+                SERVER_PML4.load(Ordering::Acquire),
+                0,
+                "S5d: server dropped its PML4 reference before SERVER_DONE"
+            );
+            compat::remove_compat(server_pid);
 
-                match result {
-                    Ok(_) => {
-                        with_cr3(client_pml4, || {
-                            let mut bytes = [0u8; CQE_SIZE];
-                            for (i, b) in bytes.iter_mut().enumerate() {
-                                *b = read_u8(CQE_VA + i as u64);
+            match result {
+                Ok(_) => {
+                    with_cr3(client_pml4, || {
+                        let mut bytes = [0u8; CQE_SIZE];
+                        for (i, b) in bytes.iter_mut().enumerate() {
+                            *b = read_u8(CQE_VA + i as u64);
+                        }
+                        match abi::decode_cqe(&bytes) {
+                            Ok(cqe) => {
+                                assert_eq_kernel!(
+                                    cqe.opcode,
+                                    abi::CQE_OP_PROVIDE_MMAP,
+                                    "S5d: cqe carries the mmap answer"
+                                );
+                                let va = cqe.result as u64;
+                                assert_eq_kernel!(
+                                    read_u8(va),
+                                    0xAB,
+                                    "S5d: client reads the server page"
+                                );
+                                // SAFETY: va is the mapped window page.
+                                unsafe { core::ptr::write_volatile(va as *mut u8, 0xCD) };
+                                assert_eq_kernel!(
+                                    crate::arch::x86_64::linux::mem_sys::sys_munmap(va, 4096),
+                                    Ok(0),
+                                    "S5d: munmap of the fmap window"
+                                );
                             }
-                            match abi::decode_cqe(&bytes) {
-                                Ok(cqe) => {
-                                    assert_eq_kernel!(
-                                        cqe.opcode,
-                                        abi::CQE_OP_PROVIDE_MMAP,
-                                        "S5d: cqe carries the mmap answer"
-                                    );
-                                    let va = cqe.result as u64;
-                                    assert_eq_kernel!(
-                                        read_u8(va),
-                                        0xAB,
-                                        "S5d: client reads the server page"
-                                    );
-                                    // SAFETY: va is the mapped window page.
-                                    unsafe { core::ptr::write_volatile(va as *mut u8, 0xCD) };
-                                    assert_eq_kernel!(
-                                        crate::arch::x86_64::linux::mem_sys::sys_munmap(va, 4096),
-                                        Ok(0),
-                                        "S5d: munmap of the fmap window"
-                                    );
-                                }
-                                Err(_) => assert_kernel!(false, "S5d: CQE decodes"),
+                            Err(_) => assert_kernel!(false, "S5d: CQE decodes"),
+                        }
+                    });
+                    if let Some(frame) = server_frame {
+                        let byte = vmm::virt_to_phys_in(server_pml4, SERVER_BUF_VA).map(|phys| {
+                            // SAFETY: phys is a live frame via HHDM.
+                            unsafe {
+                                core::ptr::read_volatile(vmm::phys_to_virt(phys) as *const u8)
                             }
                         });
-                        if let Some(frame) = server_frame {
-                            let byte =
-                                vmm::virt_to_phys_in(server_pml4, SERVER_BUF_VA).map(|phys| {
-                                    // SAFETY: phys is a live frame via HHDM.
-                                    unsafe {
-                                        core::ptr::read_volatile(
-                                            vmm::phys_to_virt(phys) as *const u8
-                                        )
-                                    }
-                                });
-                            assert_eq_kernel!(
-                                byte,
-                                Some(0xCD),
-                                "S5d: the client wrote through the shared frame"
-                            );
-                            assert_eq_kernel!(
-                                pmm::cow_refs(frame),
-                                0,
-                                "S5d: munmap drops the borrowed reference"
-                            );
-                        }
+                        assert_eq_kernel!(
+                            byte,
+                            Some(0xCD),
+                            "S5d: the client wrote through the shared frame"
+                        );
+                        assert_eq_kernel!(
+                            pmm::cow_refs(frame),
+                            0,
+                            "S5d: munmap drops the borrowed reference"
+                        );
                     }
-                    Err(_) => assert_kernel!(false, "S5d: mmap_prep call failed"),
                 }
-            });
+                Err(_) => assert_kernel!(false, "S5d: mmap_prep call failed"),
+            }
             *SERVER_SCHEME.lock() = None;
-            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd));
         }
 
+        compat::remove_compat(me);
         if client_pml4 != 0 {
             vmm::drop_user_space(client_pml4);
         }
-        compat::remove_compat(me);
+        if server_pml4 != 0 {
+            // Сервер восстановил ядерный CR3 до SERVER_DONE, а Tcb.cr3 ядра
+            // (reaper его не дропает), поэтому тест освобождает PML4 один раз.
+            assert_kernel!(
+                scheduler::drop_exclusive_user_space(server_pml4),
+                "S5d: server PML4 released after SERVER_DONE"
+            );
+        }
         if let Some(previous) = saved {
             compat::install_compat(me, previous);
         }
@@ -12441,6 +14042,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         ("scheduler::empty queue", scheduler_tests::empty_queue),
         ("scheduler::tick", scheduler_tests::tick_works),
         (
+            "scheduler::kernel thread spawn uses kernel PML4",
+            scheduler_tests::kernel_thread_spawn_uses_kernel_pml4
+        ),
+        (
             "scheduler::context-switch layout symmetry (Property 7)",
             scheduler_layout_tests::context_switch_layout_symmetry
         ),
@@ -12519,6 +14124,18 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "fs::ext2 operation round-trip (Property 18)",
             fs_prop_tests::p18_fs_op_round_trip
+        ),
+        (
+            "fs::FAT32 fragmented short-name read is read-only",
+            storage_ro_tests::fat32_fragmented_short_name_is_read_only
+        ),
+        (
+            "fs::boot choice marker rejects FAT32 without writes",
+            storage_ro_tests::boot_choice_marker_refuses_fat32_without_writing
+        ),
+        (
+            "fs::FAT32 rejects malformed geometry without writes",
+            storage_ro_tests::malformed_fat32_geometry_is_rejected_without_writes
         ),
         (
             "fs::ext2 symlink + hardlink round-trip (issue #18)",
@@ -12671,6 +14288,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             security_tests::compat_space_publication
         ),
         (
+            "task::CLONE_FILES shared table and private fork lifetime",
+            security_tests::fd_table_inheritance
+        ),
+        (
             "ipc: capture_user pins, maps and releases a client range (S4)",
             ipc_capture_tests::capture_roundtrip
         ),
@@ -12780,6 +14401,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             desktop_b_tests::scm_rights_truncation_and_errors
         ),
         (
+            "linux::fcntl record locks, fork and close",
+            desktop_b_tests::record_locks
+        ),
+        (
             "desktop-b::shutdown(2) half-close EOF/EPIPE + errno order",
             desktop_b_tests::shutdown_half_close
         ),
@@ -12792,6 +14417,26 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "userbuf::lazy anon read/write through demand paging",
             desktop_b_tests::lazy_anon_user_buffers
+        ),
+        (
+            "userbuf::UDP recvfrom/recvmsg, lazy 64 KiB, dual-stack, MSG_TRUNC, FIONREAD and poll",
+            desktop_b_tests::lazy_udp_recvfrom
+        ),
+        (
+            "ramfs::page ownership, truncate, limits and unlink",
+            desktop_b_tests::ramfs_page_lifetime
+        ),
+        (
+            "userbuf::getdents64 lazy output and cursor on fault",
+            desktop_b_tests::lazy_getdents
+        ),
+        (
+            "linux::dirfd, cross-mount rename and three-argument chmod/access",
+            desktop_b_tests::relative_file_syscalls
+        ),
+        (
+            "memory::madvise DONTNEED zero refault, COW and permissions",
+            desktop_b_tests::madvise_dontneed_zero_refault
         ),
         // Терминальная kernel-сессия (desktop-вариант B) — В КОНЦЕ набора, и это
         (
@@ -14580,7 +16225,7 @@ mod selection_wash_tests {
         framebuffer::flush();
     }
 
-    fn cell_pixels(first_col: usize, row: usize, cell: usize) -> alloc::vec::Vec<u32> {
+    pub(super) fn cell_pixels(first_col: usize, row: usize, cell: usize) -> alloc::vec::Vec<u32> {
         let mut pixels = alloc::vec::Vec::with_capacity(CHAR_WIDTH * CHAR_HEIGHT);
         framebuffer::with(|fb| {
             let x = (first_col + cell) * CHAR_WIDTH;
@@ -14637,7 +16282,7 @@ mod selection_wash_tests {
         for (cell, &(ch, fg, bg)) in CONTENT.iter().enumerate() {
             assert_eq_kernel!(
                 painted_model[cell],
-                (ch, fg, bg),
+                (u32::from(ch), fg, bg, 1, 0),
                 "selection wash: test cell did not record its own colours"
             );
         }
@@ -14664,10 +16309,14 @@ mod selection_wash_tests {
         //    Поэтому доказательство wash — пиксельное, а модель проверяется на
         //    неизменность (иначе `clear` вернул бы уже подсвеченный фон).
         for (cell, &(ch, fg, bg)) in CONTENT.iter().enumerate() {
-            let (m_ch, m_fg, m_bg) = console
+            let (m_ch, m_fg, m_bg, _, _) = console
                 .cell_model(first_col + cell, row)
                 .expect("selected cell in grid");
-            assert_eq_kernel!(m_ch, ch, "selection wash: glyph character changed");
+            assert_eq_kernel!(
+                m_ch,
+                u32::from(ch),
+                "selection wash: glyph character changed"
+            );
             assert_eq_kernel!(
                 m_fg,
                 fg,
@@ -14727,7 +16376,7 @@ mod selection_wash_tests {
         for (cell, &(ch, fg, bg)) in CONTENT.iter().enumerate() {
             assert_eq_kernel!(
                 console.cell_model(first_col + cell, row),
-                Some((ch, fg, bg)),
+                Some((u32::from(ch), fg, bg, 1, 0)),
                 "selection clear: cell did not return to its own colours"
             );
             assert_eq_kernel!(
@@ -14791,8 +16440,8 @@ mod selection_wash_tests {
 
         // 5) Вернуть экран и модель в состояние до рутины, пиксель-в-пиксель.
         framebuffer::with(|fb| {
-            for (cell, &(ch, fg, bg)) in original_model.iter().enumerate() {
-                fb.set_cell_colored(first_col + cell, row, ch, fg, bg);
+            for (cell, &(ch, fg, bg, width, flags)) in original_model.iter().enumerate() {
+                fb.draw_codepoint_cell(first_col + cell, row, ch, fg, bg, width, flags);
             }
         });
         restore_pixels(first_col, row, &original_pixels);

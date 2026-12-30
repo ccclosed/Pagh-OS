@@ -132,6 +132,13 @@ expect nano config: /mnt/\.nanorc
 # must name the directories it searched and never run a different binary.
 cmd fastfetch
 expect fastfetch: command not found in PATH \(searched: /mnt/usr/bin:/usr/bin:/bin\)
+# rustc is an external Linux program, not a shell builtin; this clean image has
+# no compiler installed, so it follows the regular PATH not-found path.
+cmd rustc
+expect rustc: command not found in PATH \(searched: /mnt/usr/bin:/usr/bin:/bin\)
+# The removed framebuffer app is no longer a shell builtin.
+cmd paint
+expect paint: command not found in PATH \(searched: /mnt/usr/bin:/usr/bin:/bin\)
 cmd lxrun nano
 expect lxrun: nano: not found in PATH \(searched: /mnt/usr/bin:/usr/bin:/bin\)
 # A relative path is a path, not a name: no PATH search, no substitution.

@@ -58,6 +58,7 @@ pub mod nr {
     pub const BIND: u64 = 49;
     pub const LISTEN: u64 = 50;
     pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
     pub const ACCEPT4: u64 = 288;
     pub const SETSOCKOPT: u64 = 54;
     pub const GETSOCKOPT: u64 = 55;
@@ -96,6 +97,7 @@ pub mod nr {
     pub const MUNMAP: u64 = 11;
     /// `mremap` — изменить размер отображения (быстрый путь realloc в glibc).
     pub const MREMAP: u64 = 25;
+    pub const MSYNC: u64 = 26;
     /// `brk` — изменить program break.
     pub const BRK: u64 = 12;
     /// `rt_sigaction` — прочитать/сменить действие сигнала.
@@ -118,6 +120,8 @@ pub mod nr {
     pub const SENDFILE: u64 = 40;
     /// `copy_file_range` (326) — скопировать диапазон байт между двумя regular-
     pub const COPY_FILE_RANGE: u64 = 326;
+    /// `close_range` (436) — закрыть диапазон fd или выставить `FD_CLOEXEC`.
+    pub const CLOSE_RANGE: u64 = 436;
     /// `faccessat2` (439) — faccessat с флагами.
     pub const FACCESSAT2: u64 = 439;
     /// `readahead` (187) — рекомендательная предвыборка.
@@ -126,6 +130,8 @@ pub mod nr {
     pub const SYNC: u64 = 162;
     /// `syncfs` (306) — сбросить файловую систему за fd.
     pub const SYNCFS: u64 = 306;
+    /// `sendmmsg` (307) — пакет UDP-датаграмм, в том числе пара DNS A/AAAA.
+    pub const SENDMMSG: u64 = 307;
     /// `getpriority` (140).
     pub const GETPRIORITY: u64 = 140;
     /// `setpriority` (141).
@@ -146,12 +152,14 @@ pub mod nr {
     pub const SCHED_RR_GET_INTERVAL: u64 = 148;
     /// `rt_sigpending` (127).
     pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGSUSPEND: u64 = 130;
     /// `sync_file_range` (277).
     pub const SYNC_FILE_RANGE: u64 = 277;
     /// `fallocate` (285), только режим 0.
     pub const FALLOCATE: u64 = 285;
     /// `memfd_create` (319) — анонимный файл в памяти.
     pub const MEMFD_CREATE: u64 = 319;
+    pub const MEMBARRIER: u64 = 324;
     /// `timerfd_create` (283).
     pub const TIMERFD_CREATE: u64 = 283;
     /// `timerfd_settime` (286).
@@ -187,6 +195,10 @@ pub mod nr {
     pub const GETPID: u64 = 39;
     /// `clone` — создать поток, разделяющий адресное пространство.
     pub const CLONE: u64 = 56;
+    /// `fork` — отдельное COW-адресное пространство.
+    pub const FORK: u64 = 57;
+    /// `vfork` — приостановить родителя до exec/exit ребёнка.
+    pub const VFORK: u64 = 58;
     /// `execve` — заменить образ текущего процесса.
     pub const EXECVE: u64 = 59;
     /// `exit` — завершить вызывающую задачу.
@@ -221,19 +233,25 @@ pub mod nr {
     pub const SHUTDOWN: u64 = 48;
     /// `unlink` (87) — git удаляет свои `*.lock`-файлы.
     pub const UNLINK: u64 = 87;
+    pub const LINK: u64 = 86;
+    pub const SYMLINK: u64 = 88;
+    pub const LINKAT: u64 = 265;
+    pub const SYMLINKAT: u64 = 266;
     /// `mkdirat` (258) — mkdir относительно AT_FDCWD/dirfd.
     pub const MKDIRAT: u64 = 258;
     /// `fchownat` (260) — chown относительно AT_FDCWD/dirfd.
     pub const FCHOWNAT: u64 = 260;
+    pub const FUTIMESAT: u64 = 261;
+    pub const UTIMENSAT: u64 = 280;
     /// `unlinkat` (263) — unlink/rmdir относительно AT_FDCWD/dirfd.
     pub const UNLINKAT: u64 = 263;
     /// `chmod` (90) — git меняет режим `.git/config.lock` при init.
     pub const CHMOD: u64 = 90;
     /// `fchmod` (91) — сменить режим открытого дескриптора файла.
     pub const FCHMOD: u64 = 91;
-    /// `fchmodat` (268) — `chmod` с базой AT_FDCWD/dirfd и флагами.
+    /// `fchmodat` (268) — dirfd, путь, режим. Флагов на уровне syscall нет.
     pub const FCHMODAT: u64 = 268;
-    /// `faccessat` (269) — `access` с базой AT_FDCWD/dirfd и AT_EACCESS.
+    /// `faccessat` (269) — dirfd, путь, режим. Флаги принимает `faccessat2`.
     pub const FACCESSAT: u64 = 269;
     /// `chown` (92) — сменить владельца пути (только root).
     pub const CHOWN: u64 = 92;
@@ -288,6 +306,7 @@ pub mod nr {
     pub const ARCH_PRCTL: u64 = 158;
     /// `gettid` — id потока.
     pub const GETTID: u64 = 186;
+    pub const TKILL: u64 = 200;
     /// `time` — стенные секунды.
     pub const TIME: u64 = 201;
     /// `futex` — примитив синхронизации userspace.
@@ -312,6 +331,10 @@ pub mod nr {
     /// `dup3` — продублировать дескриптор в явную цель с флагами.
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
+    pub const INOTIFY_INIT: u64 = 253;
+    pub const INOTIFY_ADD_WATCH: u64 = 254;
+    pub const INOTIFY_RM_WATCH: u64 = 255;
+    pub const INOTIFY_INIT1: u64 = 294;
     /// `madvise` — рекомендательные подсказки памяти (принимаются и игнорируются).
     pub const MADVISE: u64 = 28;
     /// `tgkill` — послать сигнал конкретному потоку (модель одного потока: себе).
@@ -383,7 +406,7 @@ pub fn stream_send_len(count: u64) -> u64 {
 
 /// Полный `Supported_Syscall_Set` (R2.1) — единственный источник правды и для
 /// ## Контракт сопровождения (три правки в одном коммите)
-pub const SUPPORTED_SYSCALLS: [u64; 178] = [
+pub const SUPPORTED_SYSCALLS: [u64; 197] = [
     nr::READ,
     nr::WRITE,
     nr::OPEN,
@@ -410,6 +433,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::SELECT,
     nr::SCHED_YIELD,
     nr::MREMAP,
+    nr::MSYNC,
     nr::MADVISE,
     nr::DUP,
     nr::DUP2,
@@ -427,10 +451,13 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::BIND,
     nr::LISTEN,
     nr::GETSOCKNAME,
+    nr::GETPEERNAME,
     nr::SOCKETPAIR,
     nr::SETSOCKOPT,
     nr::GETSOCKOPT,
     nr::CLONE,
+    nr::FORK,
+    nr::VFORK,
     nr::EXECVE,
     nr::EXIT,
     nr::WAIT4,
@@ -448,7 +475,9 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::RENAME,
     nr::MKDIR,
     nr::RMDIR,
+    nr::LINK,
     nr::UNLINK,
+    nr::SYMLINK,
     nr::READLINK,
     nr::CHMOD,
     nr::FCHMOD,
@@ -480,6 +509,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::GETRESGID,
     nr::GETPGID,
     nr::RT_SIGPENDING,
+    nr::RT_SIGSUSPEND,
     nr::SIGALTSTACK,
     nr::PERSONALITY,
     nr::STATFS,
@@ -499,6 +529,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::UMOUNT2,
     nr::GETTID,
     nr::READAHEAD,
+    nr::TKILL,
     nr::TIME,
     nr::FUTEX,
     nr::SCHED_SETAFFINITY,
@@ -515,12 +546,18 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::EPOLL_WAIT,
     nr::EPOLL_CTL,
     nr::TGKILL,
+    nr::INOTIFY_INIT,
+    nr::INOTIFY_ADD_WATCH,
+    nr::INOTIFY_RM_WATCH,
     nr::OPENAT,
     nr::MKDIRAT,
     nr::FCHOWNAT,
+    nr::FUTIMESAT,
     nr::NEWFSTATAT,
     nr::UNLINKAT,
     nr::RENAMEAT,
+    nr::LINKAT,
+    nr::SYMLINKAT,
     nr::READLINKAT,
     nr::FCHMODAT,
     nr::FACCESSAT,
@@ -529,6 +566,7 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::SET_ROBUST_LIST,
     nr::GET_ROBUST_LIST,
     nr::SYNC_FILE_RANGE,
+    nr::UTIMENSAT,
     nr::EPOLL_PWAIT,
     nr::SIGNALFD,
     nr::TIMERFD_CREATE,
@@ -542,17 +580,21 @@ pub const SUPPORTED_SYSCALLS: [u64; 178] = [
     nr::EPOLL_CREATE1,
     nr::DUP3,
     nr::PIPE2,
+    nr::INOTIFY_INIT1,
     nr::PREADV,
     nr::PWRITEV,
     nr::PRLIMIT64,
     nr::SYNCFS,
+    nr::SENDMMSG,
     nr::GETCPU,
     nr::RENAMEAT2,
     nr::GETRANDOM,
     nr::MEMFD_CREATE,
+    nr::MEMBARRIER,
     nr::COPY_FILE_RANGE,
     nr::STATX,
     nr::RSEQ,
+    nr::CLOSE_RANGE,
     nr::FACCESSAT2,
     // Приватный диапазон гибридного IPC (этап S2). Отсортирован по возрастанию:
     nr::SYS_SCHEME_CREATE,
@@ -593,16 +635,17 @@ mod tests {
     #[test]
     fn supported_set_is_exact() {
         // Независимое перечисление: номера syscall'ов Linux x86_64 с реальной
-        const EXPECTED: [u64; 178] = [
+        const EXPECTED: [u64; 197] = [
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 28, 32, 33, 35, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55,
-            56, 59, 60, 61, 62, 63, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84, 87, 89, 90, 91,
-            92, 93, 95, 96, 97, 98, 99, 100, 102, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
-            114, 115, 116, 117, 118, 119, 120, 121, 127, 131, 135, 137, 138, 140, 141, 143, 144,
-            145, 146, 147, 148, 158, 160, 162, 165, 166, 186, 187, 201, 202, 203, 204, 213, 217,
-            218, 221, 227, 228, 229, 230, 231, 232, 233, 234, 257, 258, 260, 262, 263, 264, 267,
-            268, 269, 270, 271, 273, 274, 277, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290,
-            291, 292, 293, 295, 296, 302, 306, 309, 316, 318, 319, 326, 332, 334, 439, 20480,
+            24, 25, 26, 28, 32, 33, 35, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+            54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 83, 84,
+            86, 87, 88, 89, 90, 91, 92, 93, 95, 96, 97, 98, 99, 100, 102, 104, 105, 106, 107, 108,
+            109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 127, 130, 131, 135,
+            137, 138, 140, 141, 143, 144, 145, 146, 147, 148, 158, 160, 162, 165, 166, 186, 187,
+            200, 201, 202, 203, 204, 213, 217, 218, 221, 227, 228, 229, 230, 231, 232, 233, 234,
+            253, 254, 255, 257, 258, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
+            273, 274, 277, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293,
+            294, 295, 296, 302, 306, 307, 309, 316, 318, 319, 324, 326, 332, 334, 436, 439, 20480,
             20481, 20482, 20483, 20484, 20485, 20486, 20487,
         ];
 
@@ -633,19 +676,16 @@ mod tests {
         }
 
         // 3. Точечные проверки номеров, трактовку которых документация путала:
-        for n in [nr::CLONE, nr::FUTEX, nr::KILL, nr::STAT] {
+        for n in [
+            nr::CLONE,
+            nr::FORK,
+            nr::VFORK,
+            nr::FUTEX,
+            nr::KILL,
+            nr::STAT,
+        ] {
             assert!(is_supported(n), "nr={n} must be supported");
         }
-        for n in [57u64 /* fork */, 58 /* vfork */] {
-            assert!(!is_supported(n), "nr={n} must stay unsupported");
-        }
-    }
-
-    #[test]
-    fn process_model_syscalls_stay_unsupported() {
-        // Syscall'ы модели процессов из «более поздней вехи» должны остаться
-        for nr in [57u64 /* fork */, 58 /* vfork */] {
-            assert!(!is_supported(nr), "{nr} must stay unsupported");
-        }
+        assert_eq!(nr::FORK, 57);
     }
 }

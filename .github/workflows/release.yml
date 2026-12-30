@@ -21,8 +21,8 @@ name: release
 # The base version `X.Y.Z` must equal the repository's version source
 # (Cargo.toml/VERSION; see `VERSION_FILE`): the tag is not allowed to disagree
 # with what the build reports. Every release gets the built artifact (where the
-# repository builds one) plus a source archive, and a `.sha256` next to each
-# file.
+# repository builds one), the userspace package manager, and a source archive,
+# with a `.sha256` next to each file.
 
 on:
   push:
@@ -82,9 +82,13 @@ jobs:
         with:
           toolchain: nightly-2026-07-12
           components: rust-src,llvm-tools-preview
+          targets: x86_64-unknown-linux-musl
 
       - name: Build the release kernel
         run: python3 tools/build.py build --release
+
+      - name: Build the production package manager
+        run: python3 tools/build-ppkg.py
 
       - name: Create the release artifacts and checksums
         shell: bash
@@ -94,6 +98,10 @@ jobs:
           cp target/x86_64-unknown-none/release/pagh.elf "$elf"
           sha256sum "$elf" > "$elf.sha256"
           echo "KERNEL_ELF=$elf" >> "$GITHUB_ENV"
+          ppkg="ppkg-${GITHUB_REF_NAME}.elf"
+          cp rust-apps/out/ppkg "$ppkg"
+          sha256sum "$ppkg" > "$ppkg.sha256"
+          echo "PPKG_ELF=$ppkg" >> "$GITHUB_ENV"
           name="$(basename "$GITHUB_REPOSITORY")-${GITHUB_REF_NAME}.tar.gz"
           git archive --format=tar.gz --prefix="${GITHUB_REF_NAME}/" -o "$name" "$GITHUB_SHA"
           sha256sum "$name" > "$name.sha256"
@@ -107,5 +115,7 @@ jobs:
           files: |
             ${{ env.KERNEL_ELF }}
             ${{ env.KERNEL_ELF }}.sha256
+            ${{ env.PPKG_ELF }}
+            ${{ env.PPKG_ELF }}.sha256
             ${{ env.ARCHIVE }}
             ${{ env.ARCHIVE }}.sha256

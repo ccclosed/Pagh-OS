@@ -38,6 +38,9 @@ macro_rules! warn {
 #[path = "../../src/arch/x86_64/linux/errno.rs"]
 pub mod errno;
 
+#[path = "../../src/arch/x86_64/linux/record_lock.rs"]
+pub mod record_lock;
+
 #[path = "../../src/arch/x86_64/linux/stat.rs"]
 pub mod stat;
 
@@ -62,6 +65,9 @@ pub mod session_route;
 #[path = "../../src/drivers/fb_surface.rs"]
 pub mod fb_surface;
 
+#[path = "../../src/drivers/cursor.rs"]
+pub mod cursor;
+
 // ABI пиксельной поверхности `/dev/vtfb1` (24-байтный `VTFBIOGET_INFO` и план
 // `read(2)`-снимка): кодирование/декодирование и раскладка «заголовок + пиксели».
 #[path = "../../src/drivers/vtfb_abi.rs"]
@@ -73,6 +79,8 @@ pub mod vtfb_abi;
 // кнопок, кламп координат и склейку произвольно нарезанного потока.
 #[path = "../../src/drivers/vt_mouse_abi.rs"]
 pub mod vt_mouse_abi;
+#[path = "../../src/drivers/vt_mouse_report.rs"]
+pub mod vt_mouse_report;
 
 // Плоский ABI гибридного IPC (этап S1): `#[repr(C)]`-раскладка SQE/CQE и
 // Map/Dma/Irq-запросов, константы опкодов/флагов и чистая валидация. Ядро
@@ -130,6 +138,8 @@ pub mod identity_db;
 // компилирует ядро; проба VFS живёт в `shell/commands.rs`.
 #[path = "../../src/shell/lxpath.rs"]
 pub mod lxpath;
+#[path = "../../src/shell/pipeline.rs"]
+pub mod pipeline;
 
 // `getopt` — чистый POSIX/GNU-парсер опций: группировка `-la`, `--`, длинные
 // опции, опция с аргументом (`-n5`/`-n 5`), честная ошибка на неизвестную
@@ -494,6 +504,10 @@ pub mod ext2_symlink;
 #[path = "../../src/fs/ext2/bounds.rs"]
 pub mod ext2_bounds;
 
+#[cfg(test)]
+#[path = "../../src/fs/ext2/runs.rs"]
+mod ext2_runs;
+
 // Round-3 F-r3-lead-1: pure address-space (CR3) reference accounting for the
 // execve/exit teardown decision. `core`-only and self-contained, so the host
 // tests drive the exact policy the kernel's `scheduler` applies over its three
@@ -543,8 +557,17 @@ pub mod input_ring;
 #[path = "../../src/drivers/vt_abi.rs"]
 pub mod vt_abi;
 
+#[path = "../../src/drivers/vt_utf8.rs"]
+pub mod vt_utf8;
+
+#[path = "../../src/drivers/unicode.rs"]
+pub mod unicode;
+
 #[path = "../../src/drivers/vt_keys.rs"]
 pub mod vt_keys;
+
+#[path = "../../src/drivers/vt_text.rs"]
+pub mod vt_text;
 
 // Протокол RNDIS: сообщения управления и data-конверты. Модуль `core`+`alloc`
 // и самодостаточен, поэтому host-тесты разбирают точный исходник ядра и подают
@@ -651,6 +674,10 @@ mod properties {
     // Shared DER chain-building helpers moved out of P47 (same reuse policy):
     // P47+ build synthetic certificates through this one implementation.
     mod chain_der;
+    mod madvise;
+    mod record_locks;
+    // close_range: включительные границы, UINT_MAX и Linux-флаги.
+    mod close_range;
     mod p01;
     mod p02;
     mod p03;
@@ -824,6 +851,7 @@ mod properties {
     // `dir/name`, отсутствие поиска для путей со `/`, и префиксный ELF-тест,
     // которым поиск отбирает кандидата (сверен с `classify_elf`).
     mod lxpath_paths;
+    mod pipeline;
     // POSIX/GNU getopt: эквивалентность кластера и отдельных флагов, `--`,
     // длинные опции, аргументы опций, неизвестные опции и отсутствие паники на
     // произвольных строках.
@@ -1051,6 +1079,8 @@ mod properties {
     // Area-политика (протяжка сверху донизу покрывает полную ширину каждой
     // строки, внутристрочная остаётся символьной).
     mod p75;
+    mod p76;
+    mod p77;
 }
 
 // PHASE 0 diagnostic: large-scale (60k stanza) apt-index repro harness for the

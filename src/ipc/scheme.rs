@@ -148,7 +148,7 @@ pub fn tracked() -> usize {
 
 /// Взять схему из fd вызывающего.
 fn scheme_from_fd(fd: u32) -> Result<Arc<Scheme>, Errno> {
-    compat::with_current_compat(|cs| match cs.fds.get(fd) {
+    compat::with_current_compat(|cs| match cs.fds.lock().get(fd) {
         Some(OpenObject::Scheme(s)) => Some(Arc::clone(s)),
         _ => None,
     })
@@ -548,14 +548,14 @@ pub fn sys_ipc_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> Resul
                 .parse::<u64>()
                 .map_err(|_| Errno::ENOENT)?;
             let fd = compat::with_current_compat(|cs| {
-                cs.fds.alloc_with_flags(
+                cs.fds.lock().alloc_with_flags(
                     OpenObject::SchemeLocal { scheme, number },
                     crate::task::fd::O_RDWR,
                 )
             })
             .ok_or(Errno::ESRCH)??;
             if flags & crate::task::fd::O_CLOEXEC != 0 {
-                compat::with_current_compat(|cs| cs.fds.set_cloexec(fd, true));
+                compat::with_current_compat(|cs| cs.fds.lock().set_cloexec(fd, true));
             }
             return Ok(fd as u64);
         }
@@ -593,12 +593,13 @@ pub fn sys_scheme_create(flags: u64, out: u64, name_ptr: u64, name_len: u64) -> 
     let owner = scheduler::current_pid();
     let scheme = create(owner);
     let id = scheme.id() as u64;
-    let fd =
-        compat::with_current_compat(|cs| cs.fds.alloc(OpenObject::Scheme(Arc::clone(&scheme))))
-            .ok_or(Errno::ESRCH)??;
+    let fd = compat::with_current_compat(|cs| {
+        cs.fds.lock().alloc(OpenObject::Scheme(Arc::clone(&scheme)))
+    })
+    .ok_or(Errno::ESRCH)??;
     if let Some(name) = name.as_deref() {
         if !bind_name(name, &scheme) {
-            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd));
             return Err(Errno::EINVAL);
         }
     }
@@ -608,7 +609,7 @@ pub fn sys_scheme_create(flags: u64, out: u64, name_ptr: u64, name_len: u64) -> 
             if let Some(name) = name.as_deref() {
                 unbind_name(name);
             }
-            let _ = compat::with_current_compat(|cs| cs.fds.close(fd));
+            let _ = compat::with_current_compat(|cs| cs.fds.lock().close(fd));
             return Err(e);
         }
     }

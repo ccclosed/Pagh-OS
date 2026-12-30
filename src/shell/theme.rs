@@ -228,16 +228,13 @@ pub fn status_right(mouse: &crate::drivers::ps2_mouse::MouseState) -> alloc::str
 pub fn repaint() {
     let s = snapshot();
     let theme = s.theme();
-    // Обои владеют только текстовой областью; status strip держит свои два
-    // сохранённый фон будет описывать кадр, которого больше нет (см. контракт
-    crate::drivers::cursor::hide();
     // Порядок важен. `repaint_grid` заново выдаёт каждую клетку, а клетка несёт
     crate::drivers::framebuffer::repaint_grid();
     crate::drivers::framebuffer::with(|fb| paint_wallpaper(fb, s.wallpaper, theme));
     crate::drivers::framebuffer::repaint_grid();
     let mouse = crate::drivers::ps2_mouse::poll();
     crate::drivers::framebuffer::draw_status_bar(&status_left(), &status_right(&mouse));
-    crate::drivers::cursor::show();
+    crate::drivers::framebuffer::flush();
 }
 
 /// Заполнить текстовую область (всё выше status bar) обоями.
@@ -373,19 +370,11 @@ pub fn run_panel() {
     let mut sel = 0usize;
     let mut decoder = Decoder::new();
     loop {
-        // Панель — полноэкранный кадр: скрыть стрелку, пока он рисуется, затем
-        // вернуть её поверх готового кадра (тот же контракт, что у `paint`).
-        crate::drivers::cursor::hide();
         draw_panel(sel);
         crate::drivers::framebuffer::flush();
-        let mouse = crate::drivers::ps2_mouse::poll();
-        crate::drivers::cursor::move_to(mouse.x, mouse.y);
         // Спать, пока действительно не придёт сканкод. Голый `halt()`
         while !crate::drivers::ps2_kbd::has_scancode() {
             crate::arch::cpu::halt();
-            // Указатель продолжает работать над панелью во время ожидания клавиши.
-            let mouse = crate::drivers::ps2_mouse::poll();
-            crate::drivers::cursor::move_to(mouse.x, mouse.y);
         }
         let Some(bytes) = crate::drivers::get_char("keyboard").and_then(|k| k.read_char()) else {
             continue;

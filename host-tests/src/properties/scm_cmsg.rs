@@ -19,6 +19,14 @@
 use crate::cmsg;
 use proptest::prelude::*;
 
+#[test]
+fn sendmmsg_layout_matches_linux_x86_64() {
+    assert_eq!(cmsg::MMSGHDR_SIZE, 64);
+    assert_eq!(cmsg::MMSG_LEN_OFF, 56);
+    assert_eq!(crate::abi::nr::SENDMMSG, 307);
+    assert!(crate::abi::is_supported(307));
+}
+
 proptest! {
     /// Encoding a `SCM_RIGHTS` fd list and decoding it back yields the same
     /// list — for every legal length, including negative `int` values (the
@@ -76,6 +84,22 @@ proptest! {
             Ok(fds) => prop_assert!(fds.len() <= cmsg::SCM_MAX_FD),
             Err(_) => {}
         }
+    }
+
+    /// Некорректная длина отвергается и после валидного cmsg: декодер
+    /// проверяет остаток буфера относительно текущего смещения.
+    #[test]
+    fn decode_rejects_bad_length_after_valid_prefix(
+        fds in proptest::collection::vec(any::<i32>(), 0..=cmsg::SCM_MAX_FD),
+        length in prop_oneof![0u64..16, 25u64..=u64::MAX],
+    ) {
+        let offset = cmsg::cmsg_space(4 * fds.len());
+        let mut control = vec![0u8; offset + 24];
+        cmsg::encode_rights(&mut control[..offset], &fds).unwrap();
+        control[offset..offset + 8].copy_from_slice(&length.to_ne_bytes());
+        control[offset + 8..offset + 12].copy_from_slice(&(cmsg::SOL_SOCKET as u32).to_ne_bytes());
+        control[offset + 12..offset + 16].copy_from_slice(&(cmsg::SCM_RIGHTS as u32).to_ne_bytes());
+        prop_assert_eq!(cmsg::decode_send_control(&control), Err(cmsg::ControlError::Malformed));
     }
 }
 

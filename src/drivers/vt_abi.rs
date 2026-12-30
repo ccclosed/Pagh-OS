@@ -22,7 +22,7 @@ pub const MAX_ROWS: u16 = 1000;
 /// Жёсткий предел `total_bytes` (64 МиБ) — защита от 1000×1000×16+128 всё равно
 pub const MAX_TOTAL_BYTES: u32 = 64 * 1024 * 1024;
 
-/// `flags`: codepoint'ы — Unicode (этот writer публикует Latin-1/ASCII).
+/// `flags`: codepoint'ы — Unicode scalar values.
 pub const FLAG_UNICODE: u32 = 1 << 0;
 /// `flags`: цвета — truecolor `0x00RRGGBB`.
 pub const FLAG_TRUECOLOR: u32 = 1 << 1;
@@ -169,14 +169,36 @@ pub struct Cell {
 impl Cell {
     /// ASCII/Latin-1 байт kernel-VT → клетка поверхности.
     pub fn from_byte(ch: u8, fg: u32, bg: u32) -> Self {
+        Self::from_codepoint(ch as u32, fg, bg)
+    }
+
+    /// Unicode scalar → ABI v1. Phase 1: каждый scalar занимает одну клетку,
+    /// включая CJK, emoji и combining marks; continuation-флаги не выставляются.
+    pub fn from_codepoint(codepoint: u32, fg: u32, bg: u32) -> Self {
+        Self::from_codepoint_with_width(codepoint, fg, bg, 1, 0)
+    }
+
+    /// Unicode scalar plus v1 cell geometry. Width is one or two cells;
+    /// continuation records use a space codepoint, width one and flag bit 0.
+    pub fn from_codepoint_with_width(
+        codepoint: u32,
+        fg: u32,
+        bg: u32,
+        width: u8,
+        flags: u8,
+    ) -> Self {
+        let codepoint = match codepoint {
+            0 => b' ' as u32,
+            value => char::from_u32(value).unwrap_or('\u{FFFD}') as u32,
+        };
+        let continuation = flags & CELL_FLAG_WIDE_CONT != 0;
         Cell {
-            // 0 — «пробел» по ABI; kernel VT хранит настоящий пробел (0x20).
-            codepoint: if ch == 0 { b' ' as u32 } else { ch as u32 },
+            codepoint,
             fg: fg & 0x00FF_FFFF,
             bg: bg & 0x00FF_FFFF,
             attrs: 0,
-            width: 1,
-            flags: 0,
+            width: if !continuation && width == 2 { 2 } else { 1 },
+            flags: flags & CELL_FLAG_WIDE_CONT,
         }
     }
 }
@@ -437,6 +459,22 @@ mod tests {
         let c = Cell::from_byte(b'x', 0x0000_00FF, 0x0000_FF00);
         assert_eq!(c.codepoint, b'x' as u32);
         assert_eq!(c.width, 1);
+    }
+
+    #[test]
+    fn unicode_codepoint_uses_v1_cell_without_changing_layout() {
+        let c = Cell::from_codepoint('界' as u32, 0xFF12_3456, 0xFFAB_CDEF);
+        assert_eq!(c.codepoint, '界' as u32);
+        assert_eq!(c.fg, 0x0012_3456);
+        assert_eq!(c.bg, 0x00AB_CDEF);
+        assert_eq!(c.width, 1);
+        assert_eq!(c.flags, 0);
+        let encoded = encode_cell(&c);
+        assert_eq!(encoded.len(), CELL_SIZE);
+        assert_eq!(parse_cell(&encoded), Ok(c));
+
+        let invalid = Cell::from_codepoint(0xD800, 0, 0);
+        assert_eq!(invalid.codepoint, 0xFFFD);
     }
 
     #[test]

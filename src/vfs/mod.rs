@@ -10,6 +10,7 @@ pub mod elf_classify;
 pub mod link_walk;
 /// `memfd_create`: анонимный файл с общими страницами для `mmap(MAP_SHARED)`.
 pub mod memfd;
+pub mod notify;
 /// Синтетический `/proc`: узлы, ленивый рендер, per-pid и per-thread view.
 pub mod procfs;
 /// Чистый (`core`+`alloc`) рендеринг текста + таблица путей/inode для
@@ -25,6 +26,35 @@ use alloc::vec::Vec;
 
 pub type VfsResult<T> = Result<T, VfsError>;
 
+/// Времена inode (Unix-секунды); `ctime` — время изменения метаданных.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileTimes {
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+}
+
+impl FileTimes {
+    pub fn now() -> Self {
+        let now = crate::arch::x86_64::linux::rtc::now_unix() as i64;
+        Self {
+            atime: now,
+            mtime: now,
+            ctime: now,
+        }
+    }
+
+    pub fn update(&mut self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) {
+        if let Some(atime) = atime {
+            self.atime = atime;
+        }
+        if let Some(mtime) = mtime {
+            self.mtime = mtime;
+        }
+        self.ctime = ctime;
+    }
+}
+
 /// Бит sticky (`S_ISVTX`) в `VfsNode::mode` — тот же бит, что у Linux.
 /// нет — инвариант `AGENTS.md` §11.
 pub const S_ISVTX: u32 = 0o1000;
@@ -35,6 +65,8 @@ pub enum VfsError {
     NotSupported,
     InvalidArgument,
     IoError,
+    /// Файловая система или узел доступны только для чтения (`EROFS`).
+    ReadOnly,
     /// Нет места на устройстве (`ENOSPC`): `/dev/full` отвергает любую запись,
     NoSpace,
     AlreadyExists,
@@ -60,8 +92,28 @@ pub struct FsStat {
 }
 
 pub trait VfsNode: Send + Sync {
+    fn watch_key(&self) -> Option<notify::Key> {
+        self.lock_identity()
+    }
+    fn notifications(&self) -> Option<&notify::Instance> {
+        None
+    }
     fn name(&self) -> &str;
     fn is_directory(&self) -> bool;
+    /// Identity of the owning filesystem instance for hard-link boundaries.
+    /// Zero means this node does not support cross-node hard links.
+    fn fs_identity(&self) -> u64 {
+        0
+    }
+    /// Является ли файловая система этого узла read-only.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    /// Магическое число файловой системы для Linux `statfs`/`fstatfs`.
+    /// `None` сохраняет совместимый fallback по `fs_stat()`.
+    fn fs_magic(&self) -> Option<i64> {
+        None
+    }
     /// Ёмкость ФС за этим узлом, если ФС её ведёт.
     fn fs_stat(&self) -> Option<FsStat> {
         None
@@ -90,6 +142,12 @@ pub trait VfsNode: Send + Sync {
         0
     }
 
+    /// Идентичность обычного файла для advisory locks. Только метаданные;
+    /// метод вызывается под локом fd и не должен делать I/O.
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        None
+    }
+
     /// Здесь возвращаются не биты прав (`0o7777`) с типом, а только девять бит
     fn mode(&self) -> u32 {
         if self.is_directory() {
@@ -111,6 +169,15 @@ pub trait VfsNode: Send + Sync {
 
     /// Сохраняет нового владельца. По умолчанию `NotSupported` (см.
     fn set_owner(&self, _uid: u32, _gid: u32) -> VfsResult<()> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn times(&self) -> Option<FileTimes> {
+        None
+    }
+
+    /// `None` оставляет соответствующее время неизменным внутри операции записи.
+    fn set_times(&self, _atime: Option<i64>, _mtime: Option<i64>, _ctime: i64) -> VfsResult<()> {
         Err(VfsError::NotSupported)
     }
 
@@ -193,7 +260,17 @@ pub trait VfsNode: Send + Sync {
         None
     }
 
-    /// Является ли узел `memfd` (единственный файловый тип с общими
+    /// Дисковая страница: I/O вне локов VM и fd. Временная ссылка живёт до
+    /// установки PTE либо отката mmap.
+    fn pin_file_page(&self, _index: u64) -> VfsResult<SharedPage> {
+        Err(VfsError::NotSupported)
+    }
+    fn sync_file(&self) -> VfsResult<()> {
+        self.sync();
+        Ok(())
+    }
+
+    /// Является ли узел `memfd`.
     fn is_memfd(&self) -> bool {
         false
     }
@@ -257,6 +334,24 @@ pub trait VfsNode: Send + Sync {
 // ─── /dev/null ────────────────────────────────────────────────────────────
 
 struct NullDevice;
+
+/// Одна ссылка на физический кадр файлового кэша, независимая от PTE.
+pub struct SharedPage(pub(crate) u64);
+
+impl SharedPage {
+    pub(crate) fn pin(frame: u64) -> Self {
+        crate::memory::pmm::cow_ref(frame);
+        Self(frame)
+    }
+}
+
+impl Drop for SharedPage {
+    fn drop(&mut self) {
+        if crate::memory::pmm::cow_unref(self.0) {
+            crate::memory::pmm::free_frame(self.0);
+        }
+    }
+}
 
 impl VfsNode for NullDevice {
     fn name(&self) -> &str {
@@ -406,11 +501,23 @@ struct MountNode {
 }
 
 impl VfsNode for MountNode {
+    fn watch_key(&self) -> Option<notify::Key> {
+        self.inner.watch_key()
+    }
+    fn fs_identity(&self) -> u64 {
+        self.inner.fs_identity()
+    }
     fn name(&self) -> &str {
         &self.name
     }
     fn is_directory(&self) -> bool {
         self.inner.is_directory()
+    }
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+    fn fs_magic(&self) -> Option<i64> {
+        self.inner.fs_magic()
     }
     fn fs_stat(&self) -> Option<FsStat> {
         self.inner.fs_stat()
@@ -433,6 +540,9 @@ impl VfsNode for MountNode {
     fn size(&self) -> u64 {
         self.inner.size()
     }
+    fn lock_identity(&self) -> Option<(usize, u64, u32)> {
+        self.inner.lock_identity()
+    }
     fn mode(&self) -> u32 {
         self.inner.mode()
     }
@@ -444,6 +554,12 @@ impl VfsNode for MountNode {
     }
     fn set_owner(&self, uid: u32, gid: u32) -> VfsResult<()> {
         self.inner.set_owner(uid, gid)
+    }
+    fn times(&self) -> Option<FileTimes> {
+        self.inner.times()
+    }
+    fn set_times(&self, atime: Option<i64>, mtime: Option<i64>, ctime: i64) -> VfsResult<()> {
+        self.inner.set_times(atime, mtime, ctime)
     }
     fn is_symlink(&self) -> bool {
         self.inner.is_symlink()
@@ -489,6 +605,12 @@ impl VfsNode for MountNode {
     }
     fn shared_page(&self, index: u64) -> Option<u64> {
         self.inner.shared_page(index)
+    }
+    fn pin_file_page(&self, index: u64) -> VfsResult<SharedPage> {
+        self.inner.pin_file_page(index)
+    }
+    fn sync_file(&self) -> VfsResult<()> {
+        self.inner.sync_file()
     }
     fn is_memfd(&self) -> bool {
         self.inner.is_memfd()
@@ -572,17 +694,20 @@ pub struct MountInfo {
     pub point: alloc::string::String,
     /// Имя драйвера ФС для третьего поля (`rootfs`, `ext2`, `proc`, ...).
     pub fs: &'static str,
+    /// Реальный режим точки монтирования, снятый с корневого VFS-узла.
+    pub read_only: bool,
 }
 
 static MOUNTS: Spinlock<Option<Vec<MountInfo>>> = Spinlock::new(None);
 
-fn record_mount(point: &str, fs: &'static str) {
+fn record_mount(point: &str, fs: &'static str, read_only: bool) {
     let mut mounts = MOUNTS.lock();
     let table = mounts.get_or_insert_with(Vec::new);
     table.retain(|entry| entry.point != point);
     table.push(MountInfo {
         point: alloc::string::String::from(point),
         fs,
+        read_only,
     });
 }
 
@@ -591,6 +716,27 @@ pub fn mount_snapshot() -> Vec<MountInfo> {
     let mut out = MOUNTS.lock().clone().unwrap_or_default();
     out.sort_by(|a, b| a.point.cmp(&b.point));
     out
+}
+
+/// Идентификатор из mountinfo в пределах одного снимка. Учитываем границы
+/// компонентов: `/tmpfile` не принадлежит точке `/tmp`.
+pub(crate) fn mount_id_for_path(mounts: &[MountInfo], path: &str) -> u64 {
+    if path.starts_with("/memfd:") {
+        return 0;
+    }
+    mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            let point = entry.point.as_str();
+            point == "/"
+                || path == point
+                || path
+                    .strip_prefix(point)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|(_, entry)| entry.point.len())
+        .map_or(0, |(index, _)| index as u64 + 1)
 }
 
 pub fn init() {
@@ -654,9 +800,9 @@ pub fn init() {
     });
     *ROOT_DIR.lock() = Some(Arc::clone(&root));
     *VFS_ROOT.lock() = Some(root as Arc<dyn VfsNode>);
-    record_mount("/", "rootfs");
-    record_mount("/dev", "devtmpfs");
-    record_mount("/tmp", "ramfs");
+    record_mount("/", "rootfs", false);
+    record_mount("/dev", "devtmpfs", false);
+    record_mount("/tmp", "ramfs", false);
     // Синтетический /proc монтируется здесь, а не в `boot::init_fs`, чтобы
     if let Err(e) = mount_at_named("/proc", procfs::root(), "proc") {
         crate::warn!("vfs: mounting /proc failed: {:?}", e);
@@ -687,6 +833,7 @@ pub fn mount_at_named(path: &str, node: Arc<dyn VfsNode>, fs: &'static str) -> V
         None => return Err(VfsError::NotFound),
     };
 
+    let read_only = node.is_read_only();
     let mount = Arc::new(MountNode {
         name: String::from(name),
         inner: node,
@@ -696,7 +843,7 @@ pub fn mount_at_named(path: &str, node: Arc<dyn VfsNode>, fs: &'static str) -> V
     children.retain(|c| c.name() != name);
     children.push(mount);
     drop(children);
-    record_mount(path.trim_end_matches('/'), fs);
+    record_mount(path.trim_end_matches('/'), fs, read_only);
     Ok(())
 }
 
@@ -786,6 +933,7 @@ pub fn lookup_path_walk_checked(
         nodes: alloc::vec![Arc::clone(&root)],
         root: 0,
         may_search,
+        io_error: false,
     };
     let id = link_walk::resolve(&mut nodes, path, follow_final)?;
     nodes
@@ -795,12 +943,55 @@ pub fn lookup_path_walk_checked(
         .ok_or(link_walk::WalkError::NotFound)
 }
 
+/// Syscall-путь обхода, который не смешивает отказ чтения каталога с
+/// отсутствующим именем. Публичный legacy-вариант выше сохраняет прежнюю
+/// сигнатуру для kernel-side потребителей.
+pub fn lookup_path_walk_checked_io(
+    path: &str,
+    follow_final: bool,
+    may_search: &dyn Fn(&Arc<dyn VfsNode>) -> bool,
+) -> Result<Arc<dyn VfsNode>, LookupWalkError> {
+    if !path.starts_with('/') {
+        return Err(LookupWalkError::Walk(link_walk::WalkError::NotFound));
+    }
+    let root = VFS_ROOT
+        .lock()
+        .clone()
+        .ok_or(LookupWalkError::Walk(link_walk::WalkError::NotFound))?;
+    let mut nodes = WalkNodes {
+        nodes: alloc::vec![Arc::clone(&root)],
+        root: 0,
+        may_search,
+        io_error: false,
+    };
+    let id = match link_walk::resolve(&mut nodes, path, follow_final) {
+        Ok(id) => id,
+        Err(_) if nodes.io_error => return Err(LookupWalkError::IoError),
+        Err(error) => return Err(LookupWalkError::Walk(error)),
+    };
+    if nodes.io_error {
+        return Err(LookupWalkError::IoError);
+    }
+    nodes
+        .nodes
+        .get(id)
+        .cloned()
+        .ok_or(LookupWalkError::Walk(link_walk::WalkError::NotFound))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupWalkError {
+    IoError,
+    Walk(link_walk::WalkError),
+}
+
 /// Интернер `Arc<dyn VfsNode>` за [`lookup_path_walk`].
 struct WalkNodes<'a> {
     nodes: alloc::vec::Vec<Arc<dyn VfsNode>>,
     root: usize,
     /// Решение о credential для каталога, который обход собирается искать.
     may_search: &'a dyn Fn(&Arc<dyn VfsNode>) -> bool,
+    io_error: bool,
 }
 
 impl WalkNodes<'_> {
@@ -829,7 +1020,18 @@ impl link_walk::LinkTree for WalkNodes<'_> {
     }
 
     fn lookup(&mut self, id: usize, name: &str) -> Option<usize> {
-        let child = self.nodes.get(id)?.lookup(name).ok()?;
+        let child = match self.nodes.get(id)?.lookup(name) {
+            Ok(child) => child,
+            Err(VfsError::IoError) => {
+                self.io_error = true;
+                return None;
+            }
+            Err(VfsError::ReadOnly) => {
+                self.io_error = true;
+                return None;
+            }
+            Err(_) => return None,
+        };
         Some(self.intern(child))
     }
 

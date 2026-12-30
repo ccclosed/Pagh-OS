@@ -5,7 +5,7 @@ Two things the e2e scripts cannot do, both needed to *see* what the kernel draws
 and to run the in-QEMU selftests without a human at the keyboard:
 
   * ``screendump`` — save the guest framebuffer (the pagh console, the status bar,
-    the ``paint`` window, the mouse cursor) as a PNG.  Works headless, so it needs
+    the desktop, and the mouse cursor) as a PNG.  Works headless, so it needs
     no display server: QEMU still emulates the VGA device and renders into its
     surface.
   * ``sendkey`` — type into the guest.  The pagh shell reads the **PS/2

@@ -3,6 +3,7 @@
 // Геометрия глиф-клетки и полоса status bar принадлежат framebuffer/шрифту:
 // VT раскладывается по клеткам, так что не должен заново объявлять размер, в котором рисуется.
 use crate::drivers::framebuffer::{CHAR_HEIGHT, CHAR_WIDTH, STATUS_BAR_HEIGHT};
+use crate::drivers::vt_utf8::{Decoder as Utf8Decoder, Outcome as Utf8Outcome};
 use crate::sync::spinlock::Spinlock;
 use alloc::vec::Vec;
 
@@ -11,14 +12,22 @@ const DEFAULT_BG: u32 = 0x000000;
 
 #[derive(Clone, Copy)]
 struct Cell {
-    ch: u8,
+    codepoint: u32,
     fg: u32,
     bg: u32,
+    width: u8,
+    flags: u8,
 }
 impl Cell {
     /// A blank cell in the given palette. The VT draws its own cells, so
     const fn blank(fg: u32, bg: u32) -> Self {
-        Self { ch: b' ', fg, bg }
+        Self {
+            codepoint: b' ' as u32,
+            fg,
+            bg,
+            width: 1,
+            flags: 0,
+        }
     }
 }
 
@@ -35,6 +44,10 @@ enum Es {
 }
 
 struct Vt {
+    primary: Option<Screen>,
+    cursor_visible: bool,
+    cursor_style: u8,
+    painted_cursor: Option<(usize, usize, u8)>,
     cols: usize,
     rows: usize,
     /// Palette of a blank/erased cell (the console's colours when the VT was
@@ -55,6 +68,18 @@ struct Vt {
     inter: u8,
     inter2: u8,
     osc_buf: Vec<u8>,
+    /// At most one incomplete scalar, retained across write() boundaries.
+    utf8: Utf8Decoder,
+}
+
+/// Снимок основного экрана на время DECSET 1049. CSI s/u внутри приложения
+/// работает со своей парой сохранённых координат.
+struct Screen {
+    cells: Vec<Cell>,
+    cursor: (usize, usize),
+    saved: (usize, usize),
+    colors: (u32, u32),
+    scroll: (usize, usize),
 }
 
 fn ansi256(n: u32) -> u32 {
@@ -93,6 +118,10 @@ fn ansi256(n: u32) -> u32 {
 impl Vt {
     fn new(cols: usize, rows: usize, default_fg: u32, default_bg: u32) -> Self {
         Self {
+            primary: None,
+            cursor_visible: true,
+            cursor_style: 0,
+            painted_cursor: None,
             cols,
             rows,
             default_fg,
@@ -112,6 +141,7 @@ impl Vt {
             inter: 0,
             inter2: 0,
             osc_buf: Vec::new(),
+            utf8: Utf8Decoder::new(),
         }
     }
     fn idx(&self, x: usize, y: usize) -> usize {
@@ -125,23 +155,48 @@ impl Vt {
         self.cells[self.idx(x, y)]
     }
     fn put(&mut self, x: usize, y: usize, c: Cell) {
+        self.clear_pair_at(x, y);
+        self.put_raw(x, y, c);
+    }
+
+    fn put_raw(&mut self, x: usize, y: usize, c: Cell) {
         let i = self.idx(x, y);
         self.cells[i] = c;
         // `draw_cell`, а не `draw_glyph_px`: VT-клетка обязана попасть в модель
         // консоли (символ/цвет/фон). Иначе выделение мышью перерисовывало эту
         // клетку из модели, где стоял пробел, и затирало ANSI-арт.
         crate::drivers::framebuffer::with(|fb| {
-            fb.draw_cell(x, y, c.ch, c.fg, c.bg);
+            fb.draw_codepoint_cell(x, y, c.codepoint, c.fg, c.bg, c.width, c.flags);
         });
-        crate::drivers::vtsurface::publish_vt_cell(x, y, c.ch, c.fg, c.bg);
+        crate::drivers::vtsurface::publish_vt_cell(x, y, c.codepoint, c.fg, c.bg, c.width, c.flags);
+    }
+
+    /// Replacing either half of a wide cell clears its partner first.
+    fn clear_pair_at(&mut self, x: usize, y: usize) {
+        let cell = self.get(x, y);
+        let blank = self.blank();
+        if cell.flags & crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT != 0 {
+            if x > 0 {
+                self.put_raw(x - 1, y, blank);
+            }
+            self.put_raw(x, y, blank);
+        } else if cell.width == 2 {
+            self.put_raw(x, y, blank);
+            if x + 1 < self.cols {
+                self.put_raw(x + 1, y, blank);
+            }
+        } else {
+            self.put_raw(x, y, blank);
+        }
     }
 
     /// Опубликовать позицию курсора/scroll region в `/dev/vtconsole0`.
     fn publish_cursor(&self) {
         crate::drivers::vtsurface::publish_vt_cursor(
-            self.cx as u16,
+            self.cx.min(self.cols - 1) as u16,
             self.cy as u16,
-            true,
+            self.cursor_visible,
+            self.cursor_style,
             self.scroll_top as u16,
             self.scroll_bot as u16,
         );
@@ -153,15 +208,37 @@ impl Vt {
         for row in 0..self.rows {
             for col in 0..self.cols {
                 let c = self.get(col, row);
-                cells.push((c.ch, c.fg, c.bg));
+                cells.push((c.codepoint, c.fg, c.bg, c.width, c.flags));
             }
         }
         crate::drivers::vtsurface::publish_vt_full(
             &cells,
             self.cols as u16,
             self.rows as u16,
-            self.cx as u16,
+            self.cx.min(self.cols - 1) as u16,
             self.cy as u16,
+            self.cursor_visible,
+            self.cursor_style,
+            self.scroll_top as u16,
+            self.scroll_bot as u16,
+        );
+    }
+
+    fn publish_full_screen(&self) {
+        let mut cells = alloc::vec::Vec::with_capacity(self.cells.len());
+        cells.extend(
+            self.cells
+                .iter()
+                .map(|c| (c.codepoint, c.fg, c.bg, c.width, c.flags)),
+        );
+        crate::drivers::vtsurface::publish_vt_full(
+            &cells,
+            self.cols as u16,
+            self.rows as u16,
+            self.cx.min(self.cols - 1) as u16,
+            self.cy as u16,
+            self.cursor_visible,
+            self.cursor_style,
             self.scroll_top as u16,
             self.scroll_bot as u16,
         );
@@ -171,7 +248,7 @@ impl Vt {
             for col in 0..self.cols {
                 let c = self.get(col, row);
                 crate::drivers::framebuffer::with(|fb| {
-                    fb.draw_cell(col, row, c.ch, c.fg, c.bg);
+                    fb.draw_codepoint_cell(col, row, c.codepoint, c.fg, c.bg, c.width, c.flags);
                 });
             }
         }
@@ -230,19 +307,20 @@ impl Vt {
     fn erase_disp(&mut self, m: u32) {
         let (s, e) = match m {
             0 => (self.cy * self.cols + self.cx, self.rows * self.cols),
-            1 => (0, self.cy * self.cols + self.cx + 1),
+            1 => (0, self.cy * self.cols + (self.cx + 1).min(self.cols)),
             _ => (0, self.rows * self.cols),
         };
         for i in s..e.min(self.cells.len()) {
             self.cells[i] = self.blank();
         }
+        self.normalize_all_rows();
         self.paint_all();
         self.publish_full();
     }
     fn erase_line(&mut self, m: u32) {
         let (s, e) = match m {
             0 => (self.cx, self.cols),
-            1 => (0, self.cx + 1),
+            1 => (0, (self.cx + 1).min(self.cols)),
             _ => (0, self.cols),
         };
         for col in s..e {
@@ -256,18 +334,78 @@ impl Vt {
             self.cy += 1;
         }
     }
-    fn put_char(&mut self, b: u8) {
-        if self.cx >= self.cols {
+    /// Write one scalar using the shared terminal's deterministic width table.
+    fn put_char(&mut self, codepoint: u32) {
+        let scalar_width = crate::drivers::unicode::width(codepoint);
+        if scalar_width == 0 {
+            return;
+        }
+        let width = if scalar_width == 2 && self.cols > 1 {
+            2
+        } else {
+            1
+        };
+        if self.cx >= self.cols || (width == 2 && self.cx + 1 >= self.cols) {
             self.cx = 0;
             self.newline();
         }
-        let c = Cell {
-            ch: b,
+
+        self.clear_pair_at(self.cx, self.cy);
+        if width == 2 {
+            self.clear_pair_at(self.cx + 1, self.cy);
+        }
+        let lead = Cell {
+            codepoint,
             fg: self.fg,
             bg: self.bg,
+            width: width as u8,
+            flags: 0,
         };
-        self.put(self.cx, self.cy, c);
-        self.cx += 1;
+        self.put_raw(self.cx, self.cy, lead);
+        if width == 2 {
+            self.put_raw(
+                self.cx + 1,
+                self.cy,
+                Cell {
+                    codepoint: b' ' as u32,
+                    fg: self.fg,
+                    bg: self.bg,
+                    width: 1,
+                    flags: crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT,
+                },
+            );
+        }
+        self.cx += width;
+    }
+
+    /// Remove orphaned halves after a bulk edit. Skip intact pairs together.
+    fn normalize_row(&mut self, row: usize) {
+        use crate::drivers::vt_abi::CELL_FLAG_WIDE_CONT;
+
+        let blank = self.blank();
+        let start = self.idx(0, row);
+        let cells = &mut self.cells[start..start + self.cols];
+        let mut col = 0;
+        while col < cells.len() {
+            if cells[col].width == 2
+                && cells
+                    .get(col + 1)
+                    .is_some_and(|next| next.flags & CELL_FLAG_WIDE_CONT != 0)
+            {
+                col += 2;
+                continue;
+            }
+            if cells[col].width == 2 || cells[col].flags & CELL_FLAG_WIDE_CONT != 0 {
+                cells[col] = blank;
+            }
+            col += 1;
+        }
+    }
+
+    fn normalize_all_rows(&mut self) {
+        for row in 0..self.rows {
+            self.normalize_row(row);
+        }
     }
     fn sgr(&mut self) {
         let mut i = 0;
@@ -381,6 +519,11 @@ impl Vt {
             b'P' => {
                 let n = (self.p(0, 1) as usize).min(self.cols - self.cx);
                 let blank = self.blank();
+                // A deletion starting on a continuation must also repaint its lead.
+                // Otherwise a shifted continuation could attach to the wrong glyph.
+                if n != 0 && self.cx > 0 && self.get(self.cx - 1, self.cy).width == 2 {
+                    self.put_raw(self.cx - 1, self.cy, blank);
+                }
                 for col in self.cx..self.cols {
                     let c = if col + n < self.cols {
                         self.get(col + n, self.cy)
@@ -390,6 +533,7 @@ impl Vt {
                     let i = self.idx(col, self.cy);
                     self.cells[i] = c;
                 }
+                self.normalize_row(self.cy);
                 for col in self.cx..self.cols {
                     self.blit(col, self.cy);
                 }
@@ -435,12 +579,59 @@ impl Vt {
             _ => {}
         }
     }
+    fn alternate(&mut self, on: bool) {
+        if on {
+            if self.primary.is_some() {
+                return;
+            }
+            // Shell тоже пишет в модель fb, обходя VT.
+            if let Some(snap) = crate::drivers::framebuffer::with(|fb| fb.text_snapshot()) {
+                if snap.cols == self.cols && snap.rows == self.rows {
+                    for (dst, (codepoint, fg, bg, width, flags)) in
+                        self.cells.iter_mut().zip(snap.cells)
+                    {
+                        *dst = Cell {
+                            codepoint,
+                            fg,
+                            bg,
+                            width,
+                            flags,
+                        };
+                    }
+                }
+            }
+            let blank = self.blank();
+            self.primary = Some(Screen {
+                cells: core::mem::replace(&mut self.cells, alloc::vec![blank;self.rows*self.cols]),
+                cursor: (self.cx, self.cy),
+                saved: (self.saved_cx, self.saved_cy),
+                colors: (self.fg, self.bg),
+                scroll: (self.scroll_top, self.scroll_bot),
+            });
+            (self.cx, self.cy) = (0, 0);
+            (self.scroll_top, self.scroll_bot) = (0, self.rows - 1);
+            self.publish_full_screen();
+        } else if let Some(old) = self.primary.take() {
+            self.cells = old.cells;
+            (self.cx, self.cy) = old.cursor;
+            (self.saved_cx, self.saved_cy) = old.saved;
+            (self.fg, self.bg) = old.colors;
+            (self.scroll_top, self.scroll_bot) = old.scroll;
+            self.publish_full_screen();
+        } else {
+            return;
+        }
+        self.paint_all();
+        self.publish_full();
+    }
     // Dispatch a completed CSI, answering interrogation
     fn csi_final(&mut self, f: u8) {
         match (self.inter, self.inter2, f) {
             (b'?', b'$', b'p') => {
-                // DECRQM (private): "not recognized"
-                let s = alloc::format!("\x1b[?{};0$y", self.params[0]);
+                // DECRQM: 1 = set, 2 = reset, 0 = unknown.
+                let mode = self.params[0];
+                let status = MOUSE[super::session::current()].lock().status(mode);
+                let s = alloc::format!("\x1b[?{mode};{status}$y");
                 respond(s.as_bytes());
             }
             (0, b'$', b'p') => {
@@ -468,8 +659,39 @@ impl Vt {
             (b'>', 0, b'q') => {
                 respond(b"\x1bP>|PaghVT 16.3\x1b\\");
             } // XTVERSION
-            (0, b' ', b'q') => {} // DECSCUSR (cursor shape) - ignored
-            (b'?', 0, b'h') | (b'?', 0, b'l') => {} // DEC private modes - ignored
+            // DECSCUSR: VT ABI различает формы, пока без мигания.
+            (0, b' ', b'q') => {
+                let style = match self.params[0] {
+                    0..=2 => Some(0),
+                    3 | 4 => Some(1),
+                    5 | 6 => Some(2),
+                    _ => None,
+                };
+                if let Some(style) = style {
+                    self.cursor_style = style;
+                    self.publish_cursor();
+                }
+            }
+            (b'?', 0, b'h') | (b'?', 0, b'l') => {
+                for i in 0..self.np {
+                    match self.params[i] {
+                        25 => {
+                            self.cursor_visible = f == b'h';
+                            self.publish_cursor();
+                        }
+                        mode @ (1000 | 1002 | 1003 | 1006) => {
+                            MOUSE[super::session::current()].lock().set_mode(
+                                mode,
+                                f == b'h',
+                                self.cols,
+                                self.rows,
+                            );
+                        }
+                        1049 => self.alternate(f == b'h'),
+                        _ => {}
+                    }
+                }
+            }
             (0, 0, _) => {
                 self.csi(f);
             }
@@ -488,15 +710,64 @@ impl Vt {
     fn blit(&self, x: usize, y: usize) {
         let c = self.get(x, y);
         crate::drivers::framebuffer::with(|fb| {
-            fb.draw_cell(x, y, c.ch, c.fg, c.bg);
+            fb.draw_codepoint_cell(x, y, c.codepoint, c.fg, c.bg, c.width, c.flags);
         });
+        crate::drivers::vtsurface::publish_vt_cell(x, y, c.codepoint, c.fg, c.bg, c.width, c.flags);
     }
-    pub fn feed(&mut self, b: u8) {
-        self.feed_inner(b);
-        self.publish_cursor();
+    // Каретка — оверлей: убрать до изменения сетки и вернуть один раз за
+    // write, даже когда приложение пишет только CSI, без печатных символов.
+    fn paint_cursor(&mut self, show: bool) {
+        let wanted = (show && self.cursor_visible && self.primary.is_some()).then_some((
+            self.cx.min(self.cols - 1),
+            self.cy,
+            self.cursor_style,
+        ));
+        if let Some((col, row, old_style)) = self.painted_cursor {
+            let needs_restore =
+                wanted.is_none_or(|(x, y, style)| (x, y) != (col, row) || style != old_style);
+            if needs_restore {
+                crate::drivers::framebuffer::with(|fb| fb.paint_vt_cursor(col, row, None));
+            }
+        }
+        if let Some((col, row, style)) = wanted {
+            crate::drivers::framebuffer::with(|fb| fb.paint_vt_cursor(col, row, Some(style)));
+        }
+        self.painted_cursor = wanted;
+    }
+
+    /// Finish at a control boundary or when handing output back to the shell,
+    /// never at a write() boundary (a scalar may be split between syscalls).
+    fn finish_utf8(&mut self) {
+        if let Some(codepoint) = self.utf8.finish() {
+            self.put_char(codepoint);
+        }
+    }
+
+    fn feed_utf8(&mut self, b: u8) {
+        let mut byte = Some(b);
+        while let Some(current) = byte.take() {
+            byte = match self.utf8.feed(current) {
+                Utf8Outcome::Scalar(codepoint) => {
+                    self.put_char(codepoint);
+                    None
+                }
+                Utf8Outcome::Replacement => {
+                    self.put_char('\u{FFFD}' as u32);
+                    None
+                }
+                Utf8Outcome::Incomplete => None,
+                Utf8Outcome::ReplacementAndReprocess => {
+                    self.put_char('\u{FFFD}' as u32);
+                    Some(current)
+                }
+            };
+        }
     }
 
     fn feed_inner(&mut self, b: u8) {
+        if self.state == Es::Normal && self.utf8.pending() && !(0x80..=0xBF).contains(&b) {
+            self.finish_utf8();
+        }
         match self.state {
             Es::Normal => match b {
                 0x07 => {} // BEL
@@ -519,9 +790,10 @@ impl Vt {
                 0x1B => {
                     self.state = Es::Esc;
                 }
-                0x20..=0x7E | 0x80..=0xFF => {
-                    self.put_char(b);
+                0x20..=0x7E => {
+                    self.put_char(b as u32);
                 }
+                0x80..=0xFF => self.feed_utf8(b),
                 _ => {}
             },
             Es::Esc => match b {
@@ -653,6 +925,28 @@ pub fn take_input_responses() -> Vec<u8> {
 
 static VT: Spinlock<Option<Vt>> = Spinlock::new(None);
 
+// inputd delivers each packet here, including a complete click between two
+// read() calls. It must never acquire the renderer lock or format a string.
+use super::vt_mouse_report::Reports;
+static MOUSE: [Spinlock<Reports>; super::session_route::MAX_SESSIONS] =
+    [const { Spinlock::new(Reports::new()) }; super::session_route::MAX_SESSIONS];
+
+pub(super) fn mouse_packet(session: usize, x: usize, y: usize, buttons: u32, wheel: i32) {
+    MOUSE[session].lock().feed(x, y, buttons, wheel);
+}
+
+pub(crate) fn mouse_ready(session: usize) -> bool {
+    MOUSE[session].lock().ready()
+}
+
+pub(crate) fn read_mouse(session: usize, out: &mut [u8]) -> usize {
+    MOUSE[session].lock().read(out)
+}
+
+pub(super) fn reset_mouse(session: usize) {
+    *MOUSE[session].lock() = Reports::new();
+}
+
 /// Make sure the VT emulator exists, without disturbing what is on screen.
 /// MUST agree on the origin: text cell `(col, row)` is pixel (`col*CHAR_WIDTH`,
 pub fn ensure() {
@@ -694,10 +988,20 @@ pub fn cursor_from_console() {
 
 /// Hand the console cursor back at the VT's current cell, so the shell's next
 pub fn cursor_to_console() {
+    // A job can exit without sending DECRST. Do not leak to the next job.
+    reset_mouse(super::session::current());
     let (col, row) = {
-        let g = VT.lock();
-        match g.as_ref() {
-            Some(vt) => (vt.cx, vt.cy),
+        let mut g = VT.lock();
+        match g.as_mut() {
+            Some(vt) => {
+                vt.paint_cursor(false);
+                vt.finish_utf8();
+                vt.alternate(false);
+                vt.cursor_visible = true;
+                vt.cursor_style = 0;
+                vt.publish_cursor();
+                (vt.cx, vt.cy)
+            }
             None => return,
         }
     };
@@ -718,9 +1022,12 @@ pub fn write(bytes: &[u8]) {
     {
         let mut g = VT.lock();
         if let Some(vt) = g.as_mut() {
+            vt.paint_cursor(false);
             for &b in bytes {
-                vt.feed(b);
+                vt.feed_inner(b);
             }
+            vt.publish_cursor();
+            vt.paint_cursor(true);
         }
     }
     if VT.lock().is_none() {

@@ -247,11 +247,27 @@ fn recorded_on(dev: &dyn BlockDevice) -> Option<mount_choice::Choice> {
 }
 
 /// Persist the operator's answer on the volume the boot path just mounted.
+/// Only a live, writable volume with a confirmed pagh ext2 journal may hold it.
 /// must not rewrite the history, and a marker that is already there is proof the
 pub fn record_choice(dev: &dyn BlockDevice, action: MountAction) -> bool {
+    if dev.is_dead() || dev.is_read_only() {
+        crate::warn!(
+            "fs: refusing to record the mount choice on unavailable or read-only device {}; the disk menu will ask again",
+            dev.name()
+        );
+        return false;
+    }
+    if !crate::fs::ext2::Ext2Fs::is_pagh_volume(dev) {
+        crate::warn!(
+            "fs: refusing to record the mount choice on non-pagh volume {}; the disk menu will ask again",
+            dev.name()
+        );
+        return false;
+    }
+
     let mut sector = [0u8; mount_choice::SECTOR_BYTES];
     if dev
-        .read_block(mount_choice::MARKER_SECTOR, &mut sector)
+        .read_exact(mount_choice::MARKER_SECTOR, &mut sector)
         .is_err()
     {
         crate::warn!(
@@ -280,7 +296,7 @@ pub fn record_choice(dev: &dyn BlockDevice, action: MountAction) -> bool {
     };
     if !choice.encode(&mut sector)
         || dev
-            .write_block(mount_choice::MARKER_SECTOR, &sector)
+            .write_exact(mount_choice::MARKER_SECTOR, &sector)
             .is_err()
     {
         crate::warn!(
@@ -290,7 +306,7 @@ pub fn record_choice(dev: &dyn BlockDevice, action: MountAction) -> bool {
         return false;
     }
     // Best effort: the marker only has to be durable enough to outlive the next
-    let _ = dev.flush();
+    let _ = dev.flush_checked();
     crate::info!(
         "fs: mount choice recorded on {} ({})",
         dev.name(),

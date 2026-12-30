@@ -12,6 +12,9 @@ pub const SCM_MAX_FD: usize = 253;
 
 /// `sizeof(struct msghdr)` на x86_64: имя 8 + выравнивание 8 + iov 16/
 pub const MSGHDR_SIZE: usize = 56;
+/// x86-64 `mmsghdr`: msghdr, u32 msg_len, 4 байта выравнивания.
+pub const MMSGHDR_SIZE: u64 = 64;
+pub const MMSG_LEN_OFF: u64 = MSGHDR_SIZE as u64;
 /// `sizeof(struct cmsghdr)`: `size_t cmsg_len` + `int cmsg_level` + `int cmsg_type`.
 pub const CMSGHDR_SIZE: usize = 16;
 /// `sizeof(struct iovec)`.
@@ -26,6 +29,8 @@ pub const INT_MAX: u64 = 0x7fff_ffff;
 
 /// `MSG_CTRUNC`: на приёме часть ancillary data не поместилась в буфер.
 pub const MSG_CTRUNC: u32 = 0x8;
+/// Датаграмма не поместилась; как входной флаг запрашивает полную длину.
+pub const MSG_TRUNC: u32 = 0x20;
 /// `MSG_DONTWAIT`: разовая неблокирующая операция.
 pub const MSG_DONTWAIT: u32 = 0x40;
 /// `MSG_EOR`: на SOCK_STREAM семантика конца записи, принимается как no-op.
@@ -106,10 +111,10 @@ pub fn decode_send_control(control: &[u8]) -> Result<Vec<i32>, ControlError> {
             }
         }
         let step = cmsg_align(cmsg_len);
-        if step < cmsg_len || off + step < off {
+        if step < cmsg_len {
             return Err(ControlError::Malformed);
         }
-        off += step;
+        off = off.checked_add(step).ok_or(ControlError::Malformed)?;
     }
     Ok(fds)
 }

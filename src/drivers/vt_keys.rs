@@ -31,8 +31,18 @@ impl KeyParser {
     /// Скормить порцию VT-байтов, вызывая `sink` для каждого скан-кода.
     pub fn feed(&mut self, bytes: &[u8], sink: &mut dyn FnMut(u8)) {
         for &b in bytes {
-            self.push(b, sink);
+            self.feed_byte(b, sink);
         }
+        self.finish_chunk(sink);
+    }
+
+    /// Скормить байт потока, не завершая одиночный ESC на границе записи.
+    pub(crate) fn feed_byte(&mut self, b: u8, sink: &mut dyn FnMut(u8)) {
+        self.push(b, sink);
+    }
+
+    /// Завершить запись: одиночный ESC — клавиша, а не незаконченный CSI.
+    pub(crate) fn finish_chunk(&mut self, sink: &mut dyn FnMut(u8)) {
         // Одиночный Esc в конце write — это нажатие Esc, а не начало CSI:
         if self.len == 1 && self.pending[0] == 0x1B {
             self.emit_key(0x01, false, sink);

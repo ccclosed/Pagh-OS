@@ -433,26 +433,32 @@ pub fn format_uptime(ticks: u64, tick_hz: u64) -> Vec<u8> {
 // ─── таблица монтирования ───────────────────────────────────────────────────
 
 /// Рендерит `/proc/*/mountinfo` (Linux-подмножество 36 полей mountinfo).
-pub fn format_mountinfo(mounts: &[(&str, &str)]) -> Vec<u8> {
+/// Третий элемент записи — реальный режим точки монтирования.
+pub fn format_mountinfo(mounts: &[(&str, &str, bool)]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (index, (point, fs)) in mounts.iter().enumerate() {
+    for (index, (point, fs, read_only)) in mounts.iter().enumerate() {
         let id = index + 1;
         let parent = if index == 0 { id } else { 1 };
+        let mode = if *read_only { "ro" } else { "rw" };
         push(
             &mut out,
-            format_args!("{id} {parent} 0:0 / {} rw - {} {} rw\n", point, fs, fs),
+            format_args!(
+                "{id} {parent} 0:0 / {} {mode} - {} {} {mode}\n",
+                point, fs, fs
+            ),
         );
     }
     out
 }
 
 /// Рендерит `/proc/mounts` / `/proc/self/mounts`.
-pub fn format_mounts(mounts: &[(&str, &str)]) -> Vec<u8> {
+pub fn format_mounts(mounts: &[(&str, &str, bool)]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (point, fs) in mounts {
+    for (point, fs, read_only) in mounts {
+        let mode = if *read_only { "ro" } else { "rw" };
         push(
             &mut out,
-            format_args!("{} {} {} rw 0 0\n", point, point, fs),
+            format_args!("{} {} {} {mode} 0 0\n", point, point, fs),
         );
     }
     out
@@ -629,7 +635,7 @@ pub struct FileSystemEntry {
 
 /// Драйверы ФС, присутствующие в этой сборке, в задокументированном порядке.
 /// таблица *и есть* реестр — добавление или удаление драйвера обязано обновлять
-pub const FILESYSTEMS: [FileSystemEntry; 3] = [
+pub const FILESYSTEMS: [FileSystemEntry; 6] = [
     FileSystemEntry {
         nodev: true,
         name: "proc",
@@ -641,6 +647,18 @@ pub const FILESYSTEMS: [FileSystemEntry; 3] = [
     FileSystemEntry {
         nodev: false,
         name: "ext2",
+    },
+    FileSystemEntry {
+        nodev: false,
+        name: "vfat",
+    },
+    FileSystemEntry {
+        nodev: false,
+        name: "iso9660",
+    },
+    FileSystemEntry {
+        nodev: false,
+        name: "exfat",
     },
 ];
 

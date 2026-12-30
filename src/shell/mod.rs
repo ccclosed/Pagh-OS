@@ -20,11 +20,12 @@ pub(crate) mod keys;
 pub(crate) mod lxpath;
 pub(crate) mod nano;
 pub(crate) mod nano_config;
-pub(crate) mod paint;
 pub(crate) mod path;
+mod pipeline;
 pub(crate) mod shadow;
 // Pure `ppkg install` progress model/renderers (host-tested in
 pub(crate) mod ppkg_progress;
+#[cfg(feature = "kernel_pkg_reference")]
 mod progress;
 pub(crate) mod registry;
 pub(crate) mod render;
@@ -117,6 +118,22 @@ fn list_candidates(
 
 /// Выполнить строку команды через диспетчеризацию по реестру команд.
 fn execute_command(cmd: &str) {
+    if cmd.contains('|') {
+        match pipeline::parse(cmd) {
+            Err(e) => render::error_line(&format!("pipeline: {}", e)),
+            Ok(commands) => {
+                for stages in commands {
+                    if stages.len() == 1 {
+                        let parts: Vec<_> = stages[0].iter().map(String::as_str).collect();
+                        execute_words(&parts);
+                    } else {
+                        commands::run_pipeline(&stages);
+                    }
+                }
+            }
+        }
+        return;
+    }
     // Минимальная цепочка `&&`: выполнять части последовательно, останавливаясь
     if cmd.contains("&&") {
         for part in cmd.split("&&") {
@@ -127,6 +144,10 @@ fn execute_command(cmd: &str) {
         return;
     }
     let parts: Vec<&str> = cmd.trim().split_whitespace().collect();
+    execute_words(&parts);
+}
+
+fn execute_words(parts: &[&str]) {
     if parts.is_empty() {
         return;
     }
@@ -143,7 +164,7 @@ fn execute_command(cmd: &str) {
             session, name
         ));
     }
-    dispatch_command(name, args, &parts);
+    dispatch_command(name, args, parts);
     if window {
         crate::drivers::serial::diag_line(&format!(
             "[DIAG] window session={} done={}",
@@ -334,12 +355,6 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
     let mut decoder = keys::Decoder::new();
     let mut history = history::History::new();
 
-    // Поставить курсор мыши в центр экрана и подготовить status bar. Оверлей
-    let (fw, fh) = crate::drivers::framebuffer::dimensions();
-    if fw != 0 {
-        crate::drivers::cursor::move_to(fw / 2, fh / 2);
-    }
-
     // Протолкнуть сохранённую тему в драйверы до первого промпта. Без этого
     theme::apply();
 
@@ -366,7 +381,7 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
         // Промпт с учётом CWD, например `pagh:/> ` (R5.1–R5.3).
         render::prompt(&path::cwd());
         // Отбросить пакеты колеса, сгенерированные, пока клавиатурой/экраном
-        // владела команда (`paint`, `nano`, полноэкранная программа): они не для
+        // владела команда (`nano`, полноэкранная программа): они не для
         last_wheel = crate::drivers::ps2_mouse::poll().wheel;
 
         // Свежий редактор на каждый промпт; `shown` отслеживает ширину отрисованного ввода.
@@ -397,7 +412,8 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
             let ticks = crate::task::scheduler::ticks();
             let secs = ticks / crate::arch::x86_64::apic::TICK_HZ;
             let blink = caret::Caret::blink_on(ticks);
-            let key_pending = crate::drivers::ps2_kbd::has_scancode();
+            let key_pending = crate::drivers::ps2_kbd::has_scancode()
+                || crate::drivers::vtinput::has_input_for(session);
             if !key_pending
                 && mouse.seq == last_mouse_seq
                 && secs == last_secs
@@ -408,9 +424,6 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
             last_mouse_seq = mouse.seq;
             last_secs = secs;
             last_blink = blink;
-
-            // Живой оверлей: убрать стрелку на этот проход, перерисовать status
-            crate::drivers::cursor::hide_deferred();
 
             // Колесо мыши: один щелчок прокручивает консоль на три текстовые
             let wheel_delta = mouse.wheel.wrapping_sub(last_wheel);
@@ -479,13 +492,7 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
             }
 
             let mut entered = false;
-            while let Some(scancode) = try_read_scancode() {
-                // Неподдерживаемые / mid-prefix / break-коды декодируются в None
-                let event = match decoder.feed(scancode) {
-                    Some(e) => e,
-                    None => continue,
-                };
-
+            while let Some(event) = try_read_key_event(&mut decoder) {
                 // PageUp/PageDown — клавиши прокрутки консоли; любая другая
                 let scroll_key = matches!(event, keys::KeyEvent::PageUp | keys::KeyEvent::PageDown);
                 if !scroll_key && console_scrolled() {
@@ -664,10 +671,7 @@ pub(crate) fn shell_main_session(session: usize) -> ! {
                     && caret::Caret::blink_on(crate::task::scheduler::ticks());
                 caret.place(cell, blink);
             }
-            // Сначала запушить нарисованное за проход, затем нарисовать стрелку
             let _ = status_dirty;
-            // Нарисовать стрелку в тот же shadow-кадр и запушить оба сразу:
-            crate::drivers::cursor::place_deferred(mouse.x, mouse.y);
             crate::drivers::framebuffer::flush();
         }
     }
@@ -715,9 +719,26 @@ fn caret_cell(editor: &editor::LineEditor) -> Option<caret::Cell> {
     caret::Caret::cell_for(console_cell, editor, cols)
 }
 
-/// Попробовать прочитать сканкод клавиатуры **текущей консольной сессии**.
-pub(super) fn try_read_scancode() -> Option<u8> {
-    crate::drivers::ps2_kbd::take_scancode()
+/// Read one logical key/text event, merging VT UTF-8 input with physical keys.
+fn try_read_key_event(decoder: &mut keys::Decoder) -> Option<keys::KeyEvent> {
+    loop {
+        match crate::drivers::vtinput::take_input_event_for(crate::drivers::session::current()) {
+            Some(crate::drivers::vt_text::Event::Text(ch)) => {
+                return Some(keys::KeyEvent::Char(ch));
+            }
+            Some(crate::drivers::vt_text::Event::Scancode(scancode)) => {
+                if let Some(event) = decoder.feed(scancode) {
+                    return Some(event);
+                }
+                continue;
+            }
+            None => {}
+        }
+        let scancode = crate::drivers::ps2_kbd::take_scancode()?;
+        if let Some(event) = decoder.feed(scancode) {
+            return Some(event);
+        }
+    }
 }
 
 /// Показывает ли консоль историю вместо живого низа.
