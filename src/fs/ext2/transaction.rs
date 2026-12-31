@@ -18,6 +18,7 @@ pub(super) struct Tx<'a> {
     _tx_guard: MutexGuard<'a, ImageCache>,
     sb: Ext2SuperBlock,
     gds: Vec<Ext2GroupDesc>,
+    changed: ::alloc::collections::BTreeSet<u32>,
     dirty: BTreeMap<u64, Vec<u8>>,
     /// Номера блоков данных файла в `dirty` (ordered mode).
     data: ::alloc::collections::BTreeSet<u64>,
@@ -47,6 +48,7 @@ impl<'a> Tx<'a> {
             _tx_guard,
             sb,
             gds,
+            changed: Default::default(),
             dirty: BTreeMap::new(),
             data: ::alloc::collections::BTreeSet::new(),
         }
@@ -203,6 +205,7 @@ impl<'a> Tx<'a> {
 
     pub(super) fn write_inode(&mut self, ino: u32, inode: &Ext2Inode) -> Result<(), FsError> {
         let (block, off) = inode_location(&self.sb, &self.gds, ino)?;
+        self.changed.insert(ino);
         self._tx_guard.retain(|(i, _, _)| *i != ino);
         let b = self.block(block)?;
         // SAFETY: inode_location проверяет номер и вычисляет слот внутри блока BS.
@@ -338,6 +341,35 @@ impl<'a> Tx<'a> {
 
     /// Обновить sb и дескрипторы, записать данные, затем метаданные в WAL.
     pub(super) fn commit(mut self) -> Result<(), FsError> {
+        // tx_lock сериализует писателей. На диске уже могут измениться блоки,
+        // даже если commit вернёт ошибку. Старый промах не должен заполнить кэш.
+        {
+            let mut cache = self.fs.metadata.lock();
+            cache.epoch = cache.epoch.wrapping_add(1);
+            for ino in &self.changed {
+                cache.inodes.remove(ino);
+                // При изменении каталога сбрасываем и отрицательные ответы.
+                while let Some((dir, name)) = cache
+                    .names
+                    .range((*ino, String::new())..)
+                    .next()
+                    .map(|(k, _)| k.clone())
+                {
+                    if dir != *ino {
+                        break;
+                    }
+                    cache.names.remove(&(dir, name));
+                }
+            }
+        }
+        let fs = self.fs;
+        let result = self.commit_blocks();
+        let mut cache = fs.metadata.lock();
+        cache.epoch = cache.epoch.wrapping_add(1);
+        result
+    }
+
+    fn commit_blocks(&mut self) -> Result<(), FsError> {
         {
             let sb = self.sb;
             let b0 = self.block(0)?;
@@ -384,7 +416,7 @@ impl<'a> Tx<'a> {
         // Публикуем новый суперблок / групповые дескрипторы.
         let mut inner = self.fs.inner.lock();
         inner.sb = self.sb;
-        inner.gds = self.gds;
+        inner.gds = core::mem::take(&mut self.gds);
         Ok(())
     }
 }
