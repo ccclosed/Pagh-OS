@@ -155,6 +155,12 @@ RX-поллинг по биту `STATUS.DD`; TX: копия в слот-буфе
 + reconcile на `unshare`. Весь доступ — под одним `Spinlock` на время обмена.
 
 ### NVMe
+
+Физическую базу BAR0 декодирует `pci/bar.rs`, общий с xHCI. Для 64-битного
+BAR проверяется полный адрес: OVMF может разместить регистры по адресу
+`0x70_0000_0000` с нулевой младшей частью. Для 32-битного BAR значение
+следующего регистра не входит в адрес. Проверки — `host-tests/src/properties/pci_bar.rs`.
+
 PCI-класс 01h/08h → `enable_bus_master` → BAR0 (`map_mmio(..., 0x4000)`) → disable →
 AQA/ASQ/ACQ → enable → Identify Controller → namespace list → Identify Namespace →
 Create IOCQ/IOSQ (qid 1) → готово. `CAP.MQES` зажимает размеры очередей, `CAP.DSTRD`

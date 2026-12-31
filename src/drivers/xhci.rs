@@ -1079,11 +1079,11 @@ pub fn init(devices: &[PciDevice]) -> bool {
 fn map_bar0(dev: &PciDevice) -> Option<(usize, u64)> {
     let lo = crate::drivers::pci::config_read_u32(dev.address, 0x10);
     let hi = crate::drivers::pci::config_read_u32(dev.address, 0x14);
-    let bar = ((hi as u64) << 32) | (lo as u64 & 0xFFFF_FFF0);
-    if bar == 0 || lo & 0x6 != 0x4 {
+    let Some(bar) = crate::drivers::pci::bar::memory_base(lo, hi).filter(|_| lo & 0x6 == 0x4)
+    else {
         crate::warn!("xhci: BAR0 is not a 64-bit memory BAR (lo={:#x})", lo);
         return None;
-    }
+    };
     match crate::memory::vmm::map_mmio(bar, 64 * 1024) {
         Ok(virt) => Some((virt as usize, bar)),
         Err(_) => {
