@@ -7,8 +7,9 @@ use virtio_drivers::device::blk::{VirtIOBlk, SECTOR_SIZE};
 use virtio_drivers::transport::pci::bus::{ConfigurationAccess, DeviceFunction, PciRoot};
 use virtio_drivers::transport::pci::PciTransport;
 
+use crate::drivers::block::DEFAULT_SEQUENTIAL_READ_BYTES;
 use crate::drivers::pci::{self, PciAddress, PciDevice};
-use crate::drivers::virtio::hal::PaghHal;
+use crate::drivers::virtio::hal::{is_phys_contiguous, PaghHal};
 use crate::drivers::{self, BlockDevice};
 use crate::sync::spinlock::Spinlock;
 use crate::{info, warn};
@@ -19,6 +20,7 @@ const VIRTIO_BLK_DEVICE_ID_MODERN: u16 = 0x1042;
 
 /// The 512-byte sector size virtio-blk reports capacity in and that
 const SECTOR: usize = SECTOR_SIZE; // 512
+const MAX_DIRECT_READ_BYTES: usize = 1024 * 1024;
 
 /// A `ConfigurationAccess` adapter bridging the `virtio-drivers` PCI transport
 struct PaghPciAccess;
@@ -112,10 +114,21 @@ impl BlockDevice for VirtioBlkDevice {
         self.name
     }
 
+    fn sequential_read_len(&self, buf: &[u8]) -> usize {
+        let len = buf.len().min(MAX_DIRECT_READ_BYTES);
+        // HAL примет этот префикс и любой его укороченный срез без bounce.
+        // Для фрагментированного буфера оставляем прежний предел аллокации.
+        if len > DEFAULT_SEQUENTIAL_READ_BYTES && is_phys_contiguous(buf.as_ptr() as u64, len) {
+            len
+        } else {
+            len.min(DEFAULT_SEQUENTIAL_READ_BYTES)
+        }
+    }
+
     /// Read `buf.len() / 512` sectors starting at sector `block` into `buf`.
     fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()> {
         self.validate(block, buf.len())?;
-        // Серии ext2 до 128 КиБ при загрузке больших .so вытесняли весь
+        // Длинные чтения ext2 при загрузке больших .so вытесняли весь
         // кэш метаданных каждые 2 МиБ и выделяли Box на каждый сектор.
         // Запись сквозная: длинное чтение можно отправить прямо устройству.
         let cacheable = buf.len() <= 4096;

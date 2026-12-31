@@ -60,6 +60,10 @@ impl BlockDevice for PartitionSlice {
             .map_err(|_| ())
     }
 
+    fn sequential_read_len(&self, buf: &[u8]) -> usize {
+        self.parent.sequential_read_len(buf)
+    }
+
     fn write_block(&self, block: u64, buf: &[u8]) -> Result<usize, ()> {
         let abs = self.translate(block, buf.len())?;
         self.parent

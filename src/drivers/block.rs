@@ -3,6 +3,9 @@
 /// Размер адресной единицы старого `BlockDevice` API.
 pub const LEGACY_SECTOR_SIZE: usize = 512;
 
+/// Прежний размер порции последовательного чтения ext2.
+pub const DEFAULT_SEQUENTIAL_READ_BYTES: usize = 128 * 1024;
+
 /// Геометрия, видимая через блочный API.
 ///
 /// Адресация остаётся в единицах по 512 байт даже для устройств с более крупным
@@ -190,6 +193,13 @@ pub trait BlockDevice: Send + Sync {
     fn name(&self) -> &str;
     fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()>;
     fn write_block(&self, block: u64, buf: &[u8]) -> Result<usize, ()>;
+
+    /// Рекомендуемая длина одного последовательного чтения в начало `buf`.
+    /// Может зависеть от физической раскладки буфера. Результат не больше
+    /// `buf.len()`; вызывающий может округлить его вниз до целого блока ФС.
+    fn sequential_read_len(&self, buf: &[u8]) -> usize {
+        buf.len().min(DEFAULT_SEQUENTIAL_READ_BYTES)
+    }
 
     /// Ёмкость в 512-байтных секторах; ноль означает «неизвестно».
     fn sector_count(&self) -> u64 {

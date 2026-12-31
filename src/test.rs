@@ -417,6 +417,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             virtio_blk_tests::round_trip_self_test
         ),
         (
+            "virtio-blk: sequential read DMA limits",
+            virtio_blk_tests::sequential_read_dma_limits,
+        ),
+        (
             "virtio-blk::block read/write round-trip (Property 14)",
             virtio_blk_tests::block_round_trip
         ),
@@ -448,6 +452,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
         (
             "fs::ext2 operation round-trip (Property 18)",
             fs_prop_tests::p18_fs_op_round_trip
+        ),
+        (
+            "ext2: sequential read limits and MAP_SHARED",
+            fs_prop_tests::ext2_sequential_read_limits,
         ),
         (
             "fs::ext2 sparse indirect allocation and truncate",

@@ -4,6 +4,7 @@ use crate::sync::spinlock::Spinlock;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 struct MockInner {
     data: Vec<u8>,
@@ -28,12 +29,14 @@ pub enum Op {
 
 pub struct MockBlockDevice {
     inner: Spinlock<MockInner>,
+    largest_read: AtomicUsize,
 }
 
 impl MockBlockDevice {
     /// Create a mock backed by `num_sectors` * 512 zeroed bytes.
     pub fn new(num_sectors: usize) -> Arc<MockBlockDevice> {
         Arc::new(MockBlockDevice {
+            largest_read: AtomicUsize::new(0),
             inner: Spinlock::new(MockInner {
                 data: vec![0u8; num_sectors * 512],
                 crash_after: None,
@@ -50,6 +53,10 @@ impl MockBlockDevice {
     /// Create a mock sized to hold `fs_blocks` worth of 4096-byte FS blocks.
     pub fn with_fs_blocks(fs_blocks: usize) -> Arc<MockBlockDevice> {
         Self::new(fs_blocks * SECTORS_PER_BLOCK as usize)
+    }
+
+    pub fn take_largest_read(&self) -> usize {
+        self.largest_read.swap(0, Ordering::Relaxed)
     }
 
     /// After `n` successful `write_block` calls, drop all later writes.
@@ -156,6 +163,7 @@ impl BlockDevice for MockBlockDevice {
         if end > inner.data.len() {
             return Err(());
         }
+        self.largest_read.fetch_max(buf.len(), Ordering::Relaxed);
         buf.copy_from_slice(&inner.data[start..end]);
         Ok(buf.len())
     }

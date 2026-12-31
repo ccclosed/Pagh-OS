@@ -92,6 +92,96 @@ pub fn round_trip_self_test() {
     );
 }
 
+pub fn sequential_read_dma_limits() {
+    super::with_scratch_user_space(sequential_read_dma_limits_inner);
+}
+
+fn sequential_read_dma_limits_inner() {
+    use crate::memory::{pmm, vmm};
+    use x86_64::structures::paging::PageTableFlags;
+
+    const PAGE: usize = 4096;
+    const LARGE: usize = 1024 * 1024;
+    const LEGACY: usize = 128 * 1024;
+    const PAGES: usize = LARGE / PAGE;
+    const TEST_VA: u64 = 0x0000_5f00_0000_0000;
+    let Some(dev) = device().filter(|dev| dev.sector_count() >= (LARGE / SECTOR) as u64) else {
+        skip_kernel!("no suitable virtio disk", "sequential read DMA limits");
+        return;
+    };
+    let Some(base) = pmm::alloc_frames_contiguous(PAGES) else {
+        skip_kernel!(
+            "no 1 MiB of contiguous frames",
+            "sequential read DMA limits"
+        );
+        return;
+    };
+    let direct = {
+        // SAFETY: these frames are exclusively owned by the test. Initialize
+        // before forming the slice, and end the borrow before mapping aliases.
+        let ptr = vmm::phys_to_virt(base) as *mut u8;
+        let buf = unsafe {
+            ptr.write_bytes(0, LARGE);
+            core::slice::from_raw_parts_mut(ptr, LARGE)
+        };
+        assert_eq_kernel!(
+            dev.sequential_read_len(buf),
+            LARGE,
+            "virtio permits a direct 1 MiB read"
+        );
+        assert_eq_kernel!(
+            dev.read_exact(0, buf),
+            Ok(()),
+            "virtio direct 1 MiB read succeeds"
+        );
+        buf[..LEGACY + PAGE].to_vec()
+    };
+
+    let flags = PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+    let fragmented_pages = LEGACY / PAGE + 1;
+    let mut mapped = 0;
+    for i in 0..fragmented_pages {
+        // Reverse the order so every boundary is physically discontinuous.
+        let phys = base + ((PAGES - 1 - i) * PAGE) as u64;
+        if vmm::map(phys, TEST_VA + (i * PAGE) as u64, flags).is_err() {
+            assert_kernel!(false, "map fragmented virtio read buffer");
+            break;
+        }
+        mapped += 1;
+    }
+    if mapped == fragmented_pages {
+        // SAFETY: the scratch mapping covers these initialized, exclusively
+        // owned frames for the whole borrow; the direct slice is gone.
+        let buf = unsafe { core::slice::from_raw_parts_mut(TEST_VA as *mut u8, LEGACY + PAGE) };
+        let len = dev.sequential_read_len(buf);
+        assert_eq_kernel!(
+            len,
+            LEGACY,
+            "virtio keeps the old limit for a fragmented buffer"
+        );
+        if len == LEGACY {
+            assert_eq_kernel!(
+                dev.read_exact(0, &mut buf[..len]),
+                Ok(()),
+                "virtio bounded bounce read succeeds"
+            );
+            assert_eq_kernel!(
+                dev.read_exact((len / SECTOR) as u64, &mut buf[len..]),
+                Ok(()),
+                "virtio reads the remaining page"
+            );
+            assert_kernel!(
+                buf == &direct[..],
+                "direct and fragmented reads return the same data"
+            );
+        }
+    }
+    for i in 0..mapped {
+        vmm::unmap(TEST_VA + (i * PAGE) as u64);
+    }
+    pmm::free_frames_contiguous(base, PAGES);
+}
+
 /// Property 14: randomized block read/write round-trip over a scratch
 pub fn block_round_trip() {
     let dev = match device() {

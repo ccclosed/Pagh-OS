@@ -26,7 +26,7 @@ impl Ext2Fs {
             // может быть новее, чем данные на диске. Лок через I/O не держим.
             if within == 0 && to_read - done >= 2 * BS {
                 let index = pos / BS as u64;
-                let max = ((to_read - done) / BS).min(32);
+                let max = self.dev.sequential_read_len(&buf[done..to_read]) / BS;
                 let key = |i| (ino, inode.i_generation, i);
                 let limit = self
                     .shared

@@ -49,7 +49,7 @@ fn pages_spanned(vaddr: u64, len: usize) -> usize {
 
 /// Whether the `len` bytes starting at `vaddr` are backed by physically
 /// contiguous frames: each spanned page's `virt_to_phys` must equal the first
-fn is_phys_contiguous(vaddr: u64, len: usize) -> bool {
+pub(super) fn is_phys_contiguous(vaddr: u64, len: usize) -> bool {
     let spanned = pages_spanned(vaddr, len);
     if spanned <= 1 {
         return true;
