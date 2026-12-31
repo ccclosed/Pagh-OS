@@ -27,7 +27,7 @@ pub mod bench;
 pub mod canvas;
 pub mod client;
 pub mod compositor;
-pub mod deflate;
+pub use pagh_png::deflate;
 pub mod demo;
 pub mod evdev;
 pub mod fbdev;

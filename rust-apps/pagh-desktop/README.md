@@ -321,7 +321,7 @@ python3 tools/e2e.py desktop --reuse-desktop-disk --skip-build
 | `panel.rs` | 44-пиксельная панель, часы/дата, проводная сеть, чипы окон |
 | `context_menu.rs` | контекстные меню, hover, clamp к экрану |
 | `backend.rs` | trait `Backend`, headless-вывод PNG |
-| `canvas.rs` / `png.rs` / `deflate.rs` / `font.rs` | программный холст, примитивы, PNG-энкодер и -декодер со встроенным deflate (энкодер — fixed Huffman + LZ77, декодер понимает stored/fixed/dynamic; без зависимостей), шрифт 8×16 (ASCII + кириллица, генератор `tools/gen_cyrillic_font.py`) |
+| `canvas.rs` / `png.rs` / `font.rs` | Программный холст, запись PNG и PPM, шрифт 8×16 (ASCII + кириллица, генератор `tools/gen_cyrillic_font.py`). Декодер PNG и deflate находятся в [`pagh-png`](../../crates/pagh-png/README.md), пути `png::decode_png` и `deflate::zlib_compress` сохранены. |
 | `icons.rs` | готовые PNG-иконки Fluent UI (`assets/icons/`): ленивый декод, кэш по `(иконка, размер)`, blit с тинтом RGB при сохранении альфы |
 | `surface.rs` | клиентские поверхности, `XRGB8888`/`RGB565`, stride |
 | `demo.rs` / `scenario.rs` | демо-контент Terminal/Files/Paint, сценарий скриншотов |

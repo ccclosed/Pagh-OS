@@ -18,6 +18,7 @@ name = "pagh-files"
 path = "src/main.rs"
 
 [dependencies]
+pagh-png = { path = "../../crates/pagh-png" }
 pagh-ui = { path = "../pagh-ui" }
 
 [dev-dependencies]

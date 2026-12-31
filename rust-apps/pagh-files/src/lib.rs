@@ -19,7 +19,7 @@
 //! - [`app`] — состояние и отрисовка окна, обработка событий, [`Command`];
 //! - [`screenshots`] — детерминированные демо-сцены для PNG и golden-тестов;
 //! - [`icons`] — готовые иконки Fluent (MIT) для записей и сайдбара, с
-//!   собственным PNG-декодером ([`png`] + [`deflate`]) без внешних зависимостей.
+//!   общим с композитором PNG-декодером ([`png`] + [`deflate`]) без внешних зависимостей.
 //!
 //! ## Запуск
 //!
@@ -34,13 +34,13 @@
 //! ```
 
 pub mod app;
-pub mod deflate;
+pub use pagh_png::deflate;
 pub mod fake;
 pub mod format;
 pub mod host_vfs;
 pub mod icons;
 pub mod menu_model;
-pub mod png;
+pub use pagh_png as png;
 pub mod screenshots;
 pub mod vfs;
 

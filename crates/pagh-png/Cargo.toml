@@ -1,0 +1,9 @@
+[package]
+name = "pagh-png"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Shared PNG decoder and zlib codec for Pagh desktop applications"
+
+[workspace]

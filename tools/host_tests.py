@@ -14,10 +14,10 @@ def host_triple():
         ['rustc', '-vV'], text=True).splitlines() if line.startswith('host: '))
 
 
-def test_userspace(host):
+def test_shared_crates_and_userspace(host):
     config = ['--locked', '--target', host, '--config',
               'unstable.build-std=["std","panic_abort"]']
-    for crate in ('crates/pagh-http', 'crates/pagh-pkg-core', 'rust-apps/ppkg'):
+    for crate in ('crates/pagh-png', 'crates/pagh-http', 'crates/pagh-pkg-core', 'rust-apps/ppkg'):
         subprocess.run(['cargo', 'fmt', '--all', '--', '--check'],
                        cwd=ROOT / crate, check=True)
         subprocess.run(['cargo', 'test', *config], cwd=ROOT / crate, check=True)
@@ -38,7 +38,7 @@ def main():
     host = host_triple()
     subprocess.run(['cargo', 'test', '--locked', '--target', host],
                    cwd=ROOT / 'host-tests', check=True)
-    test_userspace(host)
+    test_shared_crates_and_userspace(host)
 
 
 if __name__ == '__main__':

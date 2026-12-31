@@ -1,26 +1,36 @@
-//! Минимальный декодер PNG (RGBA8) для готовых иконок.
-//!
-//! Логика повторяет `rust-apps/pagh-desktop/src/png.rs` (та же MIT-лицензия
-//! проекта) в объёме, нужном иконкам: 8 бит на канал, без интерлейса,
-//! color type 0/2/4/6 (серый/RGB/серый+альфа/RGBA), все пять PNG-фильтров.
-//! Свой deflate — в [`crate::deflate`], внешних зависимостей нет, поэтому
-//! статическая musl-сборка остаётся самодостаточной.
-//!
-//! `None` — файл не PNG или использует неподдержанную форму. Вызывающий
-//! (модуль иконок) в этом случае просто ничего не рисует: падать из-за
-//! испорченного ассета файловый менеджер не должен.
+//! PNG для иконок Files и композитора. Декодирование не зависит от холста.
 
-const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+pub mod deflate;
+
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Декодированное PNG-изображение: RGBA8, строки сверху вниз.
-pub(crate) struct DecodedPng {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
+pub struct DecodedPng {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl DecodedPng {
+    /// Альфа пикселя; за границами — 0.
+    pub fn alpha(&self, x: u32, y: u32) -> u8 {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        self.rgba[((y * self.width + x) as usize) * 4 + 3]
+    }
 }
 
 /// Декодировать PNG в RGBA8.
-pub(crate) fn decode_png(data: &[u8]) -> Option<DecodedPng> {
+///
+/// Поддержано то, что нужно готовым иконкам и скриншотам: 8 бит на канал,
+/// без интерлейса, color type 0/2/4/6 (серый/RGB/серый+альфа/RGBA). Все пять
+/// PNG-фильтров (None/Sub/Up/Average/Paeth) и все три deflate-формы.
+///
+/// `None` — файл не PNG или использует неподдержанную форму. Вызывающий
+/// (модуль иконок) в этом случае просто ничего не рисует: падать из-за
+/// испорченного ассета приложение не должно.
+pub fn decode_png(data: &[u8]) -> Option<DecodedPng> {
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return None;
     }

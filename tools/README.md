@@ -8,7 +8,7 @@
 |---|---|
 | `build.py` | Кроссплатформенный build/link/stage/run драйвер (бэкенд Makefile) |
 | `limine.py` | Версионно-независимый локатор/установщик `BOOTX64.EFI`: ищет любой локальный `limine*/` (или `LIMINE_EFI`/`LIMINE_DIR`), иначе качает последний бинарный релиз Limine (`limine-binary.zip`) в `limine/`; путь на stdout, прогресс на stderr |
-| `host_tests.py` | Определяет host triple, запускает общие property-тесты и userspace-тесты HTTP/TLS/ppkg, затем отдельные процессы production/test-ppkg против подписанного mini-repo |
+| `host_tests.py` | Определяет host triple, запускает общие property-тесты и userspace-тесты PNG/HTTP/TLS/ppkg, затем отдельные процессы production/test-ppkg против подписанного mini-repo |
 | `build-ppkg.py` | Собирает static musl ELF через rust-lld, проверяет x86-64 и отсутствие `PT_INTERP`; `--test-repo` пишет отдельный `ppkg-test` |
 | `test_ppkg_userspace.py` | Separate-process update/list/show/install и негативные проверки подписанного mini-repo; `--production-binary` доказывает отказ обычного бинарника от тестового ключа |
 | `../tests/test_ppkg_harness.py` | Регрессионные serial-транскрипты ожидания команды `ppkg-userspace`: только новое приглашение после Enter завершает команду, начальное приглашение и эхо ввода игнорируются; входит в host-гейт |
