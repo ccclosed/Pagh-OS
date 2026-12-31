@@ -152,3 +152,11 @@
 - `layout.rs` — единственный источник истины: `task::scheduler` и
   `task::process` уже вызывают `kernel_stack_for_pid`/`KERNEL_STACK_PAGES`/
   `USER_STACK_TOP`/`USER_STACK_PAGES`/`USER_MMAP_BASE`/`heap_base`.
+
+### Разреженные диапазоны
+
+`munmap_impl` под локом VM вызывает `release_user_range` в активном CR3. Отсутствующие
+ветви пропускаются до границы 512 ГиБ, 1 ГиБ или 2 МиБ. Как и `release_user_leaf`,
+обход пропускает huge pages; для присутствующих листьев общий `release_entry`
+снимает PTE, сбрасывает TLB по адресу и лишь затем отпускает кадр. Гостевой тест
+`sparse_range_release` проверяет границы, счётчик PMM и соседние листья.

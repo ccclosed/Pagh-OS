@@ -996,12 +996,7 @@ fn munmap_impl(vm: &mut VmRegionSet, base: u64, len: u64) -> Result<u64, Errno> 
     match plan_munmap(base, len, vm.overlaps(base, end)) {
         MunmapPlan::Reject(e) => Err(e),
         MunmapPlan::Unmap { base, pages } => {
-            for i in 0..pages {
-                let page = base + i * PAGE_SIZE;
-                // Один путь освобождения для каждого отцепленного листа:
-                // ссылку этого адресного пространства и остаются отображёнными в
-                let _ = vmm::release_user_leaf(page);
-            }
+            vmm::release_user_range(base, base + pages * PAGE_SIZE).map_err(|_| Errno::EINVAL)?;
             vm.edit_regions(base, base + pages * PAGE_SIZE, None);
             Ok(0)
         }

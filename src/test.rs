@@ -335,6 +335,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             vmm_prop_tests::map_translate_unmap_consistency
         ),
         (
+            "vmm::sparse range release across page-table boundaries",
+            vmm_prop_tests::sparse_range_release
+        ),
+        (
             "vmm::USER_ACCESSIBLE propagates to intermediates",
             vmm_prop_tests::user_accessible_propagates_to_intermediates
         ),

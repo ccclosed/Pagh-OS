@@ -185,3 +185,52 @@ fn user_accessible_propagates_inner() {
     let _ = vmm::unmap(test_virt);
     pmm::free_frame(frame);
 }
+
+pub fn sparse_range_release() {
+    super::with_scratch_user_space(|| {
+        const PAGE: u64 = 4096;
+        const START: u64 = 0x0000_6000_001f_f000;
+        const END: u64 = START + (1 << 30) + 2 * PAGE;
+        let flags =
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
+        for addr in [START - PAGE, START, START + PAGE, END - PAGE, END] {
+            let Some(frame) = pmm::alloc_frame() else {
+                assert_kernel!(false, "sparse range release: allocate frame");
+                return;
+            };
+            if vmm::map(frame, addr, flags).is_err() {
+                pmm::free_frame(frame);
+                assert_kernel!(false, "sparse range release: map frame");
+                return;
+            }
+        }
+        crate::arch::cpu::without_interrupts(|| {
+            let before = pmm::free_frames();
+            assert_kernel!(
+                vmm::release_user_range(START + 1, END).is_err(),
+                "reject unaligned range"
+            );
+            assert_kernel!(
+                vmm::release_user_range(START, END).is_ok(),
+                "release sparse range"
+            );
+            assert_eq_kernel!(
+                pmm::free_frames(),
+                before + 3,
+                "release exactly three mapped frames"
+            );
+        });
+        for addr in [START, START + PAGE, END - PAGE] {
+            assert_kernel!(
+                vmm::virt_to_phys(addr).is_none(),
+                "sparse range removes interior leaf"
+            );
+        }
+        for addr in [START - PAGE, END] {
+            assert_kernel!(
+                vmm::virt_to_phys(addr).is_some(),
+                "sparse range preserves exterior leaf"
+            );
+        }
+    });
+}
