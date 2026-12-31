@@ -253,6 +253,7 @@ pub fn sys_mmap(
                     return Err(Errno::EACCES);
                 }
                 backing = Some(MmapBacking {
+                    image: None,
                     shared: disk.then(|| {
                         super::mem::SharedFile(Arc::new(DiskFile {
                             node: n.clone(),
@@ -891,6 +892,9 @@ pub fn sys_mremap(
             .position(|r| r.base <= old_addr && old_addr + old_span <= r.base + r.pages * PAGE_SIZE)
             .ok_or(Errno::EFAULT)?;
         let old = vm.mmaps[idx].clone();
+        if old.image().is_some() {
+            return Err(Errno::EINVAL);
+        }
         let flags_of = leaf_flags(old.writable, old.nx);
 
         if new_pages <= old_pages {
@@ -1094,7 +1098,7 @@ fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result
         }
     }
     // Второй проход: аппаратное состояние меняют только резидентные страницы.
-    // PROT_NONE полностью убирает PTE (последующее касание обязано дать SIGSEGV,
+    // PROT_NONE запрещает доступ; приватные байты ELF сохраняются.
     for i in 0..pages {
         let page = addr + i * PAGE_SIZE;
         // `user_pages` уже доказал, что весь диапазон ниже `USER_ADDR_MAX`;
@@ -1104,7 +1108,17 @@ fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result
             return Err(Errno::EINVAL);
         }
         if vmm::virt_to_phys(page).is_some() {
-            if prot_none {
+            if prot_none && vm.region_at(page).is_some_and(|r| r.image().is_some()) {
+                // Сохраняем изменённые байты и владение COW. Снять U/S достаточно
+                // для запрета ring 3; проверка указателей также требует U/S.
+                let mut flags = vmm::walk_pte(page).ok_or(Errno::ENOMEM)?.flags();
+                flags.remove(PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE);
+                flags.insert(PageTableFlags::NO_EXECUTE);
+                if flags.contains(vmm::COW_BIT) {
+                    flags.insert(vmm::RO_BIT);
+                }
+                vmm::set_user_leaf_flags(page, flags).map_err(|_| Errno::ENOMEM)?;
+            } else if prot_none {
                 // PROT_NONE убирает трансляцию; COW-разделённый кадр делает unref
                 let _ = vmm::release_user_leaf(page);
             } else {
@@ -1150,6 +1164,44 @@ fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result
     Ok(0)
 }
 
+/// Активный CR3 соответствует залоченной VM. Источник неизменяемый, I/O нет.
+pub(crate) fn populate_image(region: &MmapRegion, page: u64) -> Result<(), Errno> {
+    let image = region.image().ok_or(Errno::EFAULT)?;
+    if region.prot == 0 {
+        return Err(Errno::EFAULT);
+    }
+    if vmm::virt_to_phys(page).is_some() {
+        return Ok(());
+    }
+    let frame = pmm::alloc_frame().ok_or(Errno::ENOMEM)?;
+    // SAFETY: весь свежий кадр эксклюзивен до публикации PTE, HHDM доступен в любом CR3.
+    let dst = unsafe { &mut *(vmm::phys_to_virt(frame) as *mut [u8; 4096]) };
+    if image.fill(page, dst).is_none()
+        || vmm::map(frame, page, leaf_flags(region.writable, region.nx)).is_err()
+    {
+        pmm::free_frame(frame);
+        return Err(Errno::ENOMEM);
+    }
+    Ok(())
+}
+
+/// Первый доступ к константе или BSS может идти через syscall. Обычные
+/// анонимные страницы по-прежнему требуют явного populate_user_in/out.
+pub(super) fn fault_image_pointer(page: u64) -> Option<PageTableFlags> {
+    if compat::compat_lock_held() {
+        return None;
+    }
+    compat::with_current_compat(|cs| {
+        if cs.pml4 != vmm::current_pml4_phys() {
+            return None;
+        }
+        let vm = cs.vm.lock();
+        populate_image(vm.region_at(page)?, page).ok()?;
+        vmm::page_flags(page)
+    })
+    .flatten()
+}
+
 /// Write-fault на присутствующей странице: обслуживание copy-on-write. Лист
 /// обязан быть COW-разделённым (`COW_BIT`, оставленный
 /// [`crate::memory::vmm::fork_user_space_cow`]) И его отображение обязано разрешать
@@ -1162,10 +1214,8 @@ fn handle_cow_fault(addr: u64, caused_by_write: bool, user_mode: bool) -> bool {
     crate::memory::vmm::cow_copy_page(page)
 }
 
-/// Подпереть страницу по `addr` по требованию (анонимные `mmap`-регионы и куча
-///     нарушения NX/RO обязаны дать SIGSEGV; COW подключится здесь позже);
-/// Контракт со слоем syscall (см. doc модуля): код ядра никогда не трогает память
-/// пользователя под compat-локом реестра, поэтому этот обработчик всегда может
+/// Заполняет отсутствующие страницы ELF, анонимных mmap и brk.
+/// При нарушении прав разрешена только запись в доступный для COW лист.
 pub fn handle_user_page_fault(
     addr: u64,
     protection_violation: bool,
@@ -1192,6 +1242,10 @@ pub fn handle_user_page_fault(
     compat::with_current_compat(|cs| {
         let vm = &mut cs.vm.lock();
         // Классифицируем страницу для чистой политики [`validate::page_acceptance`]:
+        if let Some(region) = vm.region_at(page).filter(|r| r.image().is_some()) {
+            return (!user_mode || !caused_by_write || region.writable)
+                && populate_image(region, page).is_ok();
+        }
         let brk_end = vm.current_brk.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut region_base = 0u64;
         let (kind, writable, nx) = if page >= vm.brk_lazy_from && page < brk_end {

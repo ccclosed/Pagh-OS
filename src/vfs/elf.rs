@@ -1,6 +1,11 @@
 // vfs/elf.rs — загрузчик бинарей ELF64
 
-use alloc::vec::Vec;
+use crate::arch::x86_64::linux::mem::{
+    prot_to_flags, ImageSource, MmapBacking, MmapRegion, VmRegionSet,
+};
+use crate::memory::layout::{IPC_WINDOW_BASE, USER_STACK_PAGES, USER_STACK_TOP};
+use alloc::{sync::Arc, vec::Vec};
+type Snapshot = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 use crate::memory::vmm;
 use core::ptr;
@@ -73,15 +78,6 @@ const ELFDATA2LSB: u8 = 1;
 /// Исключающая верхняя граница нижней половины канонического адресного
 const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000;
 
-/// Один замапленный `PT_LOAD`-сегмент, округлённый по страницам, — как нужно
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LoadSegment {
-    pub start: u64,
-    pub end: u64,
-    pub prot: u32,
-    pub file_offset: u64,
-}
-
 /// Выход загрузчика для успешно замапленного Linux ELF-образа.
 pub struct ElfProcess {
     /// Точка входа, уже скорректированная `load_bias` для `ET_DYN` (R5.2).
@@ -98,8 +94,6 @@ pub struct ElfProcess {
     pub phnum: u16,
     /// Выровненный по странице верх наивысшего `PT_LOAD` (+bias); начальный
     pub initial_brk: u64,
-    /// Замапленные `PT_LOAD`-сегменты в порядке program headers. Потребляются
-    pub segments: Vec<LoadSegment>,
 }
 
 pub struct ElfLoader;
@@ -213,13 +207,17 @@ impl ElfLoader {
             phent: header.e_phentsize,
             phnum: header.e_phnum,
             initial_brk: brk,
-            // У нативного пути нет потребителя maps; сегменты собираются только
-            segments: Vec::new(),
         })
     }
 
-    /// Грузит статически слинкованный Linux `ET_EXEC` или static-PIE `ET_DYN` и
-    pub fn load_linux(data: &[u8]) -> Result<ElfProcess, &'static str> {
+    /// Планирует `PT_LOAD` Linux `ET_EXEC` или `ET_DYN` и создаёт пустой user PML4.
+    pub fn load_linux(
+        vm: &mut VmRegionSet,
+        bytes: Snapshot,
+        path: &str,
+        ino: u64,
+    ) -> Result<ElfProcess, &'static str> {
+        let data = bytes.as_ref().as_ref();
         // 1. Чистая классификация — отказ *до* касания памяти (R12.1).
         let kind = match classify_elf(data) {
             ElfVerdict::Reject(msg) => {
@@ -263,23 +261,9 @@ impl ElfLoader {
             header.e_phnum
         );
 
-        // 3. Свежий пользовательский PML4, затем маппинг смещённых PT_LOAD. Как
+        // До первой аллокации PMM проверяем также пересечения с PT_INTERP.
+        let initial_brk = Self::map_segments_biased(&bytes, header, bias, vm, path, ino)?;
         let pml4_phys = vmm::new_user_pml4().map_err(|_| "ELF: failed to create PML4")?;
-
-        let kernel_cr3 = vmm::current_pml4_phys();
-        // SAFETY: `pml4_phys` — валидный PML4, содержащий верхнюю половину ядра.
-        unsafe {
-            vmm::load_cr3(pml4_phys);
-        }
-        let mut segments: Vec<LoadSegment> = Vec::new();
-        let map_result = Self::map_segments_biased(data, header, bias, &mut segments);
-        // SAFETY: PML4 ядра восстанавливается до любого возврата вызывающему.
-        unsafe {
-            vmm::load_cr3(kernel_cr3);
-        }
-        let initial_brk = map_result?;
-
-        // 4. Выход загрузчика для auxv.
         let phdr_vaddr = Self::compute_phdr_vaddr(data, header, bias);
 
         crate::debug!(
@@ -300,17 +284,18 @@ impl ElfLoader {
             phent: header.e_phentsize,
             phnum: header.e_phnum,
             initial_brk,
-            segments,
         })
     }
 
-    /// Мапит образ ET_DYN PT_INTERP в существующее пользовательское адресное
+    /// Регистрирует PT_INTERP до создания адресного пространства.
     pub fn map_interpreter(
-        pml4_phys: u64,
-        data: &[u8],
+        vm: &mut VmRegionSet,
+        bytes: Snapshot,
+        path: &str,
+        ino: u64,
         bias: u64,
-        segments: &mut Vec<LoadSegment>,
     ) -> Result<u64, &'static str> {
+        let data = bytes.as_ref().as_ref();
         match classify_elf(data) {
             ElfVerdict::Load {
                 kind: ElfKind::Dyn, ..
@@ -333,15 +318,7 @@ impl ElfLoader {
             .e_entry
             .checked_add(bias)
             .ok_or("ELF: interpreter entry overflow")?;
-        let kernel_cr3 = vmm::current_pml4_phys();
-        unsafe {
-            vmm::load_cr3(pml4_phys);
-        }
-        let result = Self::map_segments_biased(data, header, bias, segments);
-        unsafe {
-            vmm::load_cr3(kernel_cr3);
-        }
-        result?;
+        Self::map_segments_biased(&bytes, header, bias, vm, path, ino)?;
         Ok(entry)
     }
 
@@ -412,24 +389,22 @@ impl ElfLoader {
         bias.wrapping_add(phoff)
     }
 
-    /// Мапит все `PT_LOAD` по `p_vaddr + bias` в **текущий активный** PML4
-    /// overflow-safe, смещённый диапазон защитно перепроверяется по
+    /// Оба образа планируются в локальном VmRegionSet; при ошибке он отбрасывается целиком.
     fn map_segments_biased(
-        data: &[u8],
+        bytes: &Snapshot,
         header: &Elf64Header,
         bias: u64,
-        segments: &mut Vec<LoadSegment>,
+        vm: &mut VmRegionSet,
+        path: &str,
+        ino: u64,
     ) -> Result<u64, &'static str> {
-        // В отличие от нативного пути этот не проходит через
+        let data = bytes.as_ref().as_ref();
         if data.len() as u64 > Self::MAX_IMAGE_BYTES {
             return Err("ELF: image file too large for the loader");
         }
         let mut total_memsz: u64 = 0;
 
         let mut brk: u64 = 0;
-        // Кадры, замапленные этим проходом; фиксируются только при полном
-        // сегменте обязан освободить и ранние.
-        let mut mapped = MappedFrames::new();
         let phoff = header.e_phoff as usize;
         let phentsize = header.e_phentsize as usize;
         let phnum = header.e_phnum as usize;
@@ -461,15 +436,6 @@ impl ElfLoader {
                 continue;
             }
 
-            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-            if ph.p_flags & PF_W != 0 {
-                flags |= PageTableFlags::WRITABLE;
-            }
-            if ph.p_flags & PF_X == 0 {
-                flags |= PageTableFlags::NO_EXECUTE;
-            }
-
-            // Применяем load bias к виртуальному адресу сегмента (R5.2).
             let vaddr_start = ph
                 .p_vaddr
                 .checked_add(bias)
@@ -502,61 +468,46 @@ impl ElfLoader {
                 ph.p_flags
             );
 
-            segments.push(LoadSegment {
-                start: page_start,
-                end: page_end,
-                prot: ph.p_flags & (PF_R | PF_W | PF_X),
-                file_offset: ph.p_offset & !4095,
-            });
-
-            // Заполняем кадр до публикации PTE. Полные страницы файла не требуют
-            // обнуления и повторного обхода таблиц для поиска приёмника.
-            let file_off = ph.p_offset as usize;
-            let file_sz = ph.p_filesz as usize;
-            let file = if file_sz == 0 {
-                &[][..]
-            } else {
-                let file_end = file_off
-                    .checked_add(file_sz)
-                    .ok_or("ELF: segment file range overflow")?;
-                data.get(file_off..file_end)
-                    .ok_or("ELF: file data beyond input")?
-            };
-            let file_vaddr_end = vaddr_start
-                .checked_add(ph.p_filesz)
-                .ok_or("ELF: segment file VA overflow")?;
-            for addr in (page_start..page_end).step_by(4096) {
-                let frame = crate::memory::pmm::alloc_frame().ok_or("ELF: PMM OOM for LOAD")?;
-                let start = addr.max(vaddr_start);
-                let end = (addr + 4096).min(file_vaddr_end);
-                let page = vmm::phys_to_virt(frame) as *mut u8;
-                // SAFETY: свежий кадр PMM доступен через HHDM. Пересечение
-                // проверенного файлового диапазона и страницы лежит в обоих буферах.
-                unsafe {
-                    if start < end {
-                        let head = (start - addr) as usize;
-                        let len = (end - start) as usize;
-                        ptr::write_bytes(page, 0, head);
-                        ptr::copy_nonoverlapping(
-                            file.as_ptr().add((start - vaddr_start) as usize),
-                            page.add(head),
-                            len,
-                        );
-                        ptr::write_bytes(page.add(head + len), 0, 4096 - head - len);
-                    } else {
-                        ptr::write_bytes(page, 0, 4096);
-                    }
+            if page_start < page_end {
+                if page_start < 4096
+                    || page_end > IPC_WINDOW_BASE
+                    || (page_start < USER_STACK_TOP
+                        && page_end > USER_STACK_TOP - USER_STACK_PAGES * 4096)
+                    || vm.overlaps(page_start, page_end).next().is_some()
+                {
+                    return Err("ELF: overlapping or reserved LOAD");
                 }
-                mapped.map(frame, addr, flags)?;
+                // PF_R/PF_X и PROT_READ/PROT_EXEC имеют обратную нумерацию.
+                let prot =
+                    ((ph.p_flags & PF_R) >> 2) | (ph.p_flags & PF_W) | ((ph.p_flags & PF_X) << 2);
+                let (writable, nx) = prot_to_flags(prot);
+                vm.insert_region(MmapRegion {
+                    base: page_start,
+                    pages: (page_end - page_start) / 4096,
+                    writable,
+                    nx,
+                    prot,
+                    anon: false,
+                    backing: Some(MmapBacking {
+                        shared: None,
+                        path: path.into(),
+                        ino,
+                        file_offset: ph.p_offset & !4095,
+                        image: Some(ImageSource {
+                            bytes: bytes.clone(),
+                            vaddr: vaddr_start,
+                            offset: ph.p_offset as usize,
+                            len: ph.p_filesz as usize,
+                        }),
+                    }),
+                });
             }
-
             if vaddr_end > brk {
                 brk = vaddr_end;
             }
         }
 
         brk = (brk + 4095) & !4095;
-        mapped.commit();
         Ok(brk)
     }
 

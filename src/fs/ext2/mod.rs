@@ -49,6 +49,8 @@ const SUPERBLOCK_OFFSET: usize = 1024;
 
 // ─── Ext2Fs ──────────────────────────────────────────────────────────────────
 
+type ImageCache = ::alloc::collections::VecDeque<(u32, u32, Arc<crate::vfs::image::ImageBytes>)>;
+
 struct Ext2Inner {
     sb: Ext2SuperBlock,
     // Полная таблица групповых дескрипторов (по записи на группу).
@@ -65,7 +67,9 @@ pub struct Ext2Fs {
     // journal -> inner. Ни один из внутренних локов не захватывает tx_lock.
     journal: Mutex<Journal>,
     /// Сериализует мутирующие транзакции от снимка `sb`/`gds` до публикации.
-    tx_lock: Mutex<()>,
+    // Снимки принадлежат конкретному маунту; tx_lock сериализует чтение,
+    // pin_page и инвалидирование до первой записи данных (включая ошибки WAL).
+    tx_lock: Mutex<ImageCache>,
     shared: Spinlock<shared::Cache>,
 }
 
@@ -215,6 +219,12 @@ impl Ext2Fs {
         };
         let buf = self.read_fs_block(block)?;
         Ok(unsafe { read_struct::<Ext2Inode>(&buf[off..]) })
+    }
+
+    /// Гостевая регрессия: `lxrun` прервал писателя, удерживающего tx_lock.
+    pub(crate) fn test_busy_snapshot(&self, node: &dyn VfsNode, size: usize) -> bool {
+        let _writer = self.tx_lock.lock();
+        crate::arch::cpu::without_interrupts(|| node.image_snapshot(size).is_ok())
     }
 
     pub fn superblock(&self) -> Ext2SuperBlock {

@@ -411,7 +411,7 @@ impl Ext2Fs {
             dev,
             inner: Spinlock::new(Ext2Inner { sb, gds }),
             journal: Mutex::new(journal),
-            tx_lock: Mutex::new(()),
+            tx_lock: Mutex::new(ImageCache::new()),
             shared: Spinlock::new(BTreeMap::new()),
         }))
     }

@@ -67,7 +67,9 @@ pub(crate) fn check_user_ptr(start: u64, len: u64) -> Result<(), Errno> {
     }
     use x86_64::structures::paging::PageTableFlags;
     for page in validate::spanned_pages(start, len) {
-        let flags = crate::memory::vmm::page_flags(page).ok_or(Errno::EFAULT)?;
+        let flags = crate::memory::vmm::page_flags(page)
+            .or_else(|| mem_sys::fault_image_pointer(page))
+            .ok_or(Errno::EFAULT)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return Err(Errno::EFAULT);
         }
@@ -97,7 +99,9 @@ pub(crate) fn check_user_ptr_writable(start: u64, len: u64) -> Result<(), Errno>
     use x86_64::structures::paging::PageTableFlags;
     for page in validate::spanned_pages(start, len) {
         // Эффективные права всего обхода: `USER_ACCESSIBLE` обязан стоять на
-        let flags = crate::memory::vmm::page_flags(page).ok_or(Errno::EFAULT)?;
+        let flags = crate::memory::vmm::page_flags(page)
+            .or_else(|| mem_sys::fault_image_pointer(page))
+            .ok_or(Errno::EFAULT)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return Err(Errno::EFAULT);
         }

@@ -330,6 +330,41 @@ pub fn p18_fs_op_round_trip() {
     // Round-trip through the VFS node API too.
     let root = fs.root_node();
     let node = root.lookup("hello.txt").expect("vfs lookup");
+    assert_kernel!(
+        fs.test_busy_snapshot(&*node, content.len()),
+        "ELF: IF=0 snapshot bypasses busy writer"
+    );
+    if let Ok(old) = node.image_snapshot(content.len()) {
+        assert_kernel!(
+            node.image_snapshot(content.len())
+                .is_ok_and(|b| Arc::ptr_eq(&old, &b)),
+            "ELF: snapshot reused"
+        );
+        assert_kernel!(
+            node.write(0, b"X") == Ok(1)
+                && node
+                    .image_snapshot(content.len())
+                    .is_ok_and(|b| b[0] == b'X')
+                && old[0] == content[0],
+            "ELF: same-size update keeps old image immutable"
+        );
+        assert_kernel!(node.write(0, &content[..1]) == Ok(1), "ELF: restore file");
+        if let Ok(warm) = node.image_snapshot(content.len()) {
+            if let Ok(pin) = node.pin_file_page(0) {
+                assert_kernel!(
+                    node.image_snapshot(content.len())
+                        .is_ok_and(|b| !Arc::ptr_eq(&warm, &b)
+                            && node
+                                .image_snapshot(content.len())
+                                .is_ok_and(|c| !Arc::ptr_eq(&b, &c))),
+                    "ELF: shared page disables reuse"
+                );
+                drop(pin);
+            }
+        }
+    } else {
+        assert_kernel!(false, "ELF: snapshot read");
+    }
     // MAP_SHARED: независимые lookup одного inode возвращают один кадр.
     // Запись через отображение видна read, запись VFS видна отображению.
     if let (Ok(left), Ok(right)) = (

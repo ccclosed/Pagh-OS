@@ -882,7 +882,7 @@ fn read_link(&self) -> Option<String> { None }
 
 ### 6.5 `src/vfs/elf.rs`, `src/task/{process.rs,compat.rs,fd.rs}`
 - `LoadSegment` + `ElfProcess::segments` (образ и интерпретатор) — §4.6;
-- `CompatState::{cmdline, image_segments, interp_path}`; заполнение в
+- `CompatState::{cmdline, vm}`; заполнение в
   `run_linux_binary`/`exec_linux_image`; `fork_current_compat`/`clone_current_compat`
   наследуют (derive(Clone) уже есть);
 - `FdTable::capacity()` (одна строка, `FdSlots::len()`).
@@ -1157,7 +1157,7 @@ python3 tools/host_tests.py          # + 6 новых property-наборов
 1. Все узлы §2.1 (срезы 1–5) существуют и ведут себя по §3–§5/§12; неизвестные пути → `ENOENT` (§5.6).
 2. `VfsNode::{is_symlink, read_link}` (+ форвард в `MountNode`), follow-резолвер
    (§5.4), `FdTable::capacity`, `LoadSegment`,
-   `CompatState::{cmdline,image_segments,interp_path}`, `cpuid::read`,
+   `CompatState::{cmdline,vm}`, `cpuid::read`,
    `procfs_format::*` — на месте.
 3. 6 новых property-наборов (p51–p55 + `procfs_misc`) + расширение p32 зелёные в
    `python3 tools/host_tests.py`; все шесть гейтов `AGENTS.md` зелёные.
@@ -1428,8 +1428,8 @@ pid-каталог (алиас), поэтому `stat`/`status`/`cmdline` (и `m
 
 | Источник строки | `dev` | `ino` | `offset` | `pathname` |
 |---|---|---|---|---|
-| PT_LOAD-сегмент образа (`exe`) | `08:00` | `st_ino` файла образа, захваченный при запуске (`CompatState::image_ino`) | `p_offset` сегмента (page-aligned) | `exe_path` |
-| PT_LOAD-сегмент интерпретатора | `08:00` | `st_ino` реально загруженного файла (`CompatState::interp_ino`) | `p_offset` | гостевое имя из `PT_INTERP` (`interp_path`) |
+| PT_LOAD-сегмент образа (`exe`) | `08:00` | `st_ino` файла образа, захваченный при запуске (`MmapBacking::ino`) | `p_offset` сегмента (page-aligned) | `exe_path` |
+| PT_LOAD-сегмент интерпретатора | `08:00` | `st_ino` реально загруженного файла (`MmapBacking::ino`) | `p_offset` | гостевое имя из `PT_INTERP` (`MmapBacking::path`) |
 | file-backed `mmap` | `08:00` | `st_ino` файла, чей fd мапили (`MmapBacking::ino`) | `off`, переданный в `mmap` (пересчитывается при частичном `munmap`/`mprotect`) | путь, с которым fd был открыт (`MmapBacking::path`) |
 | anonymous `mmap` | `00:00` | `0` | `0` | нет |
 | `[heap]`, `[stack]` | `00:00` | `0` | `0` | метка в квадратных скобках |
@@ -1440,7 +1440,7 @@ pid-каталог (алиас), поэтому `stat`/`status`/`cmdline` (и `m
   номер диска запрещено.
 - `ino` — та же identity, что `stat`/`fdinfo` (`io_sys::node_ino`: `fs_ino()`, для
   синтетики — FNV-fallback). Для образа/интерпретатора ino захватывается в момент
-  запуска (`path_ino` в `src/task/process.rs`), для `mmap` — в `sys_mmap` из
+  запуска (`read_file_all` в `src/task/process.rs`), для `mmap` — в `sys_mmap` из
   `OpenObject::File`.
 - `offset` file-backed `mmap` — реальный аргумент `off` (ядро требует page-alignment);
   при разрезании региона частичным `munmap`/`mprotect` смещение пересчитывается, чтобы
@@ -1455,10 +1455,8 @@ pid-каталог (алиас), поэтому `stat`/`status`/`cmdline` (и `m
 - `[heap]`, `[stack]` и анонимные `mmap` — `00:00 0` без pathname: backing-файла нет.
 - `[stack]` печатается целиком (весь замапленный регион), а не «использованная» часть.
 - `[vdso]`/`[vvar]`/`[vsyscall]` не печатаются (в ядре их физически нет).
-- VMA-списка ядро не ведёт: maps показывает ровно то, что реально знает — образ,
-  интерпретатор, heap, tracked `mmap`, stack (§4.6). Сегменты, которые glibc ld.so
-  мапит сам после exec (RELRO и т.п.), в `image_segments` не попадают, и выдумывать их
-  нельзя.
+- Сегменты Linux ELF, интерпретатор и `mmap` берутся из общего списка VMA.
+  `[heap]` и `[stack]` выводятся отдельно. RSS остаётся оценкой по размеру образа.
 
 ### 14.3 Совместимость и тесты
 

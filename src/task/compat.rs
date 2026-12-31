@@ -16,7 +16,6 @@ use crate::arch::x86_64::linux::signal_frame::{
 use crate::ipc::window::RangeAllocator;
 use crate::memory::layout::{IPC_WINDOW_BASE, IPC_WINDOW_END};
 use crate::sync::spinlock::Spinlock;
-use crate::vfs::elf::LoadSegment;
 
 use super::fd::FdTable;
 
@@ -66,16 +65,6 @@ pub struct CompatState {
     pub exe_path: String,
     /// `/proc/self/cmdline`: argv процесса, каждый аргумент с NUL на конце
     pub cmdline: Vec<u8>,
-    /// Отображённые `PT_LOAD` сегменты исполняемого файла для `/proc/self/maps`.
-    pub image_segments: Vec<LoadSegment>,
-    /// `st_ino` узла VFS исполняемого файла, как его сообщает `stat(2)`. Файл
-    pub image_ino: u64,
-    /// Отображённые `PT_LOAD` сегменты ELF-интерпретатора (пусто для статических образов).
-    pub interp_segments: Vec<LoadSegment>,
-    /// `st_ino` узла VFS интерпретатора (0 для статических образов) для
-    pub interp_ino: u64,
-    /// Путь ELF-интерпретатора, если он загружался (для `/proc/self/maps`).
-    pub interp_path: String,
     /// Что было на fd 0/1/2 НА МОМЕНТ execve (после вычистки close-on-exec).
     pub exec_stdio: [&'static str; 3],
     /// Переопределения rlimit на процесс из `prlimit64`/`setrlimit`
@@ -146,11 +135,6 @@ impl CompatState {
             exit_code: None,
             exe_path: String::new(),
             cmdline: Vec::new(),
-            image_segments: Vec::new(),
-            image_ino: 0,
-            interp_segments: Vec::new(),
-            interp_ino: 0,
-            interp_path: String::new(),
             exec_stdio: ["?", "?", "?"],
             rlimits: BTreeMap::new(),
             umask: 0o022,
