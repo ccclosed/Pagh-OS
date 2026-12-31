@@ -25,8 +25,8 @@
 
 ## Ключевые символы
 
-- `scheduler`: `Tcb { pid, kernel_rsp, cr3 }`, `spawn(tcb)`, `schedule()`, `requeue(tcb)`,
-  `scheduler_tick_irq(rsp) -> rsp`, `scheduler_yield_switch(rsp) -> rsp`,
+- `scheduler`: `Tcb { pid, kernel_rsp, cr3, deferred }`, `spawn(tcb)`, `schedule()`, `requeue(tcb)`,
+  `scheduler_tick_irq(rsp) -> rsp`, `scheduler_yield_switch(rsp, defer) -> rsp`,
   `kernel_thread_spawn(entry: fn())`, `yield_current()`, `exit_current() -> !`,
   `request_exit(pid)`, `next_pid()/current_pid()/set_current_pid()`, `ticks()/tick()`,
   `sleep_ticks(n)`, `check_frame(who, pid, rsp)`, `IDLE_PID=0`.
@@ -52,8 +52,18 @@
 - `OpenObject::Dir` держит `Arc<VfsNode>` самого каталога вместе с путём и снимком
   детей: `dup`/`fork` сохраняют узел для `*at`-операций установщика. Его одно-компонентные
   обращения продолжают использовать открытый каталог после замены исходного имени.
+- `socketpair(AF_UNIX, SOCK_SEQPACKET)` для канала ошибок `fork`/`exec` Rust:
+  `write` публикует непустой пакет целиком (до 64 КиБ), `read` получает один
+  пакет и отбрасывает хвост при коротком буфере. `SO_TYPE` возвращает 5.
+  Ограничения: нет пустых пакетов, `MSG_TRUNC` и объединения нескольких iovec
+  в один пакет для `readv`/`writev`. Блокирующий `read` пустого pipe возвращает
+  `EINTR` при доставляемом сигнале (в частности, `SIGUSR1` от jobserver Cargo).
 - `fpu`: `FxArea`, `area_for(pid)`, `save_if_user/restore_if_user`.
-- `stack`: auxv-теги `at::*`, `build_initial_stack(...)`, `StackImage`, `arg_gate` (≤256 аргументов, ≤4096 байт).
+- `stack`: auxv-теги `at::*`, `build_initial_stack(...)`, `StackImage`. Для прямого
+  запуска из ядра `arg_gate` допускает ≤256 аргументов и ≤4096 байт. Для `execve`
+  `exec_gate` позволяет до 1024 элементов в каждом из argv и envp. Общий бюджет
+  128 КиБ включает путь и все завершающие NUL, путь занимает до 4096 байт с NUL.
+  Это позволяет Cargo передать rustc списки `--extern` и окружение сборки (P19).
 
 ## Как работает
 
@@ -72,6 +82,12 @@ POSIX-блокировками `fcntl` владеет таблица fd (`lock_o
   текущую задачу в очередь до выбора следующей, `yield` сначала выбирает
   преемника. Оба пути используют `park_or_requeue` и `restore_task` (стек,
   FS.base, CR3, FPU, проверка фрейма). Восстановление idle выделено в `restore_idle`.
+- `sleep_ticks` передаёт `defer=1` через RSI по SysV без изменения раскладки фрейма.
+  Спящий поток остаётся в очереди с `deferred=true` до ближайшего IRQ таймера:
+  `schedule` пропускает его, `stop`/`exit` и учёт CR3 по-прежнему видят его фрейм.
+  При пустом наборе готовых задач CPU получает idle. После пробуждения поток
+  повторно проверяет срок сна. `ready_count` исключает отложенные потоки, число
+  живых задач в `/proc/loadavg` их учитывает.
 - Linux-compat-состояние сознательно НЕ на `Tcb` — единственный источник правды `COMPAT_STATES`.
 - Тик: LAPIC-таймер, вектор 32 (`irq32_stub`), `TICK_HZ=1000` (1 мс). От неё считаются
   `sleep_ticks`, таймауты futex, watchdog (зависший syscall ≥ 500 тиков = 5 c).

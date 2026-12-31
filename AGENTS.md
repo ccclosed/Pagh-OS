@@ -281,9 +281,13 @@ critical/high verified security finding или регрессией, блоки�
 - **PATCH** — фиксы, диагностика, доки, тулинг, обновления зависимостей без
   изменения поведения. Docs-only коммиты (этот файл, README'шки) версию не бампают.
 
-**Текущие версии и недавняя история.** **`dev` currently reads 2.25.0** — готовящийся
-релиз с гибридным IPC. Перенос `ppkg` и HTTP/TLS в userspace входит в тот же
-неопубликованный релиз (`rust-apps/ppkg`, `crates/pagh-pkg-core`,
+**Текущие версии и недавняя история.** **Версия для `dev` в этой ветке currently reads 2.26.0** —
+в разработке. Самосборка ядра в офлайн-госте: `python3 tools/e2e.py rustc --kernel`.
+Подготовка образа, ограничения и замеры — `tools/README.md` § rustc.
+
+**`main` reads 2.25.0** — stable-релиз `v2.25.0` (PR #208) с гибридным IPC.
+Перенос `ppkg` и HTTP/TLS в userspace вошёл в тот же релиз
+(`rust-apps/ppkg`, `crates/pagh-pkg-core`,
 `crates/pagh-http`). Обычное ядро запускает `/mnt/usr/bin/ppkg` в ring 3;
 reference-конвейер ядра доступен только через `kernel_pkg_reference` для старых
 `lx_*`-харнессов. Boot staging несёт ELF отдельным Limine-модулем; provisioning
@@ -294,7 +298,7 @@ reference-конвейер ядра доступен только через `ke
 `close_range`, UDP `sendmmsg`. QEMU-приёмка OpenCode проверяет установку 2.7.0
 по HTTPS и запуск после перезагрузки, а для 2.6.6 — мышь и восстановление сессии
 SQLite. Workflow публикует ядро и отдельный production ELF `ppkg` одного тега.
-**`main` reads 2.24.0** — это stable-релиз `v2.24.0` (2026-11-20). `dev` был слит в `main`
+**Предыдущий stable-релиз `v2.24.0`** (2026-11-20). `dev` был слит в `main`
 через `--no-ff` (PR #146) на 2.24.0, после чего копил следующий релиз, пока bump не сделан в PR,
 который его выпускает. `main` до этого читал 2.22.9 — hotfix раунда 4: read-only out-указатель
 сисколла больше не вешает CPU, FPU/SSE изолированы между

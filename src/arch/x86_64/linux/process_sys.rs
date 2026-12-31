@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::ptr;
 
 use crate::sync::spinlock::Spinlock;
+use crate::task::stack::{EXEC_BYTES, EXEC_ENTRIES};
 
 use super::errno::Errno;
 use super::misc::duration_to_ticks;
@@ -270,19 +271,17 @@ pub fn sys_wait4(pid: u64, status: u64, options: u64, rusage: u64) -> Result<u64
     }
 }
 
-fn exec_cstr(ptr: u64, budget: &mut usize) -> Result<Vec<u8>, Errno> {
+fn exec_cstr(ptr: u64, budget: &mut usize, limit: usize) -> Result<Vec<u8>, Errno> {
     if ptr == 0 {
         return Err(Errno::EFAULT);
     }
     let mut out = Vec::new();
-    for i in 0..4096u64 {
+    for i in 0..limit.min(EXEC_BYTES - *budget) as u64 {
         check_user_ptr(ptr + i, 1)?;
+        // SAFETY: проверен ровно один байт в пользовательском отображении.
         let b = unsafe { ptr::read((ptr + i) as *const u8) };
         if b == 0 {
-            *budget = budget.checked_add(out.len() + 1).ok_or(Errno::E2BIG)?;
-            if *budget > 4096 {
-                return Err(Errno::E2BIG);
-            }
+            *budget += out.len() + 1;
             return Ok(out);
         }
         out.push(b);
@@ -294,14 +293,18 @@ fn exec_vec(base: u64, budget: &mut usize) -> Result<Vec<Vec<u8>>, Errno> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for i in 0..256u64 {
+    for i in 0..=EXEC_ENTRIES as u64 {
         let slot = base + i * 8;
         check_user_ptr(slot, 8)?;
+        // SAFETY: все восемь байт указателя проверены, выравнивание не требуется.
         let p = unsafe { ptr::read_unaligned(slot as *const u64) };
         if p == 0 {
             return Ok(out);
         };
-        out.push(exec_cstr(p, budget)?);
+        if i == EXEC_ENTRIES as u64 {
+            return Err(Errno::E2BIG);
+        }
+        out.push(exec_cstr(p, budget, EXEC_BYTES)?);
     }
     Err(Errno::E2BIG)
 }
@@ -320,7 +323,7 @@ fn runerr(e: crate::task::process::RunError) -> Errno {
 /// execve(59), путь инструкции `syscall`: заменить CR3/образ и вернуться через
 pub fn sys_execve(regs: &mut SavedRegs, path: u64, argv: u64, envp: u64) -> Result<u64, Errno> {
     let mut budget = 0usize;
-    let pathb = exec_cstr(path, &mut budget)?;
+    let pathb = exec_cstr(path, &mut budget, 4096)?;
     let path = String::from_utf8(pathb).map_err(|_| Errno::EINVAL)?;
     // Право на исполнение проверяется ЗДЕСЬ, на границе syscall, до любой работы
     // применяются ниже, а не здесь — неудачный exec не должен менять ids.

@@ -175,6 +175,7 @@ impl Channel {
         loop {
             match self.tx.write(data) {
                 PipeWriteResult::Data(n) => return Ok(n),
+                PipeWriteResult::TooLarge => return Err(Errno::EMSGSIZE),
                 PipeWriteResult::Broken => return Err(Errno::EPIPE),
                 PipeWriteResult::WouldBlock => wait(sock, nb)?,
             }

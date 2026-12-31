@@ -36,6 +36,9 @@ pub struct Tcb {
     pub kernel_rsp: u64,
     /// Физический адрес PML4 этой задачи (перезагружается в CR3 при переключении).
     pub cr3: u64,
+    /// Пропуск до следующего IRQ таймера. Фрейм остаётся в общей очереди:
+    /// stop/exit и проверка владельцев CR3 видят и спящие задачи.
+    pub(crate) deferred: bool,
 }
 
 impl Tcb {
@@ -45,6 +48,7 @@ impl Tcb {
             pid,
             kernel_rsp,
             cr3,
+            deferred: false,
         }
     }
 }
@@ -168,11 +172,7 @@ pub fn resume_stopped(pid: u64) -> bool {
     let Some((rsp, cr3)) = STOPPED_TASKS.lock().remove(&pid) else {
         return false;
     };
-    requeue(Tcb {
-        pid,
-        kernel_rsp: rsp,
-        cr3,
-    });
+    requeue(Tcb::new(pid, rsp, cr3));
     true
 }
 
@@ -323,6 +323,7 @@ static IDLE_TASK: Spinlock<Tcb> = Spinlock::new(Tcb {
     pid: IDLE_PID,
     kernel_rsp: 0,
     cr3: 0,
+    deferred: false,
 });
 
 /// `true`, когда `pid` — idle-задача.
@@ -354,15 +355,21 @@ pub fn ticks() -> u64 {
     TICK_COUNT.load(Ordering::Relaxed)
 }
 
-/// Заблокировать вызывающий поток примерно на `n` тиков таймера, засыпая между
-/// ~`n / TICK_HZ` секунд. У вызывающего ОБЯЗАНЫ быть включены прерывания (у
-/// вечным. Ожидание переживает (астрономическое) переполнение счётчика тиков
+/// Уступить процессор до следующего тика и повторить до истечения срока.
+/// Вызывать с IF=1 вне локов. HLT останавливает весь CPU, он уместен только
+/// в idle. После SIGCONT проверяем срок снова, включая переполнение ticks.
 pub fn sleep_ticks(n: u64) {
     let start = ticks();
     while ticks().wrapping_sub(start) < n {
-        // `hlt` с замаскированным IF спит вечно (разбудит только NMI), а окно
-        crate::arch::cpu::enable_interrupts();
-        crate::arch::cpu::halt();
+        if is_idle(current_pid()) {
+            crate::arch::cpu::enable_interrupts();
+            crate::arch::cpu::halt();
+        } else {
+            crate::arch::x86_64::linux::watchdog_tick();
+            // SAFETY: тот же канонический фрейм, что и в yield_current.
+            // Признак сна передаётся вместе с фреймом под CLI.
+            unsafe { crate::task::switch::yield_switch(true) };
+        }
     }
 }
 /// Отладочная растяжка: проверить, что сохранённый фрейм контекста по `rsp`
@@ -470,8 +477,22 @@ pub fn spawn(tcb: Tcb) -> u64 {
     pid
 }
 
-pub fn schedule() -> Option<Tcb> {
+/// Снять фрейм без выбора на исполнение (quiesce в selftest, IF=0).
+pub(crate) fn take_queued() -> Option<Tcb> {
     READY_QUEUE.lock().pop_front()
+}
+
+/// Кооперативная уступка не будит спящих. На IRQ сохраняем FIFO, в том
+/// числе порядок между проснувшимися задачами и вытесненной задачей.
+pub fn schedule() -> Option<Tcb> {
+    let mut q = READY_QUEUE.lock();
+    let pos = q.iter().position(|t| !t.deferred)?;
+    q.remove(pos)
+}
+
+/// Включая задачи, отложенные до тика.
+pub(crate) fn queued(pid: u64) -> bool {
+    READY_QUEUE.lock().iter().any(|t| t.pid == pid)
 }
 
 pub fn requeue(tcb: Tcb) {
@@ -500,17 +521,21 @@ pub fn current_pid_atomic() -> u64 {
 /// Число готовых задач с учётом текущей, если она не idle. Вызывается
 /// из обычного контекста ядра или сисколла вне лока ready-очереди.
 pub fn ready_count() -> u64 {
-    let queued = READY_QUEUE.lock().len() as u64;
+    let queued = READY_QUEUE.lock().iter().filter(|t| !t.deferred).count() as u64;
     queued + if is_idle(current_pid()) { 0 } else { 1 }
 }
 
 /// Счётчики живых задач плюс последний выданный pid, для `/proc/loadavg`.
 /// Порядок локов как в остальном планировщике: `READY_QUEUE` (внутри
 pub fn loadavg_counts() -> (u64, u64, u64) {
-    let runnable = ready_count();
+    let q = READY_QUEUE.lock();
+    let running = u64::from(!is_idle(current_pid()));
+    let runnable = running + q.iter().filter(|t| !t.deferred).count() as u64;
+    let live = running + q.len() as u64;
+    drop(q);
     let stopped = STOPPED_TASKS.lock().len() as u64;
     let last_pid = NEXT_PID.load(Ordering::Relaxed).saturating_sub(1);
-    (runnable, runnable + stopped, last_pid)
+    (runnable, live + stopped, last_pid)
 }
 /// Экспоненциально затухающие средние нагрузки за 1/5/15 минут, fixed point
 /// предел. `loadavg_counts` берёт локы ready/stopped, поэтому это должно
@@ -649,6 +674,7 @@ pub fn kernel_thread_spawn_named(entry: fn(), name: &'static str) -> u64 {
             // пространству: даже если spawn вызван под временным CR3
             // (`with_user_space`), Tcb.cr3 должен быть PML4 ядра.
             cr3: vmm::kernel_pml4_phys(),
+            deferred: false,
         };
         spawn(tcb);
         pid
@@ -698,6 +724,9 @@ fn restore_idle(cur: u64, label: &str) -> u64 {
 #[no_mangle]
 pub extern "C" fn scheduler_tick_irq(current_rsp: u64) -> u64 {
     let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    for t in READY_QUEUE.lock().iter_mut() {
+        t.deferred = false;
+    }
 
     if tick % 100 == 0 {
         crate::trace!("Tick {} RSP=0x{:x}", tick, current_rsp);
@@ -763,7 +792,7 @@ pub fn yield_current() {
     // затем переключает стеки; позже задача возобновляется любым путём
     // восстановления.
     unsafe {
-        crate::task::switch::yield_switch();
+        crate::task::switch::yield_switch(false);
     }
 }
 
@@ -782,9 +811,19 @@ pub fn cooperative_checkpoint() {
 }
 
 /// Вызывается из `yield_switch` с сохранённым фреймом и возвращает RSP для восстановления.
-pub extern "C" fn scheduler_yield_switch(current_rsp: u64) -> u64 {
+pub extern "C" fn scheduler_yield_switch(current_rsp: u64, defer: u64) -> u64 {
     let cur = current_pid();
 
+    if defer != 0 && !is_idle(cur) {
+        crate::task::fpu::save_if_user(cur, current_rsp);
+        let mut task = Tcb::new(cur, current_rsp, vmm::current_pml4_phys());
+        task.deferred = true;
+        park_or_requeue(task);
+        return match schedule() {
+            Some(next) => restore_task(cur, next, "restore-sleep"),
+            None => restore_idle(cur, "restore-sleep-idle"),
+        };
+    }
     let next = match schedule() {
         Some(tcb) => tcb,
         // Без преемника продолжаем на своём стеке, кроме случая остановки.

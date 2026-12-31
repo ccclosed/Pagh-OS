@@ -7,7 +7,7 @@ fn quiesce() -> (bool, Vec<Tcb>) {
     let entry_if = interrupts_enabled();
     disable_interrupts();
     let mut saved: Vec<Tcb> = Vec::new();
-    while let Some(t) = scheduler::schedule() {
+    while let Some(t) = scheduler::take_queued() {
         saved.push(t);
     }
     (entry_if, saved)
@@ -32,6 +32,23 @@ pub fn spawn_sched() {
     scheduler::spawn(Tcb::new(p, 0x8000, 0));
     assert_eq_kernel!(scheduler::schedule().unwrap().pid, p, "spawn+sched");
     assert_kernel!(scheduler::schedule().is_none(), "spawn left no extra tasks");
+    let sleeping_pid = scheduler::next_pid();
+    let mut sleeper = Tcb::new(sleeping_pid, 0, 0);
+    sleeper.deferred = true;
+    scheduler::requeue(sleeper);
+    let runnable = scheduler::next_pid();
+    scheduler::requeue(Tcb::new(runnable, 0, 0));
+    assert_eq_kernel!(
+        scheduler::schedule().map(|t| t.pid),
+        Some(runnable),
+        "yield skips sleeping task"
+    );
+    assert_kernel!(scheduler::schedule().is_none(), "only deferred task: idle");
+    assert_kernel!(
+        scheduler::queued(sleeping_pid),
+        "sleep preserves queued frame"
+    );
+    scheduler::remove_ready_pids(&[sleeping_pid, runnable]);
     resume(entry_if, saved);
 }
 pub fn empty_queue() {

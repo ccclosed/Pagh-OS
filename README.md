@@ -102,6 +102,12 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
 - Host: `cd host-tests && cargo test` (или `python tools/host_tests.py`) — нумерованные
   свойства `p01`–`p74` и именованные модули на `proptest`.
 - E2E: `python tools/e2e.py selftest|shell|usb|…` управляет гостем через QEMU monitor.
+- **Компиляция внутри Pagh:** `python3 tools/e2e.py rustc` запускает Linux-версии
+  `rustc`, Cargo и `rust-lld` в госте, компилирует программу и проверяет её вывод.
+  `--kernel` запускает в госте офлайн-сборку release-ядра с чистым `target/`,
+  включая `core`, `alloc` и зависимости. Хост извлекает `pagh.elf` и повторно
+  запускает QEMU для проверки BOOTID и `selftest`. Компилятор и Cargo поставляются
+  готовыми. Подготовка образа и замер времени — [в справочнике](tools/README.md#rustc).
 
 ---
 

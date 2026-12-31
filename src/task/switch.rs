@@ -6,7 +6,7 @@ use core::arch::asm;
 /// # Инвариант единого сохранённого фрейма (Requirement 5.1)
 /// никогда не попадала в очередь (её сохранённый RSP жил лишь в локальной
 /// прерывания всегда кладёт все пять. Поэтому синтетические ring0-фреймы обязаны
-pub unsafe fn yield_switch() {
+pub unsafe fn yield_switch(defer: bool) {
     // Селекторы ядра для синтезированного iretq-фрейма. Те же значения, что CPU
     let kernel_cs = crate::arch::x86_64::gdt::Selectors::kernel_code().0 as u64;
     let kernel_ss = crate::arch::x86_64::gdt::Selectors::kernel_data().0 as u64;
@@ -49,6 +49,9 @@ pub unsafe fn yield_switch() {
         // Исправление #GP на foreground-ожидании: эти значения ОБЯЗАНЫ быть
         in("r10") kernel_cs,
         in("r11") kernel_ss,
+        // Второй аргумент SysV scheduler_yield_switch. RSI не меняется до
+        // call, его слот в 21-словном фрейме по-прежнему на [+88].
+        in("rsi") u64::from(defer),
         switch_fn = sym crate::task::scheduler::scheduler_yield_switch,
         clobber_abi("C"),
     );

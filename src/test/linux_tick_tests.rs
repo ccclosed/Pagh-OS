@@ -134,6 +134,27 @@ fn tick_delivery_plan_inner() {
         "tick-test: SIGUSR1 queued"
     );
 
+    // Cargo jobserver прерывает читающий поток через SIGUSR1. Ограничиваем
+    // само ожидание, чтобы регрессия дала EAGAIN и не повесила selftest.
+    let reader = compat::with_current_compat(|cs| {
+        let mut fds = cs.fds.lock();
+        let (r, _) = fds.pipe(false).ok()?;
+        let crate::task::fd::OpenObject::PipeRead(rx) = fds.get(r)? else {
+            return None;
+        };
+        rx.set_rcv_timeout_ms(10);
+        Some(r)
+    })
+    .flatten();
+    assert_kernel!(
+        reader.is_some_and(|r| crate::arch::x86_64::linux::io_sys::sys_read(
+            r as u64,
+            TICK_STACK_VA,
+            1
+        ) == Err(crate::arch::x86_64::linux::errno::Errno::EINTR)),
+        "tick-test: pending signal interrupts empty pipe read"
+    );
+
     // ── A. A kernel-mode frame consumes NOTHING ──────────────────────────
     let mut kernel_frame = fake_frame(KERNEL_CS, 0xffff_ffff_8000_1234);
     let before = kernel_frame;

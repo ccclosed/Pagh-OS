@@ -1001,6 +1001,38 @@ pub fn memfd_mmap_shared_coherent() {
         );
         assert_eq_kernel!(get_u32(0x500), 0, "memfd: page starts zeroed");
 
+        // Приватное отображение с ненулевым offset: вторая порция чтения
+        // заканчивается внутри страницы, хвост за EOF должен остаться нулевым.
+        const BATCH: u64 = 32 * 4096;
+        assert_kernel!(
+            io_sys::sys_ftruncate(fd, 4096 + BATCH + 2) == Ok(0)
+                && node.write(4096 + BATCH - 1, b"abc") == Ok(3),
+            "memfd: prepare private mapping"
+        );
+        let size = BATCH + 4096;
+        match mem_sys::sys_mmap(0, size, PROT_READ as u64, MAP_PRIVATE as u64, fd, 4096) {
+            Ok(base) => {
+                // SAFETY: четыре байта на стыке страниц внутри читаемого mmap.
+                let word = unsafe { core::ptr::read_unaligned((base + BATCH - 1) as *const u32) };
+                assert_eq_kernel!(
+                    word,
+                    u32::from_le_bytes(*b"abc\0"),
+                    "memfd: private mmap EOF"
+                );
+                assert_eq_kernel!(
+                    mem_sys::sys_munmap(base, size),
+                    Ok(0),
+                    "memfd: unmap private"
+                );
+            }
+            Err(_) => assert_kernel!(false, "memfd: private file mapping"),
+        }
+        assert_eq_kernel!(
+            io_sys::sys_ftruncate(fd, 8192),
+            Ok(0),
+            "memfd: restore size"
+        );
+
         // Невыровненная таблица, пустой элемент и короткий последний буфер.
         // Позиционная запись должна оставить смещение дескриптора на нуле.
         let iov = SCRATCH_VA + 0x601;
@@ -1665,6 +1697,29 @@ pub fn madvise_dontneed_zero_refault() {
             mem_sys::sys_munmap(base, 4 * 4096),
             Ok(0),
             "madvise: munmap keeps its region contract"
+        );
+        // Два смежных mmap объединяются; рост второго должен сохранить первый.
+        let alloc = || {
+            mem_sys::sys_mmap(
+                0,
+                4096,
+                3,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            )
+        };
+        assert_eq_kernel!(alloc(), Ok(base), "mremap: first page");
+        assert_eq_kernel!(alloc(), Ok(base + 4096), "mremap: adjacent page");
+        assert_eq_kernel!(
+            mem_sys::sys_mremap(base + 4096, 4096, 8192, 0, 0),
+            Ok(base + 4096),
+            "mremap: grow suffix"
+        );
+        assert_eq_kernel!(
+            mem_sys::sys_munmap(base, 3 * 4096),
+            Ok(0),
+            "mremap: prefix and extended suffix covered"
         );
     });
     restore_synth(me, saved);
@@ -3052,6 +3107,39 @@ pub fn scm_rights_truncation_and_errors() {
             Err(Errno::ENOBUFS),
             "scm-err: recvmsg msg_controllen > INT_MAX is ENOBUFS"
         );
+
+        // Rust std перед fork/exec создаёт AF_UNIX SOCK_SEQPACKET|CLOEXEC.
+        // Короткое чтение первого сообщения не оставляет хвост во втором.
+        if io_sys::sys_socketpair(1, 5 | 0x80000 | 0x800, 0, SCRATCH_VA + 0x40).is_ok() {
+            let tx = get_u32(0x40) as u64;
+            let rx = get_u32(0x44) as u64;
+            put_u32(0x450, 4);
+            assert_kernel!(
+                unix_sock::sys_getsockopt(rx, 1, 3, SCRATCH_VA + 0x454, SCRATCH_VA + 0x450)
+                    == Ok(0)
+                    && get_u32(0x454) == 5,
+                "seqpacket: SO_TYPE"
+            );
+            put(0x400, b"abcdefghNEXT");
+            assert_kernel!(
+                io_sys::sys_write(tx, SCRATCH_VA + 0x400, 8) == Ok(8)
+                    && io_sys::sys_write(tx, SCRATCH_VA + 0x408, 4) == Ok(4)
+                    && io_sys::sys_read(rx, SCRATCH_VA + 0x440, 2) == Ok(2)
+                    && io_sys::sys_read(rx, SCRATCH_VA + 0x440, 16) == Ok(4)
+                    && get_u32(0x440) == u32::from_le_bytes(*b"NEXT")
+                    && io_sys::sys_read(rx, SCRATCH_VA + 0x440, 8) == Err(Errno::EAGAIN),
+                "seqpacket: one packet per read, discard truncated tail"
+            );
+            let _ = io_sys::sys_close(tx);
+            assert_eq_kernel!(
+                io_sys::sys_read(rx, SCRATCH_VA + 0x440, 8),
+                Ok(0),
+                "seqpacket: EOF"
+            );
+            let _ = io_sys::sys_close(rx);
+        } else {
+            assert_kernel!(false, "seqpacket: socketpair");
+        }
 
         // ── ENOTSOCK: sendmsg/recvmsg на pipe ──
         assert_eq_kernel!(

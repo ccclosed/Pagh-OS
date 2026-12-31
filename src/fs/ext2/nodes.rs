@@ -183,6 +183,13 @@ impl VfsNode for Ext2Dir {
         notify::emit(self.key(), notify::CREATE | notify::ISDIR, name);
         Ext2Fs::node_for(&self.fs, ino, name, self.key()).map_err(fs_to_vfs)
     }
+    fn rename_new(&self, old: &str, new: &str) -> VfsResult<()> {
+        let is_dir = self.fs.rename_new(self.ino, old, new).map_err(fs_to_vfs)?;
+        let kind = if is_dir { notify::ISDIR } else { 0 };
+        notify::emit(self.key(), notify::DELETE | kind, old);
+        notify::emit(self.key(), notify::CREATE | kind, new);
+        Ok(())
+    }
     fn create_file(&self, name: &str) -> VfsResult<Arc<dyn VfsNode>> {
         let ino = self.fs.create(self.ino, name, false).map_err(fs_to_vfs)?;
         notify::emit(self.key(), notify::CREATE, name);

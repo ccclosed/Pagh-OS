@@ -160,6 +160,7 @@ MODE_DEFAULTS = {
     "pagh-sh": {"timeout": 240.0, "serial": "serial_pagh_sh.log"},
     "coreutils": {"timeout": 900.0, "serial": "serial_coreutils.log"},
     "opencode": {"timeout": 240.0, "serial": "serial_opencode.log"},
+    "rustc": {"timeout": 300.0, "serial": "serial_rustc.log"},
     # Stage-4 terminal window: UX (history/editing/wheel/selection/nano) and
     # lifecycle (exit/restart, 20 close+reopen cycles, two-window isolation).
     # Generous: every cycle boots a kernel shell session and runs one command.
@@ -181,6 +182,7 @@ MODE_REQUIRED_FEATURES = {
 # Default evidence filters per mode (the `[WATCHDOG]`/`[DIAG]`/`LXSELFTEST`/`[EXC #N]`
 # marker family AGENTS.md pins the E2E surface to).
 MODE_EVIDENCE = {
+    "rustc": (r"RUSTPROBE", r"^rustc ", r"^cargo ", r"^error:"),
     "ppkg-userspace": (r"ppkg:|Package:|hello from apt|lxrun:|PANIC|\[EXC|pagh:/>",),
     "selftest": (
         r"SELFTEST SUMMARY", r"=== kernel self-test", r"^FAIL", r"^ok\s",
@@ -689,9 +691,9 @@ def _elf_load_ranges(data: bytes) -> list[tuple[int, int]]:
     return ranges
 
 
-def make_boot_tag(elf_sha256: str) -> bytes:
-    """Per-run tag: fixed length, build hash + pid, unique per run."""
-    tail = f"{elf_sha256[:12]}{os.getpid() % 10000:04d}"
+def make_boot_tag(elf_sha256: str, *, guest_build: bool = False) -> bytes:
+    """Distinguish both stages even if the guest reproduces the bootstrap ELF."""
+    tail = f"{elf_sha256[:12]}{(os.getpid() + int(guest_build)) % 10000:04d}"
     tag = BOOT_TAG_PREFIX + tail.encode()
     assert len(tag) == BOOT_TAG_LEN, (len(tag), BOOT_TAG_LEN)
     return tag
@@ -1474,7 +1476,7 @@ class Harness:
         self.mini_repo_snapshot = TreeSnapshot(MINI_REPO, MINI_REPO_BACKUP)
         # Per-run private NVRAM: firmware must never inherit boot state.
         self.run_dir = CACHE / f"e2e_run_{mode.replace('-', '_')}_{os.getpid()}"
-        if mode == "opencode" and not a.stage_dir:
+        if mode in ("opencode", "rustc") and not a.stage_dir:
             self.stage_dir = self.run_dir / "esp"
         self.vars_path = self.run_dir / "OVMF_VARS.fd"
         self.tag: str | None = None
@@ -1659,11 +1661,18 @@ class Harness:
         data_device = ("nvme,drive=hd0,serial=pagh0001" if getattr(a, "nvme", False)
                        else "virtio-blk-pci,drive=hd0")
         esp = f"file=fat:rw:{self.stage_dir},format=raw"
-        if self.mode == "opencode":
+        if self.mode in ("opencode", "rustc"):
             # При повторной загрузке с vvfat под нагрузкой может зависнуть OVMF/Limine.
             esp = f"file={self.run_dir / 'esp.img'},format=raw,snapshot=on"
-        argv += ["-drive", esp,
-                 "-drive", f"file={disk},format=raw,if=none,id=hd0",
+        if self.mode == "rustc":
+            # OVMF can stall for minutes reading the kernel via emulated IDE.
+            # Keep the ESP on a separate SCSI bus: Pagh attaches the first
+            # virtio-blk device, which must remain the writable ext2 disk.
+            argv += ["-device", "virtio-scsi-pci,id=scsi", "-drive", f"if=none,id=esp,{esp}",
+                     "-device", "scsi-hd,drive=esp,bootindex=1"]
+        else:
+            argv += ["-drive", esp]
+        argv += ["-drive", f"file={disk},format=raw,if=none,id=hd0",
                  "-device", data_device]
         if usb_hid:
             # Physical-machine shape: a controller the kernel owns, with the two
@@ -1685,7 +1694,7 @@ class Harness:
             # QEMU user-net: the guest reaches a host-side mirror on 10.0.2.2:8000
             # and, for the live mode, the outside world.
             argv += ["-netdev", "user,id=net0", "-device", "e1000,netdev=net0"]
-        elif self.mode == "opencode":
+        elif self.mode in ("opencode", "rustc"):
             # Без -nic none QEMU создаёт сетевой адаптер даже при net=False.
             argv += ["-nic", "none"]
         if usb_storage_disk is not None:
@@ -1711,6 +1720,7 @@ class Harness:
                  "-display", "none", "-no-reboot",
                  "-d", "guest_errors", "-D", str(self.qemu_log)]
         self.guest = Guest(argv, self.serial_log, self.monitor, self.qemu_stderr)
+        self.boot_record = None  # a previous VM's BOOTID cannot prove this boot
         self.guest.start()
         if need_keyboard:
             self.kb = Keyboard(self.monitor, a.key_delay)
@@ -5566,6 +5576,95 @@ def _prepare_probe_system_disk(h: "Harness", image: pathlib.Path,
     _inject_verified_exec(image, probe, name)
 
 
+def mode_rustc(h: Harness) -> tuple[str, int]:
+    """Compile and execute a fresh Rust program inside Pagh."""
+    import rustc_e2e
+    import tarfile
+    from opencode_e2e import make_esp
+
+    image = h.run_dir / "system.img"
+    for tool in ("gcc", "ldd", "debugfs", "mcopy", "mformat"):
+        if not shutil.which(tool):
+            raise SetupError(f"rustc: missing {tool}")
+    make_esp(h.stage_dir, h.run_dir / "esp.img")
+    _format_system_disk(h, image, 3072)
+    marker = os.urandom(8).hex()
+    h.metrics["marker"] = marker
+    try:
+        rustc_e2e.install(image, marker, h.a.kernel)
+    except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        raise SetupError(f"rustc: {exc}") from exc
+    if h.a.keep_artifacts:
+        saved = CACHE / f"rustc-{marker}.img"
+        image.rename(saved)
+        image = saved
+        h.metrics["guest disk"] = str(image)
+    h.boot(need_keyboard=True, disk=image, net=False)
+    guest, kb = h.guest, h.kb
+    if not wait_for_shell(guest, kb, h.a, h.a.boot_timeout):
+        raise HarnessError("rustc: no kernel shell")
+    kb.text("lxrun /mnt/usr/bin/bash /mnt/build.sh")
+    kb.key("ret")
+    started = time.monotonic()
+    cargo_started = None
+
+    def record_start(serial: str) -> None:
+        # Wall time on the host: the guest's LAPIC ticks can be delayed by I/O.
+        nonlocal cargo_started
+        if cargo_started is None and re.search(r"(?m)^RUSTPROBE cargo\r?$", serial):
+            cargo_started = time.monotonic()
+
+    failed = r"(?m)^error: could not (?:compile|execute)|RUSTPROBE FAIL|PANIC|\[EXC #|\[PMM\] DOUBLE FREE"
+    passed = r"(?m)^RUSTPROBE PASS\r?$"
+    if wait_for(guest, [failed, passed], h.timeout, tick=0.25, on_tick=record_start,
+                label="guest rustc") != passed:
+        raise HarnessError("rustc: guest failed or timed out:\n" + tail(guest.serial(), 40))
+    finished = time.monotonic()
+    text = guest.serial()
+    if not h.check("fresh guest executable", rustc_e2e.check_output(text, marker, h.a.kernel), marker):
+        return "FAIL", EXIT_FAIL
+    h.metrics["guest script seconds"] = round(finished - started, 2)
+    if cargo_started is not None:
+        h.metrics["guest cargo and link seconds"] = round(finished - cargo_started, 2)
+    if h.a.kernel:
+        h.verify_boot()
+        kb.close()
+        guest.stop()
+        h.kb = h.guest = None
+        proof = pathlib.Path(tempfile.mkdtemp(prefix="rustc-", dir=CACHE))
+        shutil.copyfile(h.serial_log, proof / "build.log")
+        h.metrics["build evidence"] = str(proof)
+        h.metrics["bootstrap sha256"] = h.elf_sha
+        h.metrics["bootstrap BOOTID"] = h.tag
+        # No kernel binary or target/ was injected into the data disk. Extract
+        # only after QEMU has released the disk, then tag a separate staged copy.
+        path = "/pagh/target/x86_64-unknown-none/release/pagh.elf"
+        subprocess.run(["debugfs", "-R", f"dump {path} pagh.elf", image],
+                       cwd=proof, check=True, timeout=120)
+        h.elf = proof / "pagh.elf"
+        if not h.elf.is_file() or not _elf_load_ranges(h.elf.read_bytes()):
+            raise HarnessError("rustc: missing or invalid guest ELF")
+        h.elf_sha = sha256_file(h.elf)
+        staged = h.stage_dir / "pagh.elf"
+        shutil.copyfile(h.elf, staged)
+        h.boot_patch = patch_boot_tag(staged, make_boot_tag(h.elf_sha, guest_build=True))
+        if not h.boot_patch["patched"]:
+            raise BootIdentityError(h.boot_patch["reason"])
+        h.tag = h.boot_patch["tag"]
+        make_esp(h.stage_dir, h.run_dir / "esp.img")
+        h.boot(need_keyboard=True, disk=image, net=False)
+        if not wait_for_shell(h.guest, h.kb, h.a, h.a.boot_timeout):
+            raise HarnessError("rustc: guest-built kernel failed to boot")
+        h.kb.text("selftest")
+        h.kb.key("ret")
+        summary = r"SELFTEST SUMMARY: [1-9]\d* routines, 0 failed checks"
+        if wait_for(h.guest, [r"(?m)^FAIL|PANIC|\[PMM\] DOUBLE FREE", summary], 300,
+                    label="guest-built kernel selftest") != summary:
+            raise HarnessError("rustc: guest-built kernel selftest failed")
+        h.check("guest-built kernel selftest", True, regex_first(summary, h.guest.serial()))
+    return "PASS", EXIT_PASS
+
+
 def mode_opencode(h: Harness) -> tuple[str, int]:
     """Проверяет запуск CLI и восстановление сессии после перезапуска QEMU."""
     import opencode_e2e as oc
@@ -6077,6 +6176,7 @@ MODES = {
     "pagh-sh": mode_pagh_sh,
     "coreutils": mode_coreutils,
     "opencode": mode_opencode,
+    "rustc": mode_rustc,
     "usb-storage": mode_usb_storage,
     "smoke": mode_smoke,
     "boot-check": mode_boot_check,
@@ -6337,6 +6437,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="USB BOT/SCSI acceptance: attach a generated FAT32 MBR image and run "
              "the freestanding ring-3 read-only mount/read/statfs/write/umount probe")
 
+    rc = sub.add_parser("rustc", parents=[common], help="compile Rust in a networkless guest")
+    rc.add_argument("--kernel", action="store_true", help="also build and link Pagh inside Pagh")
     oc = sub.add_parser("opencode", parents=[common],
                         help="OpenCode 2.6.6 TUI, keyboard, mouse and SQLite across a cold restart")
     oc.add_argument("--runtime-dir", default=CACHE / "oc-native",
@@ -6380,7 +6482,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     mode = args.mode
-    if mode == "opencode":
+    if mode in ("opencode", "rustc"):
+        if mode == "rustc" and args.kernel and args.timeout is None:
+            args.timeout = 3600
         args.accel = args.accel or "kvm"
         args.cpu = args.cpu or ("host,-avx,-avx2,-xsave" if args.accel == "kvm"
                                 else "max,-avx,-avx2,-xsave")
@@ -6445,7 +6549,7 @@ def main(argv: list[str] | None = None) -> int:
         # trustworthy storage verdict, so do not allow the optional legacy
         # behaviour used by older modes here.
         args.require_boot_proof = True
-    if mode in ("pagh-sh", "coreutils", "opencode"):
+    if mode in ("pagh-sh", "coreutils", "opencode", "rustc"):
         if args.disk or getattr(args, "nvme", False) or args.reuse_scratch_disk:
             print(f"[e2e] {mode}: --disk/--nvme/--reuse-scratch-disk are not supported; "
                   "this mode owns a private temporary system image.", file=sys.stderr)

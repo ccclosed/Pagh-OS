@@ -122,11 +122,7 @@ fn classify(vm: &VmRegionSet, page: u64) -> (MappingKind, bool, bool) {
         // Куча brk всегда writable + NX (как в обработчике #PF).
         return (MappingKind::LazyHeap, true, true);
     }
-    if let Some(r) = vm
-        .mmaps
-        .iter()
-        .find(|r| page >= r.base && page < r.base + r.pages * PAGE_SIZE)
-    {
+    if let Some(r) = vm.region_at(page) {
         let kind = if r.prot == 0 {
             MappingKind::ProtNone
         } else if !r.anon {

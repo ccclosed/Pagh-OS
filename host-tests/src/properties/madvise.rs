@@ -37,7 +37,7 @@ proptest! {
         let middle = start + left * 4096;
         let end = middle + right * 4096;
         let mut vm = VmRegionSet::new(0x100000, start);
-        vm.mmaps = vec![region(start, left, true), region(middle, right, true)];
+        vm.mmaps = [region(start, left, true), region(middle, right, true)].into();
         prop_assert!(anonymous_discard_covers(&vm, start, end));
         vm.mmaps[1].anon = false;
         prop_assert!(!anonymous_discard_covers(&vm, start, end));

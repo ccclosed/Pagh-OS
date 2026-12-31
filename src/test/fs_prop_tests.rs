@@ -369,6 +369,80 @@ pub fn p18_fs_op_round_trip() {
     }
     assert_kernel!(node.sync_file().is_ok(), "P18: unpinned writeback");
 
+    // Cargo создаёт target под временным именем вместе с CACHEDIR.TAG.
+    let links = root.nlink();
+    if let Ok(dir) = root.create_dir("target.tmp") {
+        assert_kernel!(
+            dir.create_file("CACHEDIR.TAG").is_ok()
+                && root.rename_new("target.tmp", "hello.txt").is_err()
+                && root.rename_new("target.tmp", "target").is_ok()
+                && root.lookup("target.tmp").is_err()
+                && root.lookup("target").is_ok_and(|d| {
+                    d.is_directory()
+                        && d.fs_ino() == dir.fs_ino()
+                        && d.lookup("CACHEDIR.TAG").is_ok()
+                        && d.lookup("..").is_ok_and(|p| p.fs_ino() == root.fs_ino())
+                })
+                && root.nlink() == links + 1,
+            "P18: Cargo directory rename preserves children and parent"
+        );
+        assert_kernel!(
+            dir.remove("CACHEDIR.TAG").is_ok()
+                && root.remove("target").is_ok()
+                && root.nlink() == links,
+            "P18: remove renamed directory"
+        );
+    } else {
+        assert_kernel!(false, "P18: create temporary directory");
+    }
+
+    // rust-lld: вывод через MAP_SHARED, затем публикация временного ELF.
+    // Проверяем переход между транзакциями, неполную страницу и метаданные.
+    if let Ok(tmp) = root.create_file("ld.tmp") {
+        let len = 64 * BS + 13;
+        assert_kernel!(
+            tmp.write(0, &vec![0; len]) == Ok(len)
+                && tmp.set_owner(123, 456).is_ok()
+                && tmp.set_mode(0o751).is_ok(),
+            "P18: prepare linker output"
+        );
+        for i in 0..=64 {
+            if let Ok(page) = tmp.pin_file_page(i) {
+                // SAFETY: page удерживает кадр mock-ФС, пишем первый байт.
+                unsafe {
+                    (crate::memory::vmm::phys_to_virt(page.0) as *mut u8).write(i as u8 + 1);
+                }
+            } else {
+                assert_kernel!(false, "P18: pin linker output");
+            }
+        }
+        assert_kernel!(
+            tmp.sync_file().is_ok()
+                && root.rename_new("ld.tmp", "hello.txt").is_err()
+                && root.rename_new("ld.tmp", "program").is_ok()
+                && root.lookup("ld.tmp").is_err(),
+            "P18: publish without replacing another name"
+        );
+        let loaded = Ext2Fs::mount_fs(dev.clone())
+            .ok()
+            .and_then(|fs| fs.root_node().lookup("program").ok());
+        assert_kernel!(
+            loaded.is_some_and(|file| {
+                let mut bytes = vec![0; len];
+                file.fs_ino() == tmp.fs_ino()
+                    && file.owner() == (123, 456)
+                    && file.mode() & 0o777 == 0o751
+                    && file.size() == len as u64
+                    && file.read(0, &mut bytes) == Ok(len)
+                    && (0..=64).all(|i| bytes[i * BS] == i as u8 + 1)
+            }),
+            "P18: remounted ELF retains inode, mode and all shared pages"
+        );
+        assert_kernel!(root.remove("program").is_ok(), "P18: remove executable");
+    } else {
+        assert_kernel!(false, "P18: create linker output");
+    }
+
     if let Some(key) = root.watch_key() {
         let queue = crate::vfs::notify::Instance::new();
         assert_kernel!(

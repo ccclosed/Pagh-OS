@@ -71,6 +71,14 @@ pub fn round_trip_self_test() {
         "virtio-blk: read-back equals written pattern"
     );
 
+    // Длинное чтение идёт прямо к устройству. Включаем только секторы
+    // до SCRATCH_A, чтобы проверка работала и на минимальном диске.
+    let mut run = alloc::vec![0u8; 16 * SECTOR];
+    assert_kernel!(
+        dev.read_block(SCRATCH_A - 15, &mut run) == Ok(run.len()) && run[15 * SECTOR..] == pattern,
+        "virtio-blk: streaming read sees write-through sector"
+    );
+
     // Restore the original contents and confirm the restore.
     assert_kernel!(
         dev.write_block(SCRATCH_A, &orig) == Ok(SECTOR),

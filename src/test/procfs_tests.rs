@@ -859,7 +859,7 @@ pub fn maps_file_identity() {
         cs.interp_path.clear();
         let mut vm = cs.vm.lock();
         // A file-backed mapping at 0x2000_0000 and an anonymous one at
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base: 0x2000_0000,
             pages: 1,
             writable: false,
@@ -873,7 +873,7 @@ pub fn maps_file_identity() {
                 file_offset: MMAP_OFF,
             }),
         });
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base: 0x3000_0000,
             pages: 1,
             writable: true,

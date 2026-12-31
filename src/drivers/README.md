@@ -64,7 +64,8 @@ PS/2 клавиатура и мышь, framebuffer-консоль, VT-эмуля
   Ключевые регистры: CTRL 0x0000, EERD 0x0014, ICR 0x00C0, IMC 0x00D8, RCTL 0x0100, TCTL 0x0400,
   RX-кольцо 0x2800.., TX-кольцо 0x3800..; `DESC_COUNT=64`, `BUF_SIZE=2048`.
 - `virtio::blk`: `init_blk(&[PciDevice])`, `VirtioBlkDevice` (реализует `BlockDevice`);
-  `SECTOR_CACHE_MAX=4096` секторов, write-through.
+  `SECTOR_CACHE_MAX=4096` секторов, write-through. Чтения больше 4 КиБ идут
+  прямо на устройство, чтобы загрузка больших файлов не вытесняла метаданные.
 - `ps2_kbd`: `init()`, `irq_handler()`, `has_pending()`, атомики `CTRL_C`, `CTRL_Z`, `FG_PID`
   (boot-сессия) и per-session `take_ctrl_c/ctrl_z`, `set_fg_pid/fg_pid` для окон.
 - `tty`: `init_shell_for(session, pgid)`, `shell_pgid_for()`, `foreground_pgid_for()`,

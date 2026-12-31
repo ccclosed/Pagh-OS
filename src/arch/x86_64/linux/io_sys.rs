@@ -332,6 +332,10 @@ fn read_pipe(e: &PipeEndpoint, dst: &mut [u8]) -> Result<usize, Errno> {
             PipeReadResult::Data(n) => return Ok(n),
             PipeReadResult::Eof => return Ok(0),
             PipeReadResult::WouldBlock if e.nonblocking() => return Err(Errno::EAGAIN),
+            // Поток jobserver Cargo прерывает блокирующий read через SIGUSR1.
+            PipeReadResult::WouldBlock if super::signal::has_deliverable_current() => {
+                return Err(Errno::EINTR);
+            }
             PipeReadResult::WouldBlock => {
                 let referenced = unix_sock::endpoint_reads_queue(e);
                 let timed_out = deadline
@@ -358,6 +362,7 @@ fn write_pipe(e: &PipeEndpoint, src: &[u8]) -> Result<usize, Errno> {
     loop {
         match e.write(src) {
             PipeWriteResult::Data(n) => return Ok(n),
+            PipeWriteResult::TooLarge => return Err(Errno::EMSGSIZE),
             PipeWriteResult::Broken => return Err(Errno::EPIPE),
             PipeWriteResult::WouldBlock if e.nonblocking() => return Err(Errno::EAGAIN),
             PipeWriteResult::WouldBlock => {
@@ -2412,14 +2417,6 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     if vfs::mount_id_for_path(&mounts, oldabs) != vfs::mount_id_for_path(&mounts, newabs) {
         return Err(Errno::EXDEV);
     }
-    if node.is_directory() {
-        crate::warn!(
-            "[linux] rename: directory rename not supported: {} -> {}",
-            oldabs,
-            newabs
-        );
-        return Err(Errno::EACCES);
-    }
     if flags & RENAME_NOREPLACE != 0 && walk(newabs, false).is_ok() {
         return Err(Errno::EEXIST);
     }
@@ -2451,6 +2448,19 @@ fn rename_paths(old: &str, new: &str, flags: u64) -> Result<u64, Errno> {
     // Источник: `node` уже разрешён выше (конечный компонент не разыменован),
     // его владелец — тот, кого защищает sticky-бит исходного каталога.
     check_dir_mutation_of(&odir, Some(node.owner()))?;
+    // Cargo публикует каталог target, ld — исполняемый файл через rename соседа.
+    // Сохранить inode (включая mode и владельца), когда ФС это умеет.
+    if oparent == nparent && target_owner.is_none() {
+        match odir.rename_new(oname, nname) {
+            Ok(()) => return Ok(0),
+            Err(vfs::VfsError::NotSupported) => {}
+            Err(e) => return Err(mutation_errno(e)),
+        }
+    }
+    // Для каталогов нет запасного пути через копирование содержимого файла.
+    if node.is_directory() {
+        return Err(Errno::EACCES);
+    }
     // Прочитать весь исходный файл.
     const RENAME_COPY_MAX: u64 = 64 * 1024 * 1024;
     let size = node.size();
@@ -3212,23 +3222,28 @@ pub fn sys_pipe2(pipefd: u64, flags: u64) -> Result<u64, Errno> {
 
 const AF_UNIX: u64 = 1;
 const SOCK_STREAM: u64 = 1;
+pub(super) const SOCK_SEQPACKET: u64 = 5;
 const SOCK_TYPE_MASK: u64 = 0xf;
 const SOCK_NONBLOCK: u64 = 0x800;
 const SOCK_CLOEXEC: u64 = 0x80000;
 
-/// `socketpair` (53): только AF_UNIX/SOCK_STREAM — канал, который libuv строит
+/// Rust std использует SOCK_SEQPACKET для канала ошибок fork/exec с CLOEXEC.
 pub fn sys_socketpair(domain: u64, sock_type: u64, protocol: u64, sv: u64) -> Result<u64, Errno> {
     if domain != AF_UNIX || protocol != 0 {
         return Err(Errno::EINVAL);
     }
-    if sock_type & SOCK_TYPE_MASK != SOCK_STREAM
+    let kind = sock_type & SOCK_TYPE_MASK;
+    if !matches!(kind, SOCK_STREAM | SOCK_SEQPACKET)
         || sock_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0
     {
         return Err(Errno::EINVAL);
     }
     check_user_ptr_writable(sv, 8)?;
     let pair = compat::with_current_compat(|cs| {
-        let p = cs.fds.lock().socketpair(sock_type & SOCK_NONBLOCK != 0)?;
+        let p = cs
+            .fds
+            .lock()
+            .socketpair(sock_type & SOCK_NONBLOCK != 0, kind == SOCK_SEQPACKET)?;
         if sock_type & SOCK_CLOEXEC != 0 {
             cs.fds.lock().set_cloexec(p.0, true);
             cs.fds.lock().set_cloexec(p.1, true);
