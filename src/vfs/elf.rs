@@ -509,58 +509,45 @@ impl ElfLoader {
                 file_offset: ph.p_offset & !4095,
             });
 
-            let mut addr = page_start;
-            while addr < page_end {
-                let frame = crate::memory::pmm::alloc_frame().ok_or("ELF: PMM OOM for LOAD")?;
-                // Страницы PT_LOAD — независимые кадры PMM, не физически
-                unsafe {
-                    ptr::write_bytes(vmm::phys_to_virt(frame) as *mut u8, 0, 4096);
-                }
-                // Каждый кадр регистрируется сразу после маппинга: любой поздний
-                mapped.map(frame, addr, flags)?;
-                addr += 4096;
-            }
-
-            if ph.p_filesz > 0 {
-                let file_off = ph.p_offset as usize;
-                let file_sz = ph.p_filesz as usize;
+            // Заполняем кадр до публикации PTE. Полные страницы файла не требуют
+            // обнуления и повторного обхода таблиц для поиска приёмника.
+            let file_off = ph.p_offset as usize;
+            let file_sz = ph.p_filesz as usize;
+            let file = if file_sz == 0 {
+                &[][..]
+            } else {
                 let file_end = file_off
                     .checked_add(file_sz)
                     .ok_or("ELF: segment file range overflow")?;
-                if file_end > data.len() {
-                    return Err("ELF: file data beyond input");
-                }
-                // Копируем постранично: кадры PMM под соседними виртуальными
-                // страницами не гарантированно физически непрерывны. Один HHDM
-                let mut copied: usize = 0;
-                while copied < file_sz {
-                    let dst_vaddr = vaddr_start + copied as u64;
-                    let page_left = 4096usize - (dst_vaddr as usize & 4095);
-                    let chunk = core::cmp::min(page_left, file_sz - copied);
-                    let dst_phys = vmm::virt_to_phys(dst_vaddr)
-                        .ok_or("ELF: failed to translate segment page")?;
-                    let dst = vmm::phys_to_virt(dst_phys) as *mut u8;
-                    unsafe {
-                        ptr::copy_nonoverlapping(data.as_ptr().add(file_off + copied), dst, chunk);
+                data.get(file_off..file_end)
+                    .ok_or("ELF: file data beyond input")?
+            };
+            let file_vaddr_end = vaddr_start
+                .checked_add(ph.p_filesz)
+                .ok_or("ELF: segment file VA overflow")?;
+            for addr in (page_start..page_end).step_by(4096) {
+                let frame = crate::memory::pmm::alloc_frame().ok_or("ELF: PMM OOM for LOAD")?;
+                let start = addr.max(vaddr_start);
+                let end = (addr + 4096).min(file_vaddr_end);
+                let page = vmm::phys_to_virt(frame) as *mut u8;
+                // SAFETY: свежий кадр PMM доступен через HHDM. Пересечение
+                // проверенного файлового диапазона и страницы лежит в обоих буферах.
+                unsafe {
+                    if start < end {
+                        let head = (start - addr) as usize;
+                        let len = (end - start) as usize;
+                        ptr::write_bytes(page, 0, head);
+                        ptr::copy_nonoverlapping(
+                            file.as_ptr().add((start - vaddr_start) as usize),
+                            page.add(head),
+                            len,
+                        );
+                        ptr::write_bytes(page.add(head + len), 0, 4096 - head - len);
+                    } else {
+                        ptr::write_bytes(page, 0, 4096);
                     }
-                    copied += chunk;
                 }
-            }
-
-            if ph.p_memsz > ph.p_filesz {
-                let bss_start = vaddr_start + ph.p_filesz;
-                let bss_end = vaddr_end;
-                let mut cursor = bss_start;
-                while cursor < bss_end {
-                    let page_left = 4096u64 - (cursor & 4095);
-                    let chunk = core::cmp::min(page_left, bss_end - cursor);
-                    let phys =
-                        vmm::virt_to_phys(cursor).ok_or("ELF: failed to translate bss page")?;
-                    unsafe {
-                        ptr::write_bytes(vmm::phys_to_virt(phys) as *mut u8, 0, chunk as usize);
-                    }
-                    cursor += chunk;
-                }
+                mapped.map(frame, addr, flags)?;
             }
 
             if vaddr_end > brk {
