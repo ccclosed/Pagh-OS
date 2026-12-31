@@ -3598,23 +3598,7 @@ def _termux_marker_binary() -> pathlib.Path:
     so "the typed command really ran" is proven by this helper: it appends its
     arguments to a file. gcc is only a build tool, as in the groups probe.
     """
-    gcc = shutil.which("gcc")
-    if not gcc:
-        raise SetupError("termux: gcc is required to build tools/termux_marker.c")
-    src = ROOT / "tools" / "termux_marker.c"
-    if not src.is_file():
-        raise SetupError(f"termux: marker source missing: {src}")
-    out = CACHE / "termux-marker"
-    CACHE.mkdir(parents=True, exist_ok=True)
-    run_checked(
-        [gcc, "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
-         "-fno-pie", "-no-pie", "-Os", "-o", out, src,
-         "-Wl,-e,_start", "-Wl,--build-id=none"],
-        "termux marker build", timeout=120,
-    )
-    if not out.is_file():
-        raise SetupError("termux: marker build produced no ELF")
-    return out
+    return _freestanding_probe_binary(CACHE, "termux_marker", output_name="termux-marker")
 
 
 def _termux_debugfs_cat(image: pathlib.Path, name: str) -> str:
@@ -4402,23 +4386,7 @@ def _groups_probe_binary() -> pathlib.Path:
     run cannot be explained by glibc falling back to something else. `gcc` is
     only a build tool here, exactly as the desktop mode needs a cargo target.
     """
-    gcc = shutil.which("gcc")
-    if not gcc:
-        raise SetupError("groups: gcc is required to build tools/group_probe.c")
-    src = ROOT / "tools" / "group_probe.c"
-    if not src.is_file():
-        raise SetupError(f"groups: probe source missing: {src}")
-    out = CACHE / "grpprobe"
-    CACHE.mkdir(parents=True, exist_ok=True)
-    run_checked(
-        [gcc, "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
-         "-fno-pie", "-no-pie", "-Os", "-o", out, src,
-         "-Wl,-e,_start", "-Wl,--build-id=none"],
-        "groups probe build", timeout=120,
-    )
-    if not out.is_file():
-        raise SetupError("groups: probe build produced no ELF")
-    return out
+    return _freestanding_probe_binary(CACHE, "group_probe", output_name="grpprobe")
 
 
 def _debugfs_inject_exec(image: pathlib.Path, src: pathlib.Path, name: str,
@@ -5430,23 +5398,7 @@ def _net_probe_binary() -> pathlib.Path:
     Same discipline as the group probe: raw syscalls, no libc, so a green run
     cannot be explained by glibc falling back to something else.
     """
-    gcc = shutil.which("gcc")
-    if not gcc:
-        raise SetupError("netperms: gcc is required to build tools/net_probe.c")
-    src = ROOT / "tools" / "net_probe.c"
-    if not src.is_file():
-        raise SetupError(f"netperms: probe source missing: {src}")
-    out = CACHE / "netprobe"
-    CACHE.mkdir(parents=True, exist_ok=True)
-    run_checked(
-        [gcc, "-static", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
-         "-fno-pie", "-no-pie", "-Os", "-o", out, src,
-         "-Wl,-e,_start", "-Wl,--build-id=none"],
-        "net probe build", timeout=120,
-    )
-    if not out.is_file():
-        raise SetupError("netperms: probe build produced no ELF")
-    return out
+    return _freestanding_probe_binary(CACHE, "net_probe", output_name="netprobe")
 
 
 def mode_netperms(h: "Harness") -> tuple[str, int]:
@@ -5527,11 +5479,12 @@ def mode_netperms(h: "Harness") -> tuple[str, int]:
 # ── USB mass storage: generated FAT32 + real ring-3 read-only probe ─────────
 
 
-def _freestanding_probe_binary(out_dir: pathlib.Path, name: str) -> pathlib.Path:
-    """Build a freestanding C probe into a private temporary x86_64 ELF.
+def _freestanding_probe_binary(out_dir: pathlib.Path, name: str, *,
+                               output_name: str | None = None) -> pathlib.Path:
+    """Rebuild the probe and check the guest ELF before disk injection.
 
-    The probe has no libc dependency and is not copied to a shared cache:
-    acceptance must not accidentally execute a previous run's binary.
+    Shell and USB use private run directories. Older modes keep their documented
+    cache names; all modes require a successful compiler invocation on every run.
     """
     host_is_x86_64 = os.uname().machine in ("x86_64", "amd64")
     compiler = ((shutil.which("gcc") or shutil.which("clang")) if host_is_x86_64
@@ -5541,7 +5494,8 @@ def _freestanding_probe_binary(out_dir: pathlib.Path, name: str) -> pathlib.Path
     src = TOOLS / f"{name}.c"
     if not src.is_file():
         raise SetupError(f"probe source missing: {src}")
-    out = out_dir / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / (output_name or name)
     command = [compiler]
     if "clang" in pathlib.Path(compiler).name.lower():
         # Some hosts run the harness on ARM (including Android/Termux) but use
@@ -5559,7 +5513,7 @@ def _freestanding_probe_binary(out_dir: pathlib.Path, name: str) -> pathlib.Path
     if not out.is_file():
         raise SetupError(f"{name}: probe build produced no ELF")
     elf = out.read_bytes()
-    if elf[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", elf, 18)[0] != 62:
+    if len(elf) < 20 or elf[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", elf, 18)[0] != 62:
         raise SetupError(f"{name}: built probe is not an x86_64 ELF")
     return out
 
