@@ -162,6 +162,9 @@ pub mod vfs {
     }
 }
 
+#[path = "../../src/fs/readonly.rs"]
+mod readonly;
+
 #[path = "../../src/fs/iso9660/mod.rs"]
 mod iso9660;
 

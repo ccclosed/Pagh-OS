@@ -10,6 +10,7 @@ pub mod iso9660;
 pub mod journal;
 pub mod mount;
 pub mod mount_choice;
+mod readonly;
 
 /// Ошибки подсистемы файловых систем.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -171,6 +171,9 @@ mod vfs {
     }
 }
 
+#[path = "../../src/fs/readonly.rs"]
+mod readonly;
+
 #[path = "../../src/fs/fat32/mod.rs"]
 mod fat32;
 

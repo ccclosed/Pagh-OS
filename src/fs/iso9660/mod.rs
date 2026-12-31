@@ -449,9 +449,7 @@ impl VfsNode for Node {
     fn read_link(&self) -> Option<String> {
         self.record.rr.target.clone()
     }
-    fn is_read_only(&self) -> bool {
-        true
-    }
+    super::readonly::read_only_node!();
     fn fs_magic(&self) -> Option<i64> {
         Some(0x9660)
     }
@@ -515,32 +513,5 @@ impl VfsNode for Node {
             .find(&self.record, name)
             .map_err(vfs_error)?
             .ok_or(VfsError::NotFound)
-    }
-    fn write(&self, _: u64, _: &[u8]) -> VfsResult<usize> {
-        Err(VfsError::ReadOnly)
-    }
-    fn truncate(&self, _: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    fn set_mode(&self, _: u32) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    fn set_owner(&self, _: u32, _: u32) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    fn create_dir(&self, _: &str) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-    fn create_file(&self, _: &str) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-    fn create_symlink(&self, _: &str, _: &[u8]) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-    fn link(&self, _: &str, _: &Arc<dyn VfsNode>) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-    fn remove(&self, _: &str) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
     }
 }

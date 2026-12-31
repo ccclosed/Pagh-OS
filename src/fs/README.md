@@ -17,13 +17,19 @@ write-ahead-log журналом для crash-consistency. Чистая логи
 | `format_policy.rs` | Политика «можно ли форматировать это устройство»: чистый `core`-модуль **без I/O** — `Probe` (инкрементальный классификатор boot-области: ext2-magic / MBR+GPT / blank / foreign) и `format_allowed(layout, has_valid_superblock, allow_destructive)`; host-тесты гоняют его напрямую (P50). Магия ext-семейства лежит по `SUPERBLOCK_OFFSET + SB_MAGIC_OFFSET` (1024 + 0x38), а не по 1024 |
 | `journal.rs` | WAL-журнал: `Journal`, `Txn`, `JournalArea` — кольцевой лог, атомарные мультиблочные транзакции, CRC-коммиты, crash-consistent `recover()` |
 | `device.rs` | I/O-половина решения «можно ли форматировать»: `probe_boot_area(dev)` читает первые 1 MiB чанками по 4 KiB с ранним выходом и кормит `format_policy::Probe`; общий код boot-пути и shell-меню `disk` |
-| `ext2/mod.rs` | Ядро драйвера: `Ext2Fs` (format/mount), `Tx` (dirty-набор, аллокаторы, block-map), файловые операции, VfsNode-адаптеры `Ext2Dir`/`Ext2File`/`Ext2Symlink`/`Ext2Opaque`, маппинг ошибок `fs_to_vfs` |
+| `readonly.rs` | Общие методы `VfsNode` для FAT32, ISO9660 и exFAT: `is_read_only` и отказ `ReadOnly` при изменении файлов, каталогов и прав |
+| `ext2/mod.rs` | Состояние `Ext2Fs`, доступ к блокам, метаданные inode, преобразование ошибок `fs_to_vfs` |
+| `ext2/volume.rs` | Геометрия, форматирование, распознавание, монтирование и восстановление WAL |
+| `ext2/transaction.rs` | `Tx`: рабочий набор блоков, аллокаторы, косвенная адресация, запись данных перед коммитом метаданных |
+| `ext2/directory.rs` | Обход и изменение каталогов, симлинки и хардлинки. Формат одной записи остаётся в `dir.rs` |
+| `ext2/file.rs` | Чтение, запись и усечение файлов |
+| `ext2/nodes.rs` | Адаптеры `Ext2Dir`, `Ext2File`, `Ext2Symlink`, `Ext2Opaque` и их общие методы `inode_metadata!` |
 | `ext2/shared.rs` | Кэш `MAP_SHARED` обычных файлов (до 4096 страниц). Ключ включает inode, его поколение и номер страницы. У кэша и PTE отдельные ссылки на кадр; при повторном использовании номера inode новый файл получает свои страницы. `read` и `write` учитывают кэш, `flush_pages` записывает его содержимое на диск. |
 | `ext2/structs.rs` | On-disk `#[repr(C)]`-структуры с compile-time фиксацией размеров (`Ext2SuperBlock` 0x88 B, `Ext2GroupDesc` 32 B, `Ext2Inode` 128 B, `JournalSuper` 56 B и др.), магии (`S_IFREG/S_IFDIR/S_IFLNK`), unaligned read/write, CRC32 |
 | `ext2/alloc.rs` | Битмап-примитивы: `alloc_bit`, `set/clear/test_bit`, `count_set_bits`; `alloc_block`/`free_block`/`alloc_inode`/`free_inode` с синком счётчиков sb/GD |
 | `ext2/dir.rs` | Движок каталогов: `iter_entries` (строгая валидация тайлинга `rec_len`), `find`, `init_dot_entries`, `insert_into_block` (расщепление slack донора), `remove_from_block` (слияние `rec_len` с предыдущей), `DirEntry`, `min_rec_len` |
 | `ext2/inode.rs` | Чтение block map: `block_for_offset` — 12 direct + single/double/triple indirect (`PTRS_PER_BLOCK=1024`); дыры → `None` |
-| `ext2/runs.rs` | `lookup` находит непрерывную серию физических блоков в пределах прямых указателей или одного листа indirect. Чтение останавливается перед дырой, разрывом или лимитом запроса. Тесты `ext2_runs` на хосте проверяют все три уровня косвенной адресации и ошибки ввода-вывода. |
+| `ext2/runs.rs` | `block_path` вычисляет индекс в `i_block` и до трёх косвенных индексов без выделения памяти в куче. Один расчёт используют чтение, выделение и освобождение блоков. `lookup` ограничивает серию смежных блоков границей листа, дырой, разрывом или лимитом запроса. Host-тесты `ext2_runs` проверяют границы, обратное преобразование пути в номер блока и ошибки I/O. |
 | `ext2/symlink.rs` | Чистый (`core`-only, host-тестируемый) расчёт формы симлинка и учёта ссылок: `plan` (fast ⟺ цель+NUL ≤ 60 байт, иначе slow), `is_fast`, `target_shape` (Fast/Slow/Corrupt — границы `i_size` до аллокации), `owns_data_block` (удаление решает по `i_blocks`, не по `i_size`), `fast_target`, `inline_words`/`inline_bytes`, `unlink_action`, `link_bump`; host-свойства — `host-tests/src/properties/ext2_links.rs` |
 | `ext2/bounds.rs` | Чистые (`core`-only, host-тестируемые) границы полей из образа: `dir_blocks(i_size, fs_blocks)` — `i_size` каталога обязан быть кратен `BS` и ≤ размера ФС, иначе `Corrupt` **до** цикла по блокам (см. SECURITY.md); host-свойства — `ext2_bounds.rs` |
 
@@ -219,7 +225,7 @@ reservation занимает имя до завершения I/O, не удер
   реализуют `virtio::blk`, `nvme` и тестовый мок), `sync::spinlock`, `vfs` (VfsNode/VfsError/FsStat).
   Направление vfs←fs инвертировано намеренно: fs зависит от vfs, а boot подшивает корень fs в vfs-дерево.
 - **На неё:** `boot.rs` (`init_fs`: mount/format), shell-команда `fscrash` (демо mount +
-  journal recover), `test.rs` (fs_prop_tests, mock_block).
+  journal recover), `test/fs_prop_tests.rs`, `test/mock_block.rs`.
 
 ## Грабли
 

@@ -62,7 +62,7 @@ per group. Free-block/inode counters are reconciled from the bitmaps on every mo
 The WAL journal area is fixed at 64 blocks (`FMT_LOG_BLOCKS`), and `Journal::commit`
 requires `count + 3 <= log_blocks` (descriptor + data + commit, plus a spare slot so the
 ring can never fill exactly), so a transaction carries at most **61 dirty blocks**. The
-source of truth is `src/fs/journal.rs::commit` and `src/fs/ext2/mod.rs`.
+source of truth is `src/fs/journal.rs::commit` and `src/fs/ext2/transaction.rs`.
 
 `write_file` therefore commits large files in bounded chunks of up to `TX_DATA_BLOCKS = 64`
 data blocks plus metadata per transaction instead of one whole-file transaction. The data
