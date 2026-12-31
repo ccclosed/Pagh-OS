@@ -752,44 +752,59 @@ fn release_leaf_frame(frame: u64, flags: PageTableFlags) -> bool {
     }
 }
 
-/// Отцепить лист 4 КиБ по `virt_addr` от АКТИВНОГО пользовательского
-/// COW-владению.
-/// Это половина освобождения в инварианте владения: PTE очищается до того, как
+/// Таблица листьев или адрес следующей ветви. Огромные страницы здесь
+/// не разбиваем: одиночный release тоже работает только с листом 4 КиБ.
+fn user_pt(walker: &PageTableWalker, addr: u64) -> Result<&'static mut PageTable, u64> {
+    let mut table = walker.root_mut();
+    for shift in [39u32, 30, 21] {
+        let entry = &table[((addr >> shift) & 511) as usize];
+        if !entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            if let Some(child) = walker.next_mut(entry) {
+                table = child;
+                continue;
+            }
+        }
+        return Err((addr | ((1u64 << shift) - 1)) + 1);
+    }
+    Ok(table)
+}
+
+/// Снять диапазон 4-КиБ листьев в активном CR3 под локом VM. Отсутствующие
+/// ветви пропускаем целиком. Таблицы страниц живут до сноса пространства.
+pub(crate) fn release_user_range(mut addr: u64, end: u64) -> Result<(), VmError> {
+    if (addr | end) & 4095 != 0 || addr > end || end > USER_ADDR_MAX {
+        return Err(VmError::InvalidAddress);
+    }
+    let walker = PageTableWalker::new();
+    while addr < end {
+        let pt = match user_pt(&walker, addr) {
+            Ok(pt) => pt,
+            Err(next) => {
+                addr = next;
+                continue;
+            }
+        };
+        let limit = end.min((addr | 0x1f_ffff) + 1);
+        while addr < limit {
+            let va = VirtAddr::new(addr);
+            let _ = release_entry(&mut pt[va.p1_index()], va);
+            addr += 4096;
+        }
+    }
+    Ok(())
+}
+
+/// Отцепить лист 4 КиБ в активном пространстве с учётом владения кадром.
 pub fn release_user_leaf(virt_addr: u64) -> Result<LeafRelease, VmError> {
     if virt_addr >= USER_ADDR_MAX {
         return Err(VmError::InvalidAddress);
     }
-    let walker = PageTableWalker::new();
     let virt = VirtAddr::new(virt_addr);
-    let pml4 = walker.root_mut();
-    let p4e = &pml4[virt.p4_index()];
-    if !p4e.flags().contains(PageTableFlags::PRESENT)
-        || p4e.flags().contains(PageTableFlags::HUGE_PAGE)
-    {
-        return Err(VmError::NotMapped);
-    }
-    let Some(pdpt) = walker.next_mut(p4e) else {
-        return Err(VmError::NotMapped);
-    };
-    let p3e = &pdpt[virt.p3_index()];
-    if !p3e.flags().contains(PageTableFlags::PRESENT)
-        || p3e.flags().contains(PageTableFlags::HUGE_PAGE)
-    {
-        return Err(VmError::NotMapped);
-    }
-    let Some(pd) = walker.next_mut(p3e) else {
-        return Err(VmError::NotMapped);
-    };
-    let p2e = &pd[virt.p2_index()];
-    if !p2e.flags().contains(PageTableFlags::PRESENT)
-        || p2e.flags().contains(PageTableFlags::HUGE_PAGE)
-    {
-        return Err(VmError::NotMapped);
-    }
-    let Some(pt) = walker.next_mut(p2e) else {
-        return Err(VmError::NotMapped);
-    };
-    let entry = &mut pt[virt.p1_index()];
+    let pt = user_pt(&PageTableWalker::new(), virt_addr).map_err(|_| VmError::NotMapped)?;
+    release_entry(&mut pt[virt.p1_index()], virt)
+}
+
+fn release_entry(entry: &mut PageTableEntry, virt: VirtAddr) -> Result<LeafRelease, VmError> {
     if !entry.flags().contains(PageTableFlags::PRESENT) {
         return Err(VmError::NotMapped);
     }
