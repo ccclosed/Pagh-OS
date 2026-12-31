@@ -20,7 +20,6 @@ use crate::task::compat::{self, CompatState};
 use crate::task::fd::OpenObject;
 use crate::task::{scheduler, stat};
 
-use super::elf::LoadSegment;
 use super::procfs_format::{self as fmt, ProcKind};
 use super::{VfsError, VfsNode, VfsResult};
 
@@ -899,14 +898,6 @@ impl StatusSnap {
 
 /// Входы `/proc/<pid>/maps`, снятые под локом реестра.
 struct MapsSnap {
-    exe_path: String,
-    /// `st_ino` VFS-узла образа (идентичность `stat(2)`), 0 если неизвестен.
-    image_ino: u64,
-    interp_path: String,
-    /// `st_ino` VFS-узла интерпретатора, 0 для статических образов.
-    interp_ino: u64,
-    image_segments: Vec<LoadSegment>,
-    interp_segments: Vec<LoadSegment>,
     initial_brk: u64,
     current_brk: u64,
     mmaps: Vec<crate::arch::x86_64::linux::mem::MmapRegion>,
@@ -916,12 +907,6 @@ impl MapsSnap {
     fn from(cs: &CompatState) -> Self {
         let guard = cs.vm.lock();
         MapsSnap {
-            exe_path: cs.exe_path.clone(),
-            image_ino: cs.image_ino,
-            interp_path: cs.interp_path.clone(),
-            interp_ino: cs.interp_ino,
-            image_segments: cs.image_segments.clone(),
-            interp_segments: cs.interp_segments.clone(),
             initial_brk: guard.initial_brk,
             current_brk: guard.current_brk,
             mmaps: guard.mmaps.iter().cloned().collect(),
@@ -933,25 +918,6 @@ impl MapsSnap {
 fn maps_text(s: &MapsSnap) -> Vec<u8> {
     // Строки file-backed несут настоящие `st_dev`/`st_ino`, которые `stat(2)`
     let mut regions: Vec<fmt::MapsRegion> = Vec::new();
-    let (image_dev, image_ino) = file_identity(s.image_ino);
-    for seg in &s.image_segments {
-        regions.push(seg_region(
-            seg,
-            Some(s.exe_path.as_str()),
-            image_dev,
-            image_ino,
-        ));
-    }
-    let (interp_dev, interp_ino) = file_identity(s.interp_ino);
-    for seg in &s.interp_segments {
-        regions.push(seg_region(
-            seg,
-            Some(s.interp_path.as_str()),
-            interp_dev,
-            interp_ino,
-        ));
-    }
-
     let heap_lo = page_down(s.initial_brk);
     let heap_hi = page_up(s.current_brk);
     if heap_hi > heap_lo {
@@ -1009,59 +975,6 @@ fn vfs_dev() -> u64 {
     crate::arch::x86_64::linux::io_sys::STAT_DEV_VFS
 }
 
-/// `(dev, ino)` для file-backed-региона: настоящая идентичность `stat(2)`, если
-fn file_identity(ino: u64) -> (u64, u64) {
-    if ino == 0 {
-        (0, 0)
-    } else {
-        (vfs_dev(), ino)
-    }
-}
-
-/// Одна строка `/proc/<pid>/maps` для загруженного `PT_LOAD`-сегмента.
-fn seg_region<'a>(
-    seg: &LoadSegment,
-    path: Option<&'a str>,
-    dev: u64,
-    ino: u64,
-) -> fmt::MapsRegion<'a> {
-    let (dev_major, dev_minor) = fmt::dev_bytes(dev);
-    fmt::MapsRegion {
-        start: seg.start,
-        end: seg.end,
-        prot: prot_bits(seg.prot),
-        file_offset: seg.file_offset,
-        dev_major,
-        dev_minor,
-        ino,
-        path,
-    }
-}
-
-/// ELF `p_flags` (`PF_R`/`PF_W`/`PF_X`) → биты Linux `PROT_*`.
-fn prot_bits(p_flags: u32) -> u32 {
-    let mut prot = 0;
-    if p_flags & 4 != 0 {
-        prot |= fmt::PROT_READ;
-    }
-    if p_flags & 2 != 0 {
-        prot |= fmt::PROT_WRITE;
-    }
-    if p_flags & 1 != 0 {
-        prot |= fmt::PROT_EXEC;
-    }
-    prot
-}
-
-/// Округлённый по страницам учёт Vm* загруженных образов, в КиБ.
-fn image_kb(image: &[LoadSegment], interp: &[LoadSegment]) -> (u64, u64) {
-    let mut total = 0u64;
-    for seg in image.iter().chain(interp.iter()) {
-        total += seg.end.saturating_sub(seg.start);
-    }
-    (total / 1024, total / 1024)
-}
-
 /// Снимает учёт Vm* цели и текущий break под одним локом `vm`.
 fn vm_kb(cs: &CompatState) -> (fmt::VmKb, u64) {
     let guard = cs.vm.lock();
@@ -1074,11 +987,16 @@ fn vm_kb(cs: &CompatState) -> (fmt::VmKb, u64) {
     };
     let stack_kb = USER_STACK_PAGES * PAGE_SIZE / 1024;
     let mmap_kb: u64 = guard.mmaps.iter().map(|m| m.pages * PAGE_SIZE / 1024).sum();
-    let (image_kb, rss_kb) = image_kb(&cs.image_segments, &cs.interp_segments);
+    let image_kb = guard
+        .mmaps
+        .iter()
+        .filter(|r| r.image().is_some())
+        .map(|r| r.pages * PAGE_SIZE / 1024)
+        .sum::<u64>();
     (
         fmt::VmKb {
-            size: image_kb + heap_kb + stack_kb + mmap_kb,
-            rss: rss_kb + stack_kb,
+            size: heap_kb + stack_kb + mmap_kb,
+            rss: image_kb + stack_kb,
             data: heap_kb,
             stk: stack_kb,
             exe: image_kb,

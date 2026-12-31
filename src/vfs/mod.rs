@@ -6,6 +6,7 @@ pub mod desktop_dev;
 pub mod elf;
 /// Чистый `core`-only классификатор ELF + выбор bias для static-PIE
 pub mod elf_classify;
+pub mod image;
 /// Чистый host-тестируемый резолвер путей с симлинками: обход по компонентам,
 pub mod link_walk;
 /// `memfd_create`: анонимный файл с общими страницами для `mmap(MAP_SHARED)`.
@@ -146,6 +147,11 @@ pub trait VfsNode: Send + Sync {
     /// метод вызывается под локом fd и не должен делать I/O.
     fn lock_identity(&self) -> Option<(usize, u64, u32)> {
         None
+    }
+
+    /// Вызывается после обхода пути, до переключения CR3. Снимок не даёт прав доступа.
+    fn image_snapshot(&self, size: usize) -> VfsResult<Arc<image::ImageBytes>> {
+        image::ImageBytes::read(self, size)
     }
 
     /// Здесь возвращаются не биты прав (`0o7777`) с типом, а только девять бит

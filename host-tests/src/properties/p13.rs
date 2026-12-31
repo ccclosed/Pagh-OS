@@ -75,7 +75,7 @@ proptest! {
                 vm.insert_region(MmapRegion {
                     base, pages: (end - start) as u64, writable: true, nx: true,
                     prot: 3, anon: false,
-                    backing: Some(MmapBacking { shared: None, path: "file".into(), ino: 1, file_offset: PAGE_SIZE }),
+                    backing: Some(MmapBacking { shared: None, image: None, path: "file".into(), ino: 1, file_offset: PAGE_SIZE }),
                 });
             }
             for (i, old) in model[start..end].iter_mut().enumerate() {
@@ -139,5 +139,19 @@ proptest! {
         prop_assert_eq!(got, expected(base, len, &regions));
         // Purity: the region set is unchanged.
         prop_assert_eq!(&regions, &before);
+    }
+}
+
+proptest! {
+    #[test]
+    fn image_page_matches_byte_model(head in 0usize..4096, len in 0usize..16384, index in 0usize..6) {
+        let data: Vec<u8> = (0..len+17).map(|i| (i % 251 + 1) as u8).collect();
+        let source = crate::mem::ImageSource { bytes: std::sync::Arc::new(data.clone()), vaddr: head as u64, offset: 17, len };
+        let mut dst = [0xcc;4096];
+        prop_assert_eq!(source.fill((index * 4096) as u64, &mut dst), Some(()));
+        for (i,b) in dst.iter().enumerate() {
+            let pos = index * 4096 + i;
+            prop_assert_eq!(*b, if (head..head+len).contains(&pos) { data[17+pos-head] } else { 0 });
+        }
     }
 }

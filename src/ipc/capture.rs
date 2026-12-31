@@ -143,6 +143,19 @@ fn populate_client_page(
     access: CaptureAccess,
 ) -> Result<(), Errno> {
     let vm_guard = vm.lock();
+    if let Some(region) = vm_guard.region_at(page).filter(|r| r.image().is_some()) {
+        if access == CaptureAccess::Write && !region.writable {
+            return Err(Errno::EFAULT);
+        }
+        let caller = vmm::current_pml4_phys();
+        // SAFETY: vm_guard исключает вытеснение; обе таблицы живы, HHDM общий.
+        return unsafe {
+            vmm::load_cr3(pml4);
+            let result = crate::arch::x86_64::linux::mem_sys::populate_image(region, page);
+            vmm::load_cr3(caller);
+            result
+        };
+    }
     let (kind, writable, nx) = classify(&vm_guard, page);
     if matches!(kind, MappingKind::ProtNone | MappingKind::Outside) {
         return Err(Errno::EFAULT);

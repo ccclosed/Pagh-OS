@@ -15,7 +15,7 @@ pub(super) struct Tx<'a> {
     #[cfg(feature = "lx_selftest")]
     _if_probe: Ext2IfProbe,
     /// Держится всё время жизни Tx, включая commit и публикацию, не меняя IF.
-    _tx_guard: MutexGuard<'a, ()>,
+    _tx_guard: MutexGuard<'a, ImageCache>,
     sb: Ext2SuperBlock,
     gds: Vec<Ext2GroupDesc>,
     dirty: BTreeMap<u64, Vec<u8>>,
@@ -203,6 +203,7 @@ impl<'a> Tx<'a> {
 
     pub(super) fn write_inode(&mut self, ino: u32, inode: &Ext2Inode) -> Result<(), FsError> {
         let (block, off) = inode_location(&self.sb, &self.gds, ino)?;
+        self._tx_guard.retain(|(i, _, _)| *i != ino);
         let b = self.block(block)?;
         // SAFETY: inode_location проверяет номер и вычисляет слот внутри блока BS.
         unsafe { write_struct(&mut b[off..], inode) };

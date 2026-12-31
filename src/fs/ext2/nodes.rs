@@ -253,6 +253,59 @@ impl Ext2File {
 }
 impl VfsNode for Ext2File {
     inode_metadata!(0o644);
+    fn image_snapshot(&self, size: usize) -> VfsResult<Arc<crate::vfs::image::ImageBytes>> {
+        use crate::memory::pmm;
+        use crate::vfs::image::ImageBytes;
+        const LIMIT: usize = 320 * 1024 * 1024;
+        // lxrun и pipeline могут входить при IF=0. Владелец tx_lock (например,
+        // поток журнала) тогда не получит CPU. При конкуренции читаем обычным
+        // путём, как до кэширования, без публикации результата.
+        let guard = self.fs.tx_lock.try_lock();
+        let inode = self.fs.read_inode(self.ino).map_err(fs_to_vfs)?;
+        if !inode.is_reg()
+            || inode.i_generation != self.generation
+            || inode.i_links_count == 0
+            || inode.i_size as usize != size
+        {
+            return Err(VfsError::NotFound);
+        }
+        let Some(mut cache) = guard else {
+            return ImageBytes::read(self, size);
+        };
+        let shared = self
+            .fs
+            .shared
+            .lock()
+            .range((self.ino, self.generation, 0)..=(self.ino, self.generation, u64::MAX))
+            .next()
+            .is_some();
+        if !shared {
+            if let Some(pos) = cache
+                .iter()
+                .position(|(i, g, b)| *i == self.ino && *g == self.generation && b.len() == size)
+            {
+                if let Some(entry) = cache.remove(pos) {
+                    let bytes = entry.2.clone();
+                    cache.push_back(entry);
+                    return Ok(bytes);
+                }
+            }
+        }
+        // Один большой образ плюс несколько малых. Сначала освобождаем место;
+        // уже запущенные процессы сохраняют собственную ссылку Arc.
+        while !cache.is_empty()
+            && (cache.len() >= 8
+                || cache.iter().map(|e| e.2.len()).sum::<usize>() + size > LIMIT
+                || pmm::free_frames() < size.div_ceil(BS) + 32768)
+        {
+            cache.pop_front();
+        }
+        let bytes = ImageBytes::read(self, size)?;
+        if !shared && size <= LIMIT && (size < BS || pmm::free_frames() >= 32768) {
+            cache.push_back((self.ino, self.generation, bytes.clone()));
+        }
+        Ok(bytes)
+    }
     fn pin_file_page(&self, index: u64) -> VfsResult<crate::vfs::SharedPage> {
         self.fs
             .pin_page(self.ino, self.generation, index)

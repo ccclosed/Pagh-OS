@@ -11,6 +11,7 @@ use crate::task::scheduler::Tcb;
 use crate::task::stack::{arg_gate, AuxInputs};
 use crate::task::stack_map::{map_initial_stack, StackMapError};
 use crate::vfs::elf::ElfLoader;
+use crate::vfs::image::ImageBytes;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -264,68 +265,11 @@ pub enum RunError {
     AccessDenied,
 }
 
-/// Временный буфер ELF — живёт только до окончания загрузки.
-enum ImageBytes {
-    Heap(Vec<u8>),
-    Frames { base: u64, pages: usize, len: usize },
+struct Image {
+    bytes: Arc<ImageBytes>,
+    ino: u64,
 }
-
-impl ImageBytes {
-    // Большой ELF занимает больше половины фиксированной кучи; уже после
-    // первого запуска её крупнейшая свободная дыра может быть меньше образа.
-    // Оставляем кучу под метаданные и пробуем отдельно временный буфер PMM.
-    fn new(size: usize) -> Result<Self, RunError> {
-        if size >= 32 * 1024 * 1024 {
-            let pages = size.div_ceil(PAGE_SIZE as usize);
-            if let Some(base) = pmm::alloc_frames_contiguous(pages) {
-                // SAFETY: все pages кадров принадлежат новому буферу в HHDM.
-                unsafe { core::ptr::write_bytes(vmm::phys_to_virt(base) as *mut u8, 0, size) };
-                return Ok(Self::Frames {
-                    base,
-                    pages,
-                    len: size,
-                });
-            }
-        }
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| RunError::LoadFailed("ELF: out of memory"))?;
-        data.resize(size, 0);
-        Ok(Self::Heap(data))
-    }
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Heap(data) => data,
-            // SAFETY: единственный владелец непрерывных, инициализированных кадров.
-            Self::Frames { base, len, .. } => unsafe {
-                core::slice::from_raw_parts_mut(vmm::phys_to_virt(*base) as *mut u8, *len)
-            },
-        }
-    }
-}
-
-impl core::ops::Deref for ImageBytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Heap(data) => data,
-            // SAFETY: HHDM доступен во всех CR3, кадры живут до Drop.
-            Self::Frames { base, len, .. } => unsafe {
-                core::slice::from_raw_parts(vmm::phys_to_virt(*base) as *const u8, *len)
-            },
-        }
-    }
-}
-
-impl Drop for ImageBytes {
-    fn drop(&mut self) {
-        if let Self::Frames { base, pages, .. } = self {
-            pmm::free_frames_contiguous(*base, *pages);
-        }
-    }
-}
-
-fn read_file_all(path: &str) -> Result<ImageBytes, RunError> {
+fn read_file_all(path: &str) -> Result<Image, RunError> {
     // Разыменовывать символические ссылки: образ Debian обычно достижим через
     // Обход проверяет креденшелы: `execve(2)` не должен достигать образа через
     let may_search = |node: &Arc<dyn crate::vfs::VfsNode>| {
@@ -348,24 +292,15 @@ fn read_file_all(path: &str) -> Result<ImageBytes, RunError> {
     if size as u64 > ElfLoader::MAX_IMAGE_BYTES {
         return Err(RunError::LoadFailed("ELF: image too large"));
     }
-    let mut data = ImageBytes::new(size)?;
-    let mut off: usize = 0;
-    while off < size {
-        match node.read(off as u64, &mut data.bytes_mut()[off..]) {
-            Ok(0) => return Err(RunError::LoadFailed("ELF: short read")),
-            Ok(n) => off += n,
-            Err(_) => return Err(RunError::NotFound),
-        }
-    }
-    Ok(data)
-}
-
-/// `st_ino` узла VFS, из которого запуск читает образ (или интерпретатор),
-fn path_ino(path: &str) -> u64 {
-    crate::vfs::lookup_path_walk(path, true)
-        .ok()
-        .map(|node| crate::arch::x86_64::linux::io_sys::node_ino(&node))
-        .unwrap_or(0)
+    let bytes = node.image_snapshot(size).map_err(|err| match err {
+        crate::vfs::VfsError::NoSpace => RunError::LoadFailed("ELF: out of memory"),
+        crate::vfs::VfsError::IoError => RunError::LoadFailed("ELF: short read or I/O error"),
+        _ => RunError::NotFound,
+    })?;
+    Ok(Image {
+        bytes,
+        ino: crate::arch::x86_64::linux::io_sys::node_ino(&node),
+    })
 }
 
 const PT_INTERP: u32 = 3;
@@ -411,7 +346,7 @@ fn elf_interpreter_path(data: &[u8]) -> Result<Option<String>, RunError> {
 }
 
 /// Разрешить ELF-интерпретатор: вернуть **гостевой** путь интерпретатора,
-fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, ImageBytes)>, RunError> {
+fn read_interpreter(data: &[u8]) -> Result<Option<(String, Image)>, RunError> {
     let Some(path) = elf_interpreter_path(data)? else {
         return Ok(None);
     };
@@ -422,7 +357,7 @@ fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, ImageBytes)>,
     };
     // PT_INTERP называет /lib64/ld-linux-x86-64.so.2, который в Debian-пакетах
     if let Ok(data) = read_file_all(&disk_path) {
-        return Ok(Some((path, disk_path, data)));
+        return Ok(Some((path, data)));
     }
     let base = path.rsplit('/').next().unwrap_or(path.as_str());
     let usr_cand = if path.starts_with('/') {
@@ -444,47 +379,53 @@ fn read_interpreter(data: &[u8]) -> Result<Option<(String, String, ImageBytes)>,
                 disk_path,
                 cand
             );
-            return Ok(Some((path.clone(), cand.clone(), data)));
+            return Ok(Some((path.clone(), data)));
         }
     }
     // Ничего не совпало: вернуть исходную ошибку для буквального пути.
-    read_file_all(&disk_path).map(|data| Some((path, disk_path, data)))
+    read_file_all(&disk_path).map(|data| Some((path, data)))
 }
 
 struct LoadedLinux {
     elf: crate::vfs::elf::ElfProcess,
     start_entry: u64,
     interp_base: u64,
-    /// Отображённые PT_LOAD-сегменты ELF-интерпретатора (пусто для статических
-    interp_segments: Vec<crate::vfs::elf::LoadSegment>,
+    vm: VmRegionSet,
 }
 
-fn map_linux_images(data: &[u8], interpreter: Option<&[u8]>) -> Result<LoadedLinux, RunError> {
-    let elf = ElfLoader::load_linux(data).map_err(RunError::LoadFailed)?;
-    if let Some(interp) = interpreter {
-        let mut interp_segments: Vec<crate::vfs::elf::LoadSegment> = Vec::new();
-        let start_entry =
-            ElfLoader::map_interpreter(elf.pml4_phys, interp, INTERP_BASE, &mut interp_segments)
-                .map_err(RunError::LoadFailed)?;
-        Ok(LoadedLinux {
-            elf,
-            start_entry,
-            interp_base: INTERP_BASE,
-            interp_segments,
-        })
+fn map_linux_images(
+    path: &str,
+    data: &Image,
+    interpreter: Option<&(String, Image)>,
+) -> Result<LoadedLinux, RunError> {
+    let mut vm = VmRegionSet::new(0, USER_MMAP_BASE);
+    let (start, interp_base) = if let Some((name, interp)) = interpreter {
+        let entry = ElfLoader::map_interpreter(
+            &mut vm,
+            interp.bytes.clone(),
+            name,
+            interp.ino,
+            INTERP_BASE,
+        )
+        .map_err(RunError::LoadFailed)?;
+        (Some(entry), INTERP_BASE)
     } else {
-        let start_entry = elf.entry;
-        Ok(LoadedLinux {
-            elf,
-            start_entry,
-            interp_base: 0,
-            interp_segments: Vec::new(),
-        })
-    }
+        (None, 0)
+    };
+    let elf = ElfLoader::load_linux(&mut vm, data.bytes.clone(), path, data.ino)
+        .map_err(RunError::LoadFailed)?;
+    vm.initial_brk = elf.initial_brk;
+    vm.current_brk = elf.initial_brk;
+    vm.brk_lazy_from = elf.initial_brk;
+    Ok(LoadedLinux {
+        start_entry: start.unwrap_or(elf.entry),
+        elf,
+        interp_base,
+        vm,
+    })
 }
 
-/// Прочитать статический Linux-бинарь с ext2, загрузить его, построить
-/// код ядра, как и [`create_user_process`], поэтому тик таймера не должен видеть
+/// Запуск Linux ELF с начальными стандартными потоками.
 pub fn run_linux_binary(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<u64, RunError> {
     run_linux_binary_as(Creds::ROOT, path, argv, envp)
 }
@@ -545,18 +486,10 @@ fn run_linux_binary_inner(
 
     // ── 2. Прочитать файл ext2 (R7.4) — прерывания включены (может ждать I/O) ─
     let data = read_file_all(path)?;
-    let interpreter = read_interpreter(&data)?;
-    // Идентичность файла образа и его интерпретатора для `/proc/<pid>/maps`
-    let image_ino = path_ino(path);
-    let interp_ino = interpreter
-        .as_ref()
-        .map(|(_, disk_path, _)| path_ino(disk_path))
-        .unwrap_or(0);
-
-    // ── 3–6. Запуск, чувствительный к CR3, с выключенными прерываниями ─────────
+    let interpreter = read_interpreter(&data.bytes)?;
     crate::arch::cpu::without_interrupts(|| {
         // 3. Загрузить ELF в свежий пользовательский PML4 (сегменты USER_ACCESSIBLE, R7.6).
-        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| &d[..]))?;
+        let loaded = map_linux_images(path, &data, interpreter.as_ref())?;
         let elf = loaded.elf;
 
         // 4. Построить начальный SysV-стек и отобразить его (USER_ACCESSIBLE, R7.6).
@@ -589,10 +522,7 @@ fn run_linux_binary_inner(
 
         let mut state = CompatState::new(
             fds,
-            Arc::new(crate::sync::spinlock::Spinlock::new(VmRegionSet::new(
-                elf.initial_brk,
-                USER_MMAP_BASE,
-            ))),
+            Arc::new(crate::sync::spinlock::Spinlock::new(loaded.vm)),
             pid,
         );
         // Запомнить путь образа для readlink("/proc/self/exe").
@@ -606,15 +536,7 @@ fn run_linux_binary_inner(
         // Состояние procfs: argv, склеенные NUL для /proc/self/cmdline
         state.cmdline =
             crate::vfs::procfs_format::format_cmdline(argv, crate::vfs::procfs_format::CMDLINE_CAP);
-        state.image_segments = elf.segments.clone();
-        state.image_ino = image_ino;
-        state.interp_segments = loaded.interp_segments.clone();
-        state.interp_ino = interp_ino;
-        state.interp_path = interpreter
-            .as_ref()
-            .map(|(p, _, _)| p.clone())
-            .unwrap_or_default();
-        // Регистрировать ДО постановки в очередь, чтобы первый же syscall
+        // До постановки в очередь: первая выборка инструкции может вызвать #PF.
         compat::install_compat(pid, state);
 
         // 6. Засеять ring-3 iretq-фрейм на точке входа ELF на SysV-стеке и
@@ -681,15 +603,9 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
     let resolved = resolve_exec_path(path);
     let path = resolved.as_str();
     let data = read_file_all(path)?;
-    let interpreter = read_interpreter(&data)?;
-    // Идентичность файла нового образа и его интерпретатора для
-    let image_ino = path_ino(path);
-    let interp_ino = interpreter
-        .as_ref()
-        .map(|(_, disk_path, _)| path_ino(disk_path))
-        .unwrap_or(0);
+    let interpreter = read_interpreter(&data.bytes)?;
     crate::arch::cpu::without_interrupts(|| {
-        let loaded = map_linux_images(&data, interpreter.as_ref().map(|(_, _, d)| &d[..]))?;
+        let loaded = map_linux_images(path, &data, interpreter.as_ref())?;
         let elf = loaded.elf;
         let aux = AuxInputs {
             phdr: elf.phdr_vaddr,
@@ -713,10 +629,7 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
             // Опубликовать PML4 нового образа (S3). Слот заменяется, а не
             let slot = crate::task::space::execed(st.pml4, elf.pml4_phys);
             st.pml4 = slot.unwrap_or(0);
-            st.vm = Arc::new(crate::sync::spinlock::Spinlock::new(VmRegionSet::new(
-                elf.initial_brk,
-                USER_MMAP_BASE,
-            )));
+            st.vm = Arc::new(crate::sync::spinlock::Spinlock::new(loaded.vm));
             // Новый образ получает новое адресное пространство: окно IPC
             st.ipc_window = Arc::new(crate::sync::spinlock::Spinlock::new(
                 crate::ipc::window::RangeAllocator::new(
@@ -747,14 +660,6 @@ pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<Ex
                 argv,
                 crate::vfs::procfs_format::CMDLINE_CAP,
             );
-            st.image_segments = elf.segments.clone();
-            st.image_ino = image_ino;
-            st.interp_segments = loaded.interp_segments.clone();
-            st.interp_ino = interp_ino;
-            st.interp_path = interpreter
-                .as_ref()
-                .map(|(p, _, _)| p.clone())
-                .unwrap_or_default();
             slot.is_some()
         })
         .ok_or(RunError::LoadFailed("execve without compat state"))?;

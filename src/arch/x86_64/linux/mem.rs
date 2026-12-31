@@ -97,11 +97,53 @@ impl PartialEq for SharedFile {
 }
 impl Eq for SharedFile {}
 
-/// Идентичность файла, лежащего за file-backed отображением, для
-/// про VFS, но файл maps должен печатать, чем отображение реально подпёрто: без
+/// Позиции абсолютные: разрезание VMA сдвигает только смещение для /proc/maps.
+#[derive(Clone)]
+pub struct ImageSource {
+    pub bytes: alloc::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub vaddr: u64,
+    pub offset: usize,
+    pub len: usize,
+}
+impl core::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("PT_LOAD")
+            .field(&self.vaddr)
+            .field(&self.offset)
+            .field(&self.len)
+            .finish()
+    }
+}
+impl PartialEq for ImageSource {
+    fn eq(&self, other: &Self) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.bytes, &other.bytes)
+            && (self.vaddr, self.offset, self.len) == (other.vaddr, other.offset, other.len)
+    }
+}
+impl Eq for ImageSource {}
+impl ImageSource {
+    /// Один проход по свежему кадру: префикс, пересечение с файлом, BSS.
+    pub fn fill(&self, page: u64, dst: &mut [u8; 4096]) -> Option<()> {
+        let data = self
+            .bytes
+            .as_ref()
+            .as_ref()
+            .get(self.offset..self.offset.checked_add(self.len)?)?;
+        let head = self.vaddr.saturating_sub(page).min(PAGE_SIZE) as usize;
+        let start = page.saturating_sub(self.vaddr).min(self.len as u64) as usize;
+        let n = (dst.len() - head).min(data.len() - start);
+        dst[..head].fill(0);
+        dst[head..head + n].copy_from_slice(&data[start..start + n]);
+        dst[head + n..].fill(0);
+        Some(())
+    }
+}
+
+/// Идентичность файла и способ получения содержимого страницы.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmapBacking {
     pub shared: Option<SharedFile>,
+    pub image: Option<ImageSource>,
     /// Путь VFS, с которым открывали дескриптор, отображающий регион; тот же
     pub path: alloc::string::String,
     /// `st_ino`, который VFS сообщает для этого пути (`io_sys::node_ino`), чтобы
@@ -127,6 +169,11 @@ pub struct MmapRegion {
     pub anon: bool,
     /// Идентичность файла file-backed региона; `None` для анонимных (и для
     pub backing: Option<MmapBacking>,
+}
+impl MmapRegion {
+    pub fn image(&self) -> Option<&ImageSource> {
+        self.backing.as_ref()?.image.as_ref()
+    }
 }
 
 /// Итог чистого шага планирования `brk` (R3.1–R3.6).

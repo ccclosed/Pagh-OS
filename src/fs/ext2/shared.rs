@@ -17,7 +17,9 @@ impl Ext2Fs {
         index: u64,
     ) -> Result<SharedPage, FsError> {
         let pos = index.checked_mul(BS as u64).ok_or(FsError::FileTooBig)?;
-        let _tx = self.tx_lock.lock();
+        let mut images = self.tx_lock.lock();
+        // После публикации общей страницы запись возможна в обход write_file.
+        images.retain(|(i, _, _)| *i != ino);
         let inode = self.read_inode(ino)?;
         if !inode.is_reg()
             || inode.i_generation != generation

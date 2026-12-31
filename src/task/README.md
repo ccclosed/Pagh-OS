@@ -204,7 +204,7 @@ sched_yield, tgkill и др.).
 `USER_ADDR_MAX = 0x0000_8000_0000_0000`, маппит `PT_LOAD` в свежий user PML4
 (высшая половина ядра — по ссылке). Два входа: `ElfLoader::load` (нативный, только `ET_EXEC`)
 и `ElfLoader::load_linux` (+ static-PIE через `vfs::elf_classify::{classify_elf, choose_bias}`).
-`map_interpreter` маппит PT_INTERP на `INTERP_BASE = 0x0000_7000_0000_0000`.
+`map_interpreter` резервирует PT_INTERP на `INTERP_BASE = 0x0000_7000_0000_0000`.
 
 ## Константы
 
@@ -257,8 +257,10 @@ sched_yield, tgkill и др.).
 - CR3-чувствительные шаги запуска — внутри `without_interrupts` (тик, увидевший чужой CR3,
   ломает планирование); ext2-чтения до guard'а, потому что могут блокироваться.
 - Файл exec/interpreter ограничен общим с загрузчиком `elf_classify::MAX_IMAGE_BYTES`
-  (320 МиБ, включая ~258-МиБ OpenCode Linux/musl). С 32 МиБ временный буфер
+  (320 МиБ, включая ~258-МиБ OpenCode Linux/musl). С 32 МиБ снимок
   `ImageBytes` сначала запрашивает непрерывные кадры PMM через HHDM: повторный
   exec не зависит от фрагментации кучи. Запасной путь — `try_reserve_exact`;
   сумма `PT_LOAD` проверяется до создания PML4. Короткое чтение — ошибка.
+  Снимок живёт до освобождения последнего региона или вытеснения из кэша ext2.
+  Страницы Linux ELF создаются по обращению; стек по-прежнему выделяется целиком.
 - futex-очереди — тикетные, кооперативные, ключ `(pml4_phys, uaddr)`.

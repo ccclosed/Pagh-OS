@@ -844,21 +844,29 @@ pub fn maps_file_identity() {
     compat::install_compat(FAKE, synth(FAKE));
 
     // The synthetic process image: one PT_R|W|X segment at 4 MiB.
-    let image_seg = crate::vfs::elf::LoadSegment {
-        start: 0x40_0000,
-        end: 0x40_1000,
-        prot: 7,
-        file_offset: 0,
-    };
     compat::with_pid_compat(FAKE, |cs| {
         cs.exe_path = String::from("/mnt/lxselftest");
-        cs.image_segments = alloc::vec![image_seg];
-        cs.image_ino = IMAGE_INO;
-        cs.interp_segments.clear();
-        cs.interp_ino = 0;
-        cs.interp_path.clear();
         let mut vm = cs.vm.lock();
-        // A file-backed mapping at 0x2000_0000 and an anonymous one at
+        vm.insert_region(MmapRegion {
+            base: 0x400000,
+            pages: 1,
+            writable: true,
+            nx: false,
+            prot: 7,
+            anon: false,
+            backing: Some(MmapBacking {
+                shared: None,
+                image: Some(crate::arch::x86_64::linux::mem::ImageSource {
+                    bytes: Arc::new(Vec::<u8>::new()),
+                    vaddr: 0x400000,
+                    offset: 0,
+                    len: 0,
+                }),
+                path: cs.exe_path.clone(),
+                ino: IMAGE_INO,
+                file_offset: 0,
+            }),
+        });
         vm.insert_region(MmapRegion {
             base: 0x2000_0000,
             pages: 1,
@@ -868,6 +876,7 @@ pub fn maps_file_identity() {
             anon: false,
             backing: Some(MmapBacking {
                 shared: None,
+                image: None,
                 path: String::from("/mnt/lxselftest.data"),
                 ino: MMAP_INO,
                 file_offset: MMAP_OFF,
