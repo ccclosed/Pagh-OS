@@ -176,7 +176,7 @@ gzip — RFC 1952 вручную + `miniz_oxide`; xz — `xz4rust` (словар
 
 - **От:** `net::tls::https_get`, `net::http_fetch::{http_get, fetch_deb}`, `vfs`,
   `sync::spinlock`, крейты `miniz_oxide`, `xz4rust`, `ruzstd`.
-- **На неё:** `shell/commands.rs` (`cmd_apt_*`), `provision.rs`, `selftest_lx.rs`.
+- **На неё:** `shell/commands/packages.rs` (`cmd_apt_*`), `provision.rs`, `selftest_lx.rs`.
 
 ## Безопасность
 

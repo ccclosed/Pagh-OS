@@ -56,6 +56,10 @@ net-поток или bounded locked-step помпы); из IRQ-контекст
   только в TLS, где полузакрытый сокет действительно не годится для ClientHello.
 - TCP: `tcp_connect / tcp_connect_buffered / tcp_established / tcp_send_chunk / tcp_recv_chunk /
   tcp_rx_at_eof / tcp_close`.
+  При приёме `TcpSock::append_received` продвигает `rcv_nxt` на число байт,
+  поместившихся в буфер. Это правило общее для очередного сегмента и данных,
+  пришедших раньше по сети и дождавшихся своей очереди. `acknowledge_stream`
+  формирует ACK с текущими блоками SACK; момент отправки выбирает автомат TCP.
 - UDP: `udp_open / udp_sendto / udp_recvfrom / udp_remove`; эфемерные порты 49152..=65535.
   `udp_next_len` подсматривает длину первой датаграммы, не снимая её (включая
   `Some(0)` для пустого пакета); compat-слой использует его для `FIONREAD`/`poll`.
@@ -177,7 +181,7 @@ QEMU/TCG). Исторически стойка наблюдалась ещё н�
   `arch::apic::TICK_HZ`, `security::entropy::secure_u64`; крейты `embedded-tls`,
   `embedded-io(-async)`, `rand_core` (только tls.rs).
 - **На неё:** `inet_sock.rs` (AF_INET syscall'ы), `pkg::apt` + `pkg::install_fs`,
-  `shell::commands.rs` (ping/nc/pkg/ifconfig), `selftest_lx.rs`, `boot.rs`.
+  `shell/commands/network.rs` (ping/nc/ifconfig), `shell/commands/packages.rs` (pkg), `selftest_lx.rs`, `boot.rs`.
 
 ## Грабли и безопасность
 
