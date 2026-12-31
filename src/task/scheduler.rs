@@ -5,8 +5,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::PageTableFlags;
 
-/// Блок управления задачей (TCB), сведённый ровно к состоянию, из которого
-/// меняет несущую структуру. `ps` всё равно должен показывать, что машина что-то
+/// Имена для `ps` живут отдельно от сохранённых фреймов задач.
 static TASK_NAMES: Spinlock<alloc::collections::BTreeMap<u64, &'static str>> =
     Spinlock::new(alloc::collections::BTreeMap::new());
 
@@ -30,6 +29,7 @@ pub fn task_name(pid: u64) -> Option<&'static str> {
     TASK_NAMES.lock().get(&pid).copied()
 }
 
+/// Для возобновления задачи достаточно pid, стека ядра и корня таблиц страниц.
 pub struct Tcb {
     pub pid: u64,
     /// Единственное состояние, из которого восстанавливает переключение: сохранённый стек ядра.
@@ -39,7 +39,7 @@ pub struct Tcb {
 }
 
 impl Tcb {
-    /// Построить готовую задачу. Точка входа не хранится в `Tcb`; она зашита в
+    /// Построить готовую задачу. Точка входа не хранится в `Tcb`; она зашита в стартовый фрейм.
     pub fn new(pid: u64, kernel_rsp: u64, cr3: u64) -> Self {
         Tcb {
             pid,
@@ -62,12 +62,7 @@ fn stamp_save(pid: u64, rsp: u64) {
 }
 
 fn stamp_restore(pid: u64, rsp: u64) {
-    let prev = {
-        let mut led = FRAME_LEDGER.lock();
-        let prev = led.get(&pid).copied();
-        led.insert(pid, (rsp, false));
-        prev
-    };
+    let prev = FRAME_LEDGER.lock().insert(pid, (rsp, false));
     if let Some((saved, live)) = prev {
         if saved != rsp {
             crate::error!(
@@ -429,45 +424,60 @@ pub fn check_frame(who: &str, pid: u64, rsp: u64) {
     }
 }
 
-pub fn spawn(tcb: Tcb) -> u64 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enqueue {
+    Spawn,
+    Resume,
+}
+
+/// Проверка дубликатов, регистрация фрейма и публикация неразделимы для тика.
+fn enqueue(tcb: Tcb, reason: Enqueue) {
     let pid = tcb.pid;
     let mut q = READY_QUEUE.lock();
     if q.iter().any(|t| t.pid == pid) {
-        // Второй фрейм для pid, уже стоящего в очереди, НЕЛЬЗЯ класть: дубликат
-        crate::error!(
-            "[SCHED] DOUBLE ENQUEUE (spawn) pid={} rsp=0x{:x} - duplicate not enqueued",
-            pid,
-            tcb.kernel_rsp
-        );
-        return pid;
+        match reason {
+            Enqueue::Spawn => crate::error!(
+                "[SCHED] DOUBLE ENQUEUE (spawn) pid={} rsp=0x{:x} - duplicate not enqueued",
+                pid,
+                tcb.kernel_rsp
+            ),
+            Enqueue::Resume => crate::error!(
+                "[SCHED] DOUBLE ENQUEUE pid={} rsp=0x{:x} - duplicate dropped",
+                pid,
+                tcb.kernel_rsp
+            ),
+        }
+        return;
     }
-    check_frame("spawn", pid, tcb.kernel_rsp);
+    let label = match reason {
+        Enqueue::Spawn => "spawn",
+        Enqueue::Resume => "enqueue",
+    };
+    check_frame(label, pid, tcb.kernel_rsp);
     stamp_save(pid, tcb.kernel_rsp);
-    // Каждая задача получает FXSAVE-область сразу: будет ли она когда-либо
-    crate::task::fpu::area_for(pid);
+    if reason == Enqueue::Spawn {
+        crate::task::fpu::area_for(pid);
+    }
     q.push_back(tcb);
-    // `processes` в `/proc/stat`: каждая успешно поставленная в очередь новая
-    crate::task::stat::count_process();
+    if reason == Enqueue::Spawn {
+        crate::task::stat::count_process();
+    }
+}
+
+pub fn spawn(tcb: Tcb) -> u64 {
+    let pid = tcb.pid;
+    enqueue(tcb, Enqueue::Spawn);
     pid
 }
+
 pub fn schedule() -> Option<Tcb> {
     READY_QUEUE.lock().pop_front()
 }
+
 pub fn requeue(tcb: Tcb) {
-    let mut q = READY_QUEUE.lock();
-    if q.iter().any(|t| t.pid == tcb.pid) {
-        // См. `spawn`: дубликат, уже стоящий в очереди, отбрасывается, а не
-        crate::error!(
-            "[SCHED] DOUBLE ENQUEUE pid={} rsp=0x{:x} - duplicate dropped",
-            tcb.pid,
-            tcb.kernel_rsp
-        );
-        return;
-    }
-    check_frame("enqueue", tcb.pid, tcb.kernel_rsp);
-    stamp_save(tcb.pid, tcb.kernel_rsp);
-    q.push_back(tcb);
+    enqueue(tcb, Enqueue::Resume);
 }
+
 pub fn remove_ready_pids(pids: &[u64]) {
     READY_QUEUE.lock().retain(|t| !pids.contains(&t.pid));
 }
@@ -482,15 +492,13 @@ pub fn current_pid() -> u64 {
     *CURRENT_PID.lock()
 }
 
-/// Текущий pid без взятия лока планировщика (см. [`CURRENT_PID_ATOMIC`]).
-/// но без риска дедлока там, где лок уже держится (или держать его нельзя).
+/// Текущий pid без повторного взятия лока планировщика (см. [`CURRENT_PID_ATOMIC`]).
 pub fn current_pid_atomic() -> u64 {
     CURRENT_PID_ATOMIC.load(Ordering::Relaxed)
 }
 
-/// Число задач, которые могут выполняться прямо сейчас: ready-очередь плюс
-/// Ненадолго берёт лок ready-очереди; вызывающие — обычный контекст
-/// ядра/syscall, никогда обработчик тика (он должен оставаться безлоковым, кроме
+/// Число готовых задач с учётом текущей, если она не idle. Вызывается
+/// из обычного контекста ядра или сисколла вне лока ready-очереди.
 pub fn ready_count() -> u64 {
     let queued = READY_QUEUE.lock().len() as u64;
     queued + if is_idle(current_pid()) { 0 } else { 1 }
@@ -553,8 +561,8 @@ fn activate_task(pid: u64) {
     let top = crate::memory::layout::kernel_stack_for_pid(pid).2;
     crate::arch::x86_64::gdt::set_kernel_stack(top);
     crate::arch::x86_64::syscall::set_syscall_kernel_stack(top);
-    // FS.base — часть контекста задачи, поэтому он пишется при КАЖДОМ
-    // пространства — это `[EXC #14] addr=FS.base` в `__errno_location`. Ноль —
+    // Записывать при каждом переключении: поток без compat-состояния должен
+    // получить нулевую базу, иначе он наследует TLS предыдущего процесса.
     let base = crate::task::compat::fs_base_for(pid).unwrap_or(0);
     x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(base));
 }
@@ -647,6 +655,46 @@ pub fn kernel_thread_spawn_named(entry: fn(), name: &'static str) -> u64 {
     }
 }
 
+/// Вызывается после сохранения FPU и обработки сигналов. Запрос остановки
+/// потребляет фрейм ровно так же, как помещение в очередь готовых задач.
+fn park_or_requeue(task: Tcb) {
+    if take_stop_requested(task.pid) {
+        crate::trace!("[SCHED] task {} parked (stopped)", task.pid);
+        park_stopped(task.pid, task.kernel_rsp, task.cr3);
+    } else {
+        requeue(task);
+    }
+}
+
+/// Возобновить выбранную задачу с замаскированными прерываниями. Оба пути
+/// используют одинаковый порядок установки стека, TLS, CR3 и состояния FPU.
+fn restore_task(cur: u64, next: Tcb, label: &str) -> u64 {
+    if next.pid != cur {
+        crate::task::stat::count_context_switch();
+    }
+    set_current_pid(next.pid);
+    activate_task(next.pid);
+    // SAFETY: задача из ready-очереди удерживает свой PML4; верхняя половина
+    // общая, поэтому текущий стек ядра остаётся доступен до смены RSP в asm.
+    unsafe { vmm::load_cr3(next.cr3) };
+    crate::task::fpu::restore_if_user(next.pid, next.kernel_rsp);
+    check_frame(label, next.pid, next.kernel_rsp);
+    stamp_restore(next.pid, next.kernel_rsp);
+    next.kernel_rsp
+}
+
+/// Idle использует текущие таблицы и не имеет пользовательского контекста.
+fn restore_idle(cur: u64, label: &str) -> u64 {
+    set_current_pid(IDLE_PID);
+    if !is_idle(cur) {
+        crate::task::stat::count_context_switch();
+    }
+    let rsp = idle_rsp();
+    check_frame(label, IDLE_PID, rsp);
+    stamp_restore(IDLE_PID, rsp);
+    rsp
+}
+
 #[no_mangle]
 pub extern "C" fn scheduler_tick_irq(current_rsp: u64) -> u64 {
     let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -662,10 +710,10 @@ pub extern "C" fn scheduler_tick_irq(current_rsp: u64) -> u64 {
         crate::arch::cpu::halt_loop();
     }
 
-    // Учёт тиков `/proc/stat`: засчитать ЭТОТ тик ровно одной корзине до любой
+    // Засчитать тик `/proc/stat` ровно одной категории до смены задачи.
     // SAFETY: `current_rsp` — фрейм, который `irq32_stub` только что положил для
     // текущей задачи (168 байт на её приватном стеке ядра); проверка выше
-    // доказала, что это указатель верхней половины, а прерывания замаскированы на
+    // доказала, что это указатель верхней половины. В IRQ прерывания замаскированы.
     let interrupted_cs =
         unsafe { (*(current_rsp as *const crate::arch::x86_64::linux::trap_frame::IrqFrame)).cs };
     crate::task::stat::charge(crate::task::stat::classify_tick(
@@ -675,79 +723,40 @@ pub extern "C" fn scheduler_tick_irq(current_rsp: u64) -> u64 {
     ));
 
     if is_idle(cur) {
-        // Idle-задача была вытеснена: сохранить указатель её стека в явной
+        // Стек idle хранится отдельно от ready-очереди.
         save_idle_rsp(current_rsp);
     } else if take_exiting(cur) {
-        // Текущая задача запросила выход (Requirement 12.4): НЕ возвращать её в
+        // Завершившаяся задача не возвращается в ready-очередь (Requirement 12.4).
         crate::trace!("[SCHED] task {} exited", cur);
         pend_reap(cur);
     } else {
-        // Сохранить FPU/SSE-состояние уходящей задачи до того, как его
+        // Сохранить FPU/SSE уходящей задачи до обработки сигналов и смены контекста.
         crate::task::fpu::save_if_user(cur, current_rsp);
         let cr3 = vmm::current_pml4_phys();
-        // Доставка сигнала с пути тика: ПОСЛЕДНИЙ шанс для задачи, которая
+        // Тик доставляет сигналы и задачам, которые не делают сисколлов.
         let tick = crate::arch::x86_64::linux::signal::tick_action(current_rsp);
         if tick == crate::arch::x86_64::linux::signal::TickAction::Kill {
-            // Тик убил эту задачу (фатальное действие по умолчанию или её
             crate::trace!("[SCHED] task {} killed by tick-delivered signal", cur);
             drop_current_now();
-        } else if take_stop_requested(cur) {
-            // Задаче доставлен stop-сигнал (с пути тика выше или с пути возврата
-            crate::trace!("[SCHED] task {} parked (stopped)", cur);
-            park_stopped(cur, current_rsp, cr3);
         } else {
-            requeue(Tcb {
-                pid: cur,
-                kernel_rsp: current_rsp,
-                cr3,
-            });
+            park_or_requeue(Tcb::new(cur, current_rsp, cr3));
         }
     }
 
-    // Освободить память ранее снятых задач (сначала старых, не больше одной за
+    // Освободить не более одной ранее снятой задачи до выбора следующей.
     reap_exited_tasks();
 
     crate::arch::x86_64::apic::send_eoi();
 
-    let next = match schedule() {
-        Some(tcb) => tcb,
-        None => {
-            // Ничего не готово: запустить idle-задачу.
-            set_current_pid(IDLE_PID);
-            if !is_idle(cur) {
-                crate::task::stat::count_context_switch();
-            }
-            let rsp = idle_rsp();
-            check_frame("restore-idle", IDLE_PID, rsp);
-            stamp_restore(IDLE_PID, rsp);
-            return rsp;
-        }
-    };
-
-    // Переключение считается, только когда возобновляется ДРУГАЯ задача: при
-    if next.pid != cur {
-        crate::task::stat::count_context_switch();
+    match schedule() {
+        Some(next) => restore_task(cur, next, "restore-tick"),
+        None => restore_idle(cur, "restore-idle"),
     }
-
-    set_current_pid(next.pid);
-    activate_task(next.pid);
-
-    // Единая централизованная перезагрузка CR3 для вытесняющего пути
-    unsafe {
-        vmm::load_cr3(next.cr3);
-    }
-
-    // Вернуть FPU/SSE-состояние входящей задачи до её возобновления.
-    crate::task::fpu::restore_if_user(next.pid, next.kernel_rsp);
-
-    check_frame("restore-tick", next.pid, next.kernel_rsp);
-    stamp_restore(next.pid, next.kernel_rsp);
-    next.kernel_rsp
 }
 
 /// Кооперативно уступить CPU следующей готовой задаче (если есть).
 pub fn yield_current() {
-    // Каждый блокирующий цикл в ядре сходится сюда, поэтому сами уступающие
+    // Обновлять watchdog также в блокирующих циклах с явной уступкой CPU.
     crate::arch::x86_64::linux::watchdog_tick();
     // SAFETY: yield_switch сохраняет полный контекст этой задачи в канонической
     // раскладке фрейма, ставит её в очередь через `scheduler_yield_switch` и лишь
@@ -758,10 +767,9 @@ pub fn yield_current() {
     }
 }
 
-/// Кооперативная точка для длинной работы ядра (распаковка `.deb`, большая
-/// блочного I/O (см. инвариант 3 в AGENTS.md). Между транзакциями остаётся лишь
-/// композитору. Эта точка делает окно явным: после отпускания локов задача
-/// Вызывать только из обычного контекста задачи, не под удержанным локом и не
+/// Дать другим задачам время CPU между этапами долгой операции ядра
+/// (например, распаковки `.deb`). Вызывать из контекста задачи после
+/// освобождения локов: спинлоки маскируют прерывания.
 pub fn cooperative_checkpoint() {
     if !crate::arch::cpu::interrupts_enabled() {
         return;
@@ -773,67 +781,33 @@ pub fn cooperative_checkpoint() {
     yield_current();
 }
 
-/// Половина планировщика в кооперативной уступке. Вызывается из asm
+/// Вызывается из `yield_switch` с сохранённым фреймом и возвращает RSP для восстановления.
 pub extern "C" fn scheduler_yield_switch(current_rsp: u64) -> u64 {
     let cur = current_pid();
 
     let next = match schedule() {
         Some(tcb) => tcb,
-        // Больше нечего: возобновить собственный фрейм вызывающего — ЕСЛИ только
+        // Без преемника продолжаем на своём стеке, кроме случая остановки.
         None => {
             if !is_idle(cur) && take_stop_requested(cur) {
                 crate::task::fpu::save_if_user(cur, current_rsp);
                 crate::trace!("[SCHED] task {} parked (stopped, empty queue)", cur);
                 park_stopped(cur, current_rsp, vmm::current_pml4_phys());
-                set_current_pid(IDLE_PID);
-                // Остановленная задача отдала CPU idle-задаче: настоящее
-                crate::task::stat::count_context_switch();
-                let rsp = idle_rsp();
-                check_frame("restore-yield-idle", IDLE_PID, rsp);
-                stamp_restore(IDLE_PID, rsp);
-                return rsp;
+                return restore_idle(cur, "restore-yield-idle");
             }
             return current_rsp;
         }
     };
 
-    // Сохранить FPU/SSE-состояние уступающей задачи до того, как его перезапишет
-    // что состоянием владеет ядро.
+    // В отличие от тика, yield уже выбрал преемника до сохранения текущего
+    // фрейма. При пустой очереди выше можно сразу вернуться на свой стек.
     crate::task::fpu::save_if_user(cur, current_rsp);
-
-    // Поставить уступающую задачу в очередь ДО переключения стека (см. doc выше).
     if is_idle(cur) {
         save_idle_rsp(current_rsp);
-    } else if take_stop_requested(cur) {
-        crate::trace!("[SCHED] task {} parked (stopped)", cur);
-        park_stopped(cur, current_rsp, vmm::current_pml4_phys());
     } else {
-        requeue(Tcb {
-            pid: cur,
-            kernel_rsp: current_rsp,
-            cr3: vmm::current_pml4_phys(),
-        });
+        park_or_requeue(Tcb::new(cur, current_rsp, vmm::current_pml4_phys()));
     }
-
-    // Считать настоящее переключение задача-задача (счётчик, который сообщает
-    if next.pid != cur {
-        crate::task::stat::count_context_switch();
-    }
-
-    set_current_pid(next.pid);
-    activate_task(next.pid);
-
-    // Централизованная перезагрузка CR3 для кооперативного пути
-    unsafe {
-        vmm::load_cr3(next.cr3);
-    }
-
-    // Вернуть FPU/SSE-состояние входящей задачи до её возобновления.
-    crate::task::fpu::restore_if_user(next.pid, next.kernel_rsp);
-
-    check_frame("restore-yield", next.pid, next.kernel_rsp);
-    stamp_restore(next.pid, next.kernel_rsp);
-    next.kernel_rsp
+    restore_task(cur, next, "restore-yield")
 }
 
 /// Завершить вызывающую задачу и навсегда уступить планировщику.

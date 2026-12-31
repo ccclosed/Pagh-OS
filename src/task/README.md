@@ -67,6 +67,11 @@ POSIX-блокировками `fcntl` владеет таблица fd (`lock_o
 - Одно CPU, строгий Round-Robin. Глобальный `READY_QUEUE: Spinlock<VecDeque<Tcb>>`.
   Запущенная задача представлена только `CURRENT_PID` + RSP CPU; `Tcb` пересобирается
   из `current_rsp` каждый тик.
+- `enqueue` проверяет уникальность PID и регистрирует фрейм под локом очереди.
+  Только `Spawn` создаёт область FPU и увеличивает `processes`. Тик ставит
+  текущую задачу в очередь до выбора следующей, `yield` сначала выбирает
+  преемника. Оба пути используют `park_or_requeue` и `restore_task` (стек,
+  FS.base, CR3, FPU, проверка фрейма). Восстановление idle выделено в `restore_idle`.
 - Linux-compat-состояние сознательно НЕ на `Tcb` — единственный источник правды `COMPAT_STATES`.
 - Тик: LAPIC-таймер, вектор 32 (`irq32_stub`), `TICK_HZ=1000` (1 мс). От неё считаются
   `sleep_ticks`, таймауты futex, watchdog (зависший syscall ≥ 500 тиков = 5 c).

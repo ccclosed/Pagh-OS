@@ -655,96 +655,29 @@ pub fn virt_to_phys_in(pml4: u64, virt: u64) -> Option<u64> {
     Some(e1.addr().as_u64() + (virt & 0xfff))
 }
 
-/// Эффективные флаги листа, покрывающего `virt`, в адресном пространстве с
-pub fn page_flags_in(pml4: u64, virt: u64) -> Option<PageTableFlags> {
+/// Обход от заданного PML4 без переключения CR3. Обе проекции читают
+/// один и тот же путь; адрес следующей таблицы используется только для ветви.
+fn flags_in(mut table: u64, virt: u64) -> Option<super::pte_walk::LeafFlags> {
     let walker = PageTableWalker::new();
-    let idx4 = ((virt >> 39) & 0x1ff) as usize;
-    let idx3 = ((virt >> 30) & 0x1ff) as usize;
-    let idx2 = ((virt >> 21) & 0x1ff) as usize;
-    let idx1 = ((virt >> 12) & 0x1ff) as usize;
-
-    let e4 = &walker.table(pml4)[idx4];
-    let e4_flags = e4.flags();
-    // `HUGE_PAGE` в PML4 зарезервирован: такой корень не считается листом.
-    if !e4_flags.contains(PageTableFlags::PRESENT) || e4_flags.contains(PageTableFlags::HUGE_PAGE) {
-        return None;
-    }
-
-    let e3 = &walker.table(e4.addr().as_u64())[idx3];
-    let e3_flags = e3.flags();
-    if !e3_flags.contains(PageTableFlags::PRESENT) {
-        return None;
-    }
-    if crate::memory::pte_walk::leaf_for_entry(1, e3_flags.contains(PageTableFlags::HUGE_PAGE))
-        .is_some()
-    {
-        let eff = crate::memory::pte_walk::effective_flags(&[e4_flags.bits(), e3_flags.bits()])?;
-        return Some(PageTableFlags::from_bits_truncate(eff));
-    }
-
-    let e2 = &walker.table(e3.addr().as_u64())[idx2];
-    let e2_flags = e2.flags();
-    if !e2_flags.contains(PageTableFlags::PRESENT) {
-        return None;
-    }
-    if crate::memory::pte_walk::leaf_for_entry(2, e2_flags.contains(PageTableFlags::HUGE_PAGE))
-        .is_some()
-    {
-        let eff = crate::memory::pte_walk::effective_flags(&[
-            e4_flags.bits(),
-            e3_flags.bits(),
-            e2_flags.bits(),
-        ])?;
-        return Some(PageTableFlags::from_bits_truncate(eff));
-    }
-
-    let e1 = &walker.table(e2.addr().as_u64())[idx1];
-    let e1_flags = e1.flags();
-    // На последнем уровне `HUGE_PAGE` — зарезервированный бит.
-    if !e1_flags.contains(PageTableFlags::PRESENT) || e1_flags.contains(PageTableFlags::HUGE_PAGE) {
-        return None;
-    }
-    let eff = crate::memory::pte_walk::effective_flags(&[
-        e4_flags.bits(),
-        e3_flags.bits(),
-        e2_flags.bits(),
-        e1_flags.bits(),
-    ])?;
-    Some(PageTableFlags::from_bits_truncate(eff))
+    super::pte_walk::walk_flags(virt, |index| {
+        let entry = &walker.table(table)[index];
+        table = entry.addr().as_u64();
+        entry.flags().bits()
+    })
 }
 
-/// Сырые флаги листа, покрывающего `virt`, в адресном пространстве с корнем
+/// Пересечение флагов всех уровней от заданного корня до листа.
+pub fn page_flags_in(pml4: u64, virt: u64) -> Option<PageTableFlags> {
+    flags_in(pml4, virt)?
+        .effective
+        .map(PageTableFlags::from_bits_truncate)
+}
+
+/// Флаги самого листа, включая PAT и биты владения кадром.
 pub fn leaf_flags_in(pml4: u64, virt: u64) -> Option<PageTableFlags> {
-    let walker = PageTableWalker::new();
-    let idx4 = ((virt >> 39) & 0x1ff) as usize;
-    let idx3 = ((virt >> 30) & 0x1ff) as usize;
-    let idx2 = ((virt >> 21) & 0x1ff) as usize;
-    let idx1 = ((virt >> 12) & 0x1ff) as usize;
-    let e4 = &walker.table(pml4)[idx4];
-    if !e4.flags().contains(PageTableFlags::PRESENT)
-        || e4.flags().contains(PageTableFlags::HUGE_PAGE)
-    {
-        return None;
-    }
-    let e3 = &walker.table(e4.addr().as_u64())[idx3];
-    if !e3.flags().contains(PageTableFlags::PRESENT) {
-        return None;
-    }
-    if e3.flags().contains(PageTableFlags::HUGE_PAGE) {
-        return Some(e3.flags());
-    }
-    let e2 = &walker.table(e3.addr().as_u64())[idx2];
-    if !e2.flags().contains(PageTableFlags::PRESENT) {
-        return None;
-    }
-    if e2.flags().contains(PageTableFlags::HUGE_PAGE) {
-        return Some(e2.flags());
-    }
-    let e1 = &walker.table(e2.addr().as_u64())[idx1];
-    if !e1.flags().contains(PageTableFlags::PRESENT) {
-        return None;
-    }
-    Some(e1.flags())
+    Some(PageTableFlags::from_bits_truncate(
+        flags_in(pml4, virt)?.raw,
+    ))
 }
 
 /// Программный бит PTE (свободный бит 9), помечающий COW-разделённый лист:

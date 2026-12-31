@@ -10,7 +10,35 @@
 
 use proptest::prelude::*;
 
-use crate::pte_walk::{effective_flags, leaf_for_entry, page_base, page_offset, LeafLevel, PRESENT};
+use crate::pte_walk::{
+    effective_flags, leaf_for_entry, page_base, page_offset, LeafLevel, PRESENT,
+};
+use crate::pte_walk::{walk_flags, HUGE_PAGE};
+
+#[test]
+fn flag_walk_stops_at_the_leaf_and_keeps_raw_bits() {
+    let virt = (1u64 << 39) | (2 << 30) | (3 << 21) | (4 << 12) | 5;
+    for depth in 0..4 {
+        let mut seen = 0;
+        let result = walk_flags(virt, |index| {
+            seen += 1;
+            assert_eq!(index, seen);
+            if seen == depth + 1 {
+                PRESENT | HUGE_PAGE | 2
+            } else {
+                PRESENT
+            }
+        });
+        assert_eq!(seen, depth + 1);
+        if depth == 0 {
+            assert!(result.is_none());
+        } else {
+            let flags = result.unwrap();
+            assert_eq!(flags.raw, PRESENT | HUGE_PAGE | 2);
+            assert_eq!(flags.effective, (depth != 3).then_some(PRESENT));
+        }
+    }
+}
 
 fn leaf() -> impl Strategy<Value = LeafLevel> {
     prop_oneof![
@@ -21,8 +49,24 @@ fn leaf() -> impl Strategy<Value = LeafLevel> {
 }
 
 proptest! {
-    /// 4 КиБ — лист только на PT; huge 2 МиБ/1 ГиБ — только в PD/PDPT. В
-    /// PML4/PT бит `HUGE_PAGE` зарезервирован и листом не считается.
+    #[test]
+    fn flag_walk_matches_present_prefix(entries in any::<[u64; 4]>()) {
+        let mut reads = entries.into_iter();
+        let found = walk_flags(0, |_| reads.next().unwrap());
+        let end = entries.iter().position(|bits| bits & PRESENT == 0 || bits & HUGE_PAGE != 0).unwrap_or(3);
+        prop_assert_eq!(reads.len(), 3 - end);
+        if end == 0 || entries[end] & PRESENT == 0 {
+            prop_assert!(found.is_none());
+        } else {
+            let flags = found.unwrap();
+            prop_assert_eq!(flags.raw, entries[end]);
+            let expected = if end == 3 && entries[end] & HUGE_PAGE != 0 { None }
+                else { effective_flags(&entries[..=end]) };
+            prop_assert_eq!(flags.effective, expected);
+        }
+    }
+    /// 4 КиБ — лист на PT независимо от PAT. Бит 7 задаёт размер страницы
+    /// только в PD и PDPT, в PML4 он зарезервирован.
     #[test]
     fn leaf_classification_is_exact(depth in 0u8..=3, huge in any::<bool>()) {
         let expected = match (depth, huge) {

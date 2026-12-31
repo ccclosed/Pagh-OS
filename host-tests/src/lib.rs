@@ -282,6 +282,9 @@ pub mod pat;
 #[path = "../../src/memory/pte_walk.rs"]
 pub mod pte_walk;
 
+#[path = "../../src/memory/frame_bitmap.rs"]
+pub mod frame_bitmap;
+
 // `dirent` is the pure `getdents64` record packer (Feature: linux-binary-compat).
 // `core` + `alloc` only and self-contained, so the standalone `#[path]` include
 // resolves with no extra wiring (P32).
@@ -667,6 +670,7 @@ pub mod task_stat;
 // They are `#[cfg(test)]` so they compile only under `cargo test`.
 #[cfg(test)]
 mod properties {
+    mod frame_bitmap;
     // Shared deterministic test RNG (XorShift-based, rand_core-compatible)
     // extracted from P46; every later TLS property seeds its key generation
     // from this one implementation.
