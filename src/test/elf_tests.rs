@@ -62,3 +62,55 @@ pub fn bad_arch() {
 pub fn short() {
     assert_kernel!(ElfLoader::load(&[0u8; 10]).is_err(), "short data");
 }
+
+/// Смещённый LOAD: префикс, целая страница файла, неполный хвост и целая BSS.
+pub fn linux_load_bytes() {
+    use crate::memory::{pmm, vmm};
+    use x86_64::structures::paging::PageTableFlags as F;
+    let mut d = make_elf(0x400080);
+    d.resize(8192 + 19, 0xa5);
+    d[68..72].copy_from_slice(&5u32.to_le_bytes());
+    d[72..80].copy_from_slice(&128u64.to_le_bytes());
+    d[80..88].copy_from_slice(&0x400080u64.to_le_bytes());
+    d[96..104].copy_from_slice(&(8192u64 + 19 - 128).to_le_bytes());
+    d[104..112].copy_from_slice(&(16384u64 - 128).to_le_bytes());
+    crate::arch::cpu::without_interrupts(|| {
+        let before = pmm::free_frames();
+        let Ok(image) = ElfLoader::load_linux(&d) else {
+            assert_kernel!(false, "linux ELF: load unaligned segment");
+            return;
+        };
+        for page in 0..4 {
+            let va = 0x400000 + page * 4096;
+            let Some(phys) = vmm::virt_to_phys_in(image.pml4_phys, va) else {
+                assert_kernel!(false, "linux ELF: missing LOAD page");
+                continue;
+            };
+            let flags = vmm::leaf_flags_in(image.pml4_phys, va).unwrap_or(F::empty());
+            assert_kernel!(
+                flags.contains(F::USER_ACCESSIBLE)
+                    && !flags.intersects(F::WRITABLE | F::NO_EXECUTE),
+                "linux ELF: RX permissions"
+            );
+            // SAFETY: лист нового образа жив до drop_exclusive_user_space ниже.
+            let bytes =
+                unsafe { core::slice::from_raw_parts(vmm::phys_to_virt(phys) as *const u8, 4096) };
+            assert_kernel!(
+                bytes.iter().enumerate().all(|(i, &v)| {
+                    let off = page as usize * 4096 + i;
+                    v == if (128..d.len()).contains(&off) {
+                        0xa5
+                    } else {
+                        0
+                    }
+                }),
+                "linux ELF: head, payload and zero tail"
+            );
+        }
+        assert_kernel!(
+            crate::task::scheduler::drop_exclusive_user_space(image.pml4_phys),
+            "linux ELF: teardown"
+        );
+        assert_eq_kernel!(before, pmm::free_frames(), "linux ELF: no frame leak");
+    });
+}

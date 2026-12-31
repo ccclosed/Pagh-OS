@@ -378,6 +378,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             scheduler_layout_tests::context_switch_layout_symmetry
         ),
         ("elf::valid", elf_tests::valid),
+        (
+            "elf::Linux unaligned LOAD and BSS",
+            elf_tests::linux_load_bytes
+        ),
         ("elf::bad magic", elf_tests::bad_magic),
         ("elf::bad arch", elf_tests::bad_arch),
         ("elf::short data", elf_tests::short),
