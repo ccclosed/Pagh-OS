@@ -7,7 +7,7 @@ fn quiesce() -> (bool, Vec<Tcb>) {
     let entry_if = interrupts_enabled();
     disable_interrupts();
     let mut saved: Vec<Tcb> = Vec::new();
-    while let Some(t) = scheduler::schedule() {
+    while let Some(t) = scheduler::take_queued() {
         saved.push(t);
     }
     (entry_if, saved)

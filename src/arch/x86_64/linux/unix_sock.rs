@@ -276,9 +276,9 @@ pub fn sys_setsockopt(
     .unwrap_or(Err(Errno::EBADF))
 }
 
-/// `getsockopt` (55): отвечаем только `SOL_SOCKET`/`SO_ERROR` — «нет
+/// `getsockopt` (55): SOL_SOCKET, в том числе тип пары AF_UNIX.
 pub fn sys_getsockopt(
-    _fd: u64,
+    fd: u64,
     level: u64,
     optname: u64,
     optval: u64,
@@ -289,8 +289,14 @@ pub fn sys_getsockopt(
     }
     // SO_TYPE — то, что uv_guess_handle из libuv спрашивает сразу после того,
     let value: u32 = match optname {
-        SO_ERROR => 0,      // нет ожидающей асинхронной ошибки
-        SO_TYPE => 1,       // SOCK_STREAM
+        SO_ERROR => 0, // нет ожидающей асинхронной ошибки
+        SO_TYPE => compat::with_current_compat(|cs| match cs.fds.lock().get(fd as u32) {
+            Some(OpenObject::Socket { rx, .. }) if rx.is_seqpacket() => {
+                super::io_sys::SOCK_SEQPACKET as u32
+            }
+            _ => SOCK_STREAM as u32,
+        })
+        .ok_or(Errno::EBADF)?,
         SO_ACCEPTCONN => 0, // «не слушающий сокет» нормально для проб
         _ => return Err(Errno::EINVAL),
     };
@@ -652,6 +658,7 @@ pub fn sys_sendmsg(fd: u64, msg_addr: u64, flags: u64) -> Result<u64, Errno> {
             let mut written = 0usize;
             loop {
                 match tx.write_scm(&data[written..], &mut objects) {
+                    PipeWriteResult::TooLarge => return Err(Errno::EMSGSIZE),
                     PipeWriteResult::Data(n) => {
                         written += n;
                         if written == data.len() {
@@ -746,6 +753,7 @@ pub fn sys_sendto_unix(
                     return Ok(written as u64);
                 }
             }
+            PipeWriteResult::TooLarge => return Err(Errno::EMSGSIZE),
             PipeWriteResult::Broken => {
                 return if written == 0 {
                     Err(Errno::EPIPE)

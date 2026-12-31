@@ -1,7 +1,7 @@
 // Feature: linux-binary-compat, Property 13: munmap planning unmaps exactly the covered pages or rejects
 
 use crate::errno::Errno;
-use crate::mem::{plan_munmap, MmapRegion, MunmapPlan};
+use crate::mem::{plan_mmap_base, plan_munmap, MmapBacking, MmapRegion, MunmapPlan, VmRegionSet};
 use proptest::prelude::*;
 
 const PAGE_SIZE: u64 = 4096;
@@ -59,6 +59,69 @@ fn base() -> impl Strategy<Value = u64> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn ordered_mappings_match_page_model(
+        edits in prop::collection::vec((0usize..64, 1usize..12, 0u32..10), 1..60),
+        need in 1usize..10,
+    ) {
+        let mut vm = VmRegionSet::new(0, 0);
+        let mut model = [None; 64];
+        for (start, len, op) in edits {
+            let end = (start + len).min(model.len());
+            let base = start as u64 * PAGE_SIZE;
+            vm.edit_regions(base, end as u64 * PAGE_SIZE, (op < 8).then_some(op));
+            if op == 9 {
+                vm.insert_region(MmapRegion {
+                    base, pages: (end - start) as u64, writable: true, nx: true,
+                    prot: 3, anon: false,
+                    backing: Some(MmapBacking { shared: None, path: "file".into(), ino: 1, file_offset: PAGE_SIZE }),
+                });
+            }
+            for (i, old) in model[start..end].iter_mut().enumerate() {
+                *old = match op {
+                    9 => Some((3, (i as u64 + 1) * PAGE_SIZE)),
+                    8 => None,
+                    _ => old.map(|(_, offset)| (op, offset)),
+                };
+            }
+            for (i, want) in model.iter().enumerate() {
+                let addr = i as u64 * PAGE_SIZE;
+                let got = vm.region_at(addr).map(|r| {
+                    (r.prot, r.backing.as_ref().unwrap().file_offset + (addr - r.base))
+                });
+                prop_assert_eq!(got, *want);
+            }
+            let bytes = len as u64 * PAGE_SIZE;
+            prop_assert_eq!(plan_munmap(base, bytes, vm.overlaps(base, base + bytes)),
+                            expected(base, bytes, &vm.mmaps.iter().cloned().collect::<Vec<_>>()));
+            let first = model.windows(need).position(|w| w.iter().all(Option::is_none));
+            prop_assert_eq!(plan_mmap_base(&vm.mmaps, 0, need as u64, 64 * PAGE_SIZE),
+                            first.map(|i| i as u64 * PAGE_SIZE));
+        }
+    }
+
+    #[test]
+    fn adjacent_private_pages_coalesce_and_protect_splits_again(
+        pos in 1u64..63, len in 1u64..64,
+    ) {
+        let mut vm = VmRegionSet::new(0, 0);
+        for i in (0..64).step_by(2).chain((1..64).step_by(2)) {
+            vm.insert_region(MmapRegion {
+                base: i * PAGE_SIZE, pages: 1, writable: true, nx: true,
+                prot: 3, anon: true, backing: None,
+            });
+        }
+        prop_assert_eq!(vm.mmaps.len(), 1);
+        let end = (pos + len).min(63);
+        vm.edit_regions(pos * PAGE_SIZE, end * PAGE_SIZE, Some(1));
+        prop_assert_eq!(vm.mmaps.len(), 3);
+        prop_assert!(!vm.region_at(pos * PAGE_SIZE).unwrap().writable);
+        prop_assert!(vm.region_at(end * PAGE_SIZE).unwrap().writable);
+        vm.edit_regions(pos * PAGE_SIZE, end * PAGE_SIZE, Some(3));
+        prop_assert_eq!(vm.mmaps.len(), 1);
+        prop_assert_eq!(vm.mmaps[0].pages, 64);
+    }
 
     /// `plan_munmap` returns `Unmap{ pages }` when `base` is page-aligned and every
     /// referenced page lies within a previously-mapped region; otherwise it returns

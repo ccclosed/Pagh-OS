@@ -166,9 +166,7 @@ fn mapped_files(base: u64, end: u64) -> Vec<super::mem::SharedFile> {
     compat::with_current_compat(|cs| {
         cs.vm
             .lock()
-            .mmaps
-            .iter()
-            .filter(|m| m.base < end && m.base + m.pages * PAGE_SIZE > base)
+            .overlaps(base, end)
             .filter_map(|m| m.backing.as_ref()?.shared.clone())
             .collect()
     })
@@ -193,7 +191,7 @@ pub fn sys_msync(addr: u64, len: u64, flags: u64) -> Result<u64, Errno> {
     let end = addr + pages * PAGE_SIZE;
     if !compat::with_current_compat(|cs| {
         matches!(
-            plan_munmap(addr, len, &cs.vm.lock().mmaps),
+            plan_munmap(addr, len, cs.vm.lock().overlaps(addr, end)),
             MunmapPlan::Unmap { .. }
         )
     })
@@ -327,6 +325,13 @@ pub fn sys_mmap(
         );
     }
 
+    // Резервируем буфер до любых изменений карты, чтобы ENOMEM не оставлял
+    // полусозданного региона. PROT_NONE не имеет кадров для копирования.
+    let mut buf = if !anon && !prot_none {
+        super::io_sys::try_user_buf(span.min(32 * PAGE_SIZE))?
+    } else {
+        Vec::new()
+    };
     // Фаза 1 (под compat-локом): разместить регион, подпереть обнулёнными
     let base = compat::with_current_compat(|cs| -> Result<u64, Errno> {
         let vm = &mut cs.vm.lock();
@@ -350,14 +355,14 @@ pub fn sys_mmap(
                 // Заменённые страницы могут быть COW-разделены с другим
                 let _ = vmm::release_user_leaf(page);
             }
-            cut_regions(&mut vm.mmaps, base, pages);
+            vm.edit_regions(base, base + pages * PAGE_SIZE, None);
         }
         // Анонимные регионы (и PROT_NONE-резервы любого вида) ленивы: здесь
         if !anon && !prot_none && !map_zeroed_range(base, end, leaf_flags(writable, nx)) {
             // OOM: существующие отображения не тронуты (R4.4).
             return Err(Errno::ENOMEM);
         }
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base,
             pages,
             writable,
@@ -374,36 +379,40 @@ pub fn sys_mmap(
     .unwrap_or(Err(Errno::EINVAL))?;
 
     // Фаза 2 (лок отпущен): скопировать байты файла через HHDM-алиас.
-    if let Some(node) = node {
-        let size = node.size();
-        let mut buf = [0u8; PAGE_SIZE as usize];
-        for i in 0..pages {
-            let file_off = match off.checked_add(i * PAGE_SIZE) {
-                Some(o) => o,
-                None => break,
-            };
-            if file_off >= size {
-                break; // Остаток региона остаётся нулевым (bss-хвост).
-            }
-            let want = core::cmp::min(PAGE_SIZE, size - file_off) as usize;
+    if let Some(node) = node.filter(|_| !prot_none) {
+        // ext2 читает смежные серии до 32 блоков. Для больших .so чтение
+        // по странице повторяло обход inode и косвенных блоков на каждом шаге.
+        let bytes = node.size().saturating_sub(off).min(span);
+        let mut done = 0;
+        while done < bytes {
+            let want = (bytes - done).min(buf.len() as u64) as usize;
             let n = node
-                .read(file_off, &mut buf[..want])
+                .read(off + done, &mut buf[..want])
                 .map_err(|_| Errno::EINVAL)?;
             if n == 0 {
                 break;
             }
-            let page = base + i * PAGE_SIZE;
-            if let Some(phys) = vmm::virt_to_phys(page) {
-                // SAFETY: `page` отображена именно этим вызовом в свежий кадр
-                // 4 КиБ; HHDM-алиас этого кадра валиден и записываем, а
-                // `n <= PAGE_SIZE`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        buf.as_ptr(),
-                        vmm::phys_to_virt(phys & !(PAGE_SIZE - 1)) as *mut u8,
-                        n,
-                    );
-                }
+            let mut copied = 0;
+            while copied < n {
+                // Короткое чтение может закончиться посередине страницы.
+                let within = done % PAGE_SIZE;
+                let chunk = (n - copied).min((PAGE_SIZE - within) as usize);
+                x86_64::instructions::interrupts::without_interrupts(|| {
+                    let Some(phys) = vmm::virt_to_phys(base + done - within) else {
+                        return;
+                    };
+                    // SAFETY: копия в HHDM-алиас отображённого кадра ограничена
+                    // концом страницы и прочитанной частью буфера.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            buf[copied..].as_ptr(),
+                            vmm::phys_to_virt(phys + within) as *mut u8,
+                            chunk,
+                        );
+                    }
+                });
+                done += chunk as u64;
+                copied += chunk;
             }
         }
     }
@@ -479,7 +488,7 @@ fn mmap_shared(
             for i in 0..pages {
                 let _ = vmm::release_user_leaf(base + i * PAGE_SIZE);
             }
-            cut_regions(&mut vm.mmaps, base, pages);
+            vm.edit_regions(base, base + pages * PAGE_SIZE, None);
         }
 
         let mut mapped: Vec<u64> = Vec::new();
@@ -518,7 +527,7 @@ fn mmap_shared(
             }
             mapped.push(page);
         }
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base,
             pages,
             writable,
@@ -584,7 +593,7 @@ fn mmap_fb(
             for i in 0..pages {
                 let _ = vmm::release_user_leaf(base + i * PAGE_SIZE);
             }
-            cut_regions(&mut vm.mmaps, base, pages);
+            vm.edit_regions(base, base + pages * PAGE_SIZE, None);
         }
         // Write-combining, если boot запрограммировал IA32_PAT entry 4.
         let pte_flags = PageTableFlags::from_bits_truncate(pat::fb0_pte_flags(
@@ -602,7 +611,7 @@ fn mmap_fb(
             }
             mapped.push(page);
         }
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base,
             pages,
             writable,
@@ -655,7 +664,7 @@ fn mmap_vtconsole(
             for i in 0..pages {
                 let _ = vmm::release_user_leaf(base + i * PAGE_SIZE);
             }
-            cut_regions(&mut vm.mmaps, base, pages);
+            vm.edit_regions(base, base + pages * PAGE_SIZE, None);
         }
         let pte_flags = leaf_flags(false, true) | vmm::VT_RO_BIT;
         let mut mapped: Vec<u64> = Vec::new();
@@ -675,7 +684,7 @@ fn mmap_vtconsole(
             }
             mapped.push(page);
         }
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base,
             pages,
             writable: false,
@@ -725,7 +734,7 @@ fn mmap_vtfb(
             for i in 0..pages {
                 let _ = vmm::release_user_leaf(base + i * PAGE_SIZE);
             }
-            cut_regions(&mut vm.mmaps, base, pages);
+            vm.edit_regions(base, base + pages * PAGE_SIZE, None);
         }
         let pte_flags = leaf_flags(false, true) | vmm::VT_RO_BIT;
         let mut mapped: Vec<u64> = Vec::new();
@@ -745,7 +754,7 @@ fn mmap_vtfb(
             }
             mapped.push(page);
         }
-        vm.mmaps.push(MmapRegion {
+        vm.insert_region(MmapRegion {
             base,
             pages,
             writable: false,
@@ -903,7 +912,9 @@ pub fn sys_mremap(
             if !old.anon && !map_zeroed_range(tail, tail + delta * PAGE_SIZE, flags_of) {
                 return Err(Errno::ENOMEM);
             }
-            vm.mmaps[idx].pages = new_pages;
+            // old_addr может быть внутри объединённого анонимного региона.
+            // Свободный хвост доказывает, что old_span доходит до его конца.
+            vm.mmaps[idx].pages += delta;
             let end = old_addr + new_pages * PAGE_SIZE;
             if end > vm.mmap_next_hint {
                 vm.mmap_next_hint = end;
@@ -961,19 +972,16 @@ pub fn sys_mremap(
                 );
             }
         }
-        vm.mmaps.insert(
-            idx,
-            MmapRegion {
-                base,
-                pages: new_pages,
-                writable: old.writable,
-                nx: old.nx,
-                prot: old.prot,
-                anon: old.anon,
-                // Перемещённое отображение сохраняет идентичность файла; хвостовые
-                backing: old.backing.clone(),
-            },
-        );
+        vm.insert_region(MmapRegion {
+            base,
+            pages: new_pages,
+            writable: old.writable,
+            nx: old.nx,
+            prot: old.prot,
+            anon: old.anon,
+            // Перемещённое отображение сохраняет идентичность файла; хвостовые
+            backing: old.backing.clone(),
+        });
         if end > vm.mmap_next_hint {
             vm.mmap_next_hint = end;
         }
@@ -984,7 +992,8 @@ pub fn sys_mremap(
 }
 
 fn munmap_impl(vm: &mut VmRegionSet, base: u64, len: u64) -> Result<u64, Errno> {
-    match plan_munmap(base, len, &vm.mmaps) {
+    let end = base.checked_add(len).ok_or(Errno::EINVAL)?;
+    match plan_munmap(base, len, vm.overlaps(base, end)) {
         MunmapPlan::Reject(e) => Err(e),
         MunmapPlan::Unmap { base, pages } => {
             for i in 0..pages {
@@ -993,55 +1002,10 @@ fn munmap_impl(vm: &mut VmRegionSet, base: u64, len: u64) -> Result<u64, Errno> 
                 // ссылку этого адресного пространства и остаются отображёнными в
                 let _ = vmm::release_user_leaf(page);
             }
-            cut_regions(&mut vm.mmaps, base, pages);
+            vm.edit_regions(base, base + pages * PAGE_SIZE, None);
             Ok(0)
         }
     }
-}
-
-/// Удалить диапазон страниц `[base, base + pages*4096)` из набора
-fn cut_regions(regions: &mut Vec<MmapRegion>, base: u64, pages: u64) {
-    let ustart = base;
-    let uend = base + pages * PAGE_SIZE;
-    let mut out: Vec<MmapRegion> = Vec::new();
-    for r in regions.iter() {
-        let rstart = r.base;
-        let rend = r.base + r.pages * PAGE_SIZE;
-        if rend <= ustart || rstart >= uend {
-            // Перекрытия нет: оставить целиком.
-            out.push(r.clone());
-            continue;
-        }
-        // Выживший левый поддиапазон.
-        if rstart < ustart {
-            out.push(MmapRegion {
-                base: rstart,
-                pages: (ustart - rstart) / PAGE_SIZE,
-                writable: r.writable,
-                nx: r.nx,
-                prot: r.prot,
-                anon: r.anon,
-                backing: r.backing.clone(),
-            });
-        }
-        // Выживший правый поддиапазон: его первая страница отображает более
-        if rend > uend {
-            let shift = uend - rstart;
-            out.push(MmapRegion {
-                base: uend,
-                pages: (rend - uend) / PAGE_SIZE,
-                writable: r.writable,
-                nx: r.nx,
-                prot: r.prot,
-                anon: r.anon,
-                backing: r.backing.clone().map(|mut b| {
-                    b.file_offset = b.file_offset.saturating_add(shift);
-                    b
-                }),
-            });
-        }
-    }
-    *regions = out;
 }
 
 /// `madvise` (28): private-anonymous DONTNEED действительно отбрасывает PTE,
@@ -1060,10 +1024,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u64) -> Result<u64, Errno> {
             // внутри известного mmap не требуют подпирать его физической RAM.
             let mut page = addr;
             while page < end {
-                if let Some(r) = vm.mmaps.iter().find(|r| {
-                    r.base <= page
-                        && page < r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE))
-                }) {
+                if let Some(r) = vm.region_at(page) {
                     page = end.min(r.base + r.pages * PAGE_SIZE);
                 } else if vm.brk_lazy_from <= page && page < vm.current_brk {
                     page = end.min((vm.current_brk + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
@@ -1104,10 +1065,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, Errno> {
 
 fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result<u64, Errno> {
     let pages = user_pages(addr, len)?;
-    for m in &vm.mmaps {
-        if m.base >= addr + pages * PAGE_SIZE || m.base + m.pages * PAGE_SIZE <= addr {
-            continue;
-        }
+    for m in vm.overlaps(addr, addr + pages * PAGE_SIZE) {
         if let Some(file) = m.backing.as_ref().and_then(|b| b.shared.as_ref()) {
             if prot == 0 || (prot & 2 != 0 && !file.0.may_write()) {
                 return Err(Errno::EACCES);
@@ -1118,28 +1076,14 @@ fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result
         return Ok(0);
     }
 
-    // Проверка покрытия: каждая страница диапазона должна быть отображена в
-    {
-        let mut covered = vm.mmaps.clone();
-        if vm.current_brk > vm.brk_lazy_from {
-            covered.push(MmapRegion {
-                base: vm.brk_lazy_from,
-                pages: (vm.current_brk - vm.brk_lazy_from).div_ceil(PAGE_SIZE),
-                writable: true,
-                nx: true,
-                prot: super::mem::PROT_READ | super::mem::PROT_WRITE,
-                anon: true,
-                backing: None,
-            });
-        }
-        let region_rejected = matches!(plan_munmap(addr, len, &covered), MunmapPlan::Reject(_));
-        // Страница приемлема, когда её покрывает планировщик регионов ИЛИ она
-        let unmapped = (0..pages)
-            .filter(|i| vmm::virt_to_phys(addr + i * PAGE_SIZE).is_none())
-            .count();
-        if region_rejected && unmapped > 0 {
-            return Err(Errno::ENOMEM);
-        }
+    // Как раньше: либо весь диапазон учтён в mmap/brk, либо все PTE
+    // резидентны. Останавливаемся на первом пробеле без копии карты VM.
+    let in_regions = (0..pages).all(|i| {
+        let page = addr + i * PAGE_SIZE;
+        (vm.brk_lazy_from <= page && page < vm.current_brk) || vm.region_at(page).is_some()
+    });
+    if !in_regions && (0..pages).any(|i| vmm::virt_to_phys(addr + i * PAGE_SIZE).is_none()) {
+        return Err(Errno::ENOMEM);
     }
 
     let (writable, nx) = prot_to_flags(prot);
@@ -1207,77 +1151,8 @@ fn mprotect_impl(vm: &mut VmRegionSet, addr: u64, len: u64, prot: u32) -> Result
         }
     }
 
-    update_region_flags(&mut vm.mmaps, addr, pages, writable, nx, prot);
+    vm.edit_regions(addr, addr + pages * PAGE_SIZE, Some(prot));
     Ok(0)
-}
-
-/// Обновить отслеживаемую защиту байтов региона, покрытых `mprotect`, разрезая
-fn update_region_flags(
-    regions: &mut Vec<MmapRegion>,
-    base: u64,
-    pages: u64,
-    writable: bool,
-    nx: bool,
-    prot: u32,
-) {
-    let ustart = base;
-    let uend = base.saturating_add(pages.saturating_mul(PAGE_SIZE));
-    if uend <= ustart {
-        return;
-    }
-    let mut out: Vec<MmapRegion> = Vec::with_capacity(regions.len().saturating_add(2));
-    for r in regions.iter() {
-        let rstart = r.base;
-        let rend = r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
-        if rend <= ustart || rstart >= uend {
-            // Перекрытия нет: без изменений.
-            out.push(r.clone());
-            continue;
-        }
-        // Выживший левый поддиапазон сохраняет старую защиту.
-        if rstart < ustart {
-            out.push(MmapRegion {
-                base: rstart,
-                pages: (ustart - rstart) / PAGE_SIZE,
-                writable: r.writable,
-                nx: r.nx,
-                prot: r.prot,
-                anon: r.anon,
-                backing: r.backing.clone(),
-            });
-        }
-        // Покрытая середина получает новую защиту. У file-backed региона её первая
-        let mstart = core::cmp::max(rstart, ustart);
-        let mend = core::cmp::min(rend, uend);
-        out.push(MmapRegion {
-            base: mstart,
-            pages: (mend - mstart) / PAGE_SIZE,
-            writable,
-            nx,
-            prot,
-            anon: r.anon,
-            backing: r.backing.clone().map(|mut b| {
-                b.file_offset = b.file_offset.saturating_add(mstart - rstart);
-                b
-            }),
-        });
-        // Выживший правый поддиапазон сохраняет старую защиту и свой сдвинутый
-        if rend > uend {
-            out.push(MmapRegion {
-                base: uend,
-                pages: (rend - uend) / PAGE_SIZE,
-                writable: r.writable,
-                nx: r.nx,
-                prot: r.prot,
-                anon: r.anon,
-                backing: r.backing.clone().map(|mut b| {
-                    b.file_offset = b.file_offset.saturating_add(uend - rstart);
-                    b
-                }),
-            });
-        }
-    }
-    *regions = out;
 }
 
 /// Write-fault на присутствующей странице: обслуживание copy-on-write. Лист
@@ -1326,11 +1201,7 @@ pub fn handle_user_page_fault(
         let mut region_base = 0u64;
         let (kind, writable, nx) = if page >= vm.brk_lazy_from && page < brk_end {
             (MappingKind::LazyHeap, true, true)
-        } else if let Some(r) = vm
-            .mmaps
-            .iter()
-            .find(|r| page >= r.base && page < r.base + r.pages * PAGE_SIZE)
-        {
+        } else if let Some(r) = vm.region_at(page) {
             region_base = r.base;
             let kind = if r.prot == 0 {
                 // PROT_NONE (например, guard-страница стека потока): касание —

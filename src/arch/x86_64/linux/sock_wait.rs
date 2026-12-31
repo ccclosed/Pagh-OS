@@ -26,8 +26,8 @@ pub fn wait_verdict(endpoint_referenced: bool, peer_writers: usize) -> WaitVerdi
 }
 
 // ─── Ожидание: сон вместо busy-spin и SO_RCVTIMEO ───────────────────────────
-// берёт глобальный compat-лок) и `sleep_ticks(1)` (`hlt` до ближайшего тика).
-// Блокирующий ввод-вывод обязан спать вторым способом: тик LAPIC — 1 мс
+// `sleep_ticks(1)` пропускает поток до ближайшего тика LAPIC (1 мс),
+// позволяя производителю продолжить работу на том же CPU.
 
 /// Что делать блокирующему ЧТЕНИЮ, у которого очередь ответила `WouldBlock`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

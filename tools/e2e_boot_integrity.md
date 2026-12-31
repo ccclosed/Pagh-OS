@@ -50,7 +50,12 @@ Driver half:
 1. **Patch (staged copy only).** After staging, `patch_boot_tag()` replaces the
    placeholder inside `iso_root/pagh.elf` with a per-run tag
    `PAGH-BOOTID-<12 hex of the built ELF's sha256><4 digits of pid>`. The build
-   artifact is never touched.
+   artifact is never touched. For `rustc --kernel`, the driver verifies the
+   bootstrap tag before restarting QEMU. It keeps the bootstrap SHA-256 and tag
+   in `metrics`, saves the first serial log as `build.log`, and derives a new
+   tag from the extracted ELF with `(pid + 1) % 10000` as the suffix. Even a
+   byte-identical rebuild must supply a fresh boot record. `summary.boot` and
+   `summary.boot_patch` describe the guest-built image on success.
    *Length-preserving:* image size is asserted unchanged, and every differing byte
    must fall inside the 28-byte marker window (the shared `PAGH-BOOTID-` prefix is
    unchanged, so 15–16 bytes differ in practice).

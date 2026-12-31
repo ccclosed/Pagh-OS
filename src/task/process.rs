@@ -252,7 +252,7 @@ pub fn spawn_faulting_test_user_process() -> Result<u64, &'static str> {
 /// Режимы отказа [`run_linux_binary`] (R7.3, R7.4, R7.5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunError {
-    /// Список аргументов превысил гейт run-запроса (>256 аргументов или >4096
+    /// Превышен лимит аргументов run-запроса либо общий бюджет execve.
     ArgsTooLarge,
     /// Запрошенный путь не существует или не читается с ext2 (R7.4).
     NotFound,
@@ -674,7 +674,7 @@ pub fn exec_target_node(path: &str) -> Option<Arc<dyn crate::vfs::VfsNode>> {
 
 /// Подготовить и установить свежее ELF-адресное пространство для текущего pid.
 pub fn exec_linux_image(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> Result<ExecImage, RunError> {
-    if !arg_gate(argv) || !arg_gate(envp) {
+    if !super::stack::exec_gate(path, argv, envp) {
         return Err(RunError::ArgsTooLarge);
     }
     // Разрешить путь так, как его видит Linux-userspace.

@@ -71,9 +71,10 @@ pub fn ring3_page_fault_kills_task_not_kernel() {
         vmm::virt_to_phys(stack_base).is_none(),
         "ring3-fault: faulting task was killed and reaped (kernel stack unmapped)"
     );
-    assert_eq_kernel!(
-        scheduler::ready_count(),
-        ready_before,
+    // Между тиками фоновые потоки могут заснуть или стать готовыми.
+    // Ищем именно снятый pid, в том числе среди отложенных фреймов.
+    assert_kernel!(
+        !scheduler::queued(pid),
         "ring3-fault: killed task left the scheduler ready queue"
     );
     assert_kernel!(

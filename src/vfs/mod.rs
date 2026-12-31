@@ -213,6 +213,10 @@ pub trait VfsNode: Send + Sync {
     fn create_dir(&self, _name: &str) -> VfsResult<Arc<dyn VfsNode>> {
         Err(VfsError::NotSupported)
     }
+    /// Смена имени дочерней записи без смены родителя и замены существующей цели.
+    fn rename_new(&self, _old: &str, _new: &str) -> VfsResult<()> {
+        Err(VfsError::NotSupported)
+    }
     /// Создаёт пустой дочерний файл `name` и возвращает его узел.
     fn create_file(&self, _name: &str) -> VfsResult<Arc<dyn VfsNode>> {
         Err(VfsError::NotSupported)
@@ -578,6 +582,9 @@ impl VfsNode for MountNode {
     }
     fn create_dir(&self, name: &str) -> VfsResult<Arc<dyn VfsNode>> {
         self.inner.create_dir(name)
+    }
+    fn rename_new(&self, old: &str, new: &str) -> VfsResult<()> {
+        self.inner.rename_new(old, new)
     }
     fn create_file(&self, name: &str) -> VfsResult<Arc<dyn VfsNode>> {
         self.inner.create_file(name)

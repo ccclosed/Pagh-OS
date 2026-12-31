@@ -1,12 +1,16 @@
-# `tests/` — on-target syscall-фикстуры (C)
+# `tests/` — гостевые syscall-фикстуры и проверки E2E-драйвера
 
-In-guest фикстуры проверки syscall-совместимости, не автоматизированные хост-тесты.
-Собираются вручную musl-кросс-компилятором, копируются в ext2-образ, запускаются под pagh.
+Фикстуры C собираются вручную musl-кросс-компилятором, копируются в ext2-образ,
+запускаются под pagh. Тесты Python запускаются на хосте без QEMU:
+`python3 -m unittest discover -s tests`.
 
 ## Файлы
 
 | Файл | Что проверяет |
 |---|---|
+| `test_rustc_harness.py` | Маркеры гостевой компиляции в serial, различение загрузок по BOOTID |
+| `test_ppkg_harness.py` | Завершение команды `ppkg` по новому приглашению shell |
+| `test_usb_storage_image.py` | Структура FAT32-образа для USB-теста |
 | `fixtures/pipe_poll.c` | `pipe` + `poll`: POLLIN до закрытия писателя, POLLHUP после, read-roundtrip. Различные exit-коды 10–15 = конкретные отказы |
 | `fixtures/clone-thread.c` | `clone(CLONE_VM\|CLONE_FS\|CLONE_FILES\|CLONE_SIGHAND\|CLONE_THREAD\|CLONE_SYSVSEM\|CLONE_CHILD_SETTID\|CLONE_CHILD_CLEARTID)` — тред + `futex` WAIT на child TID |
 

@@ -185,6 +185,22 @@ pub fn build_initial_stack(
     })
 }
 
+/// Бюджет execve общий для пути, argv и envp, включая терминаторы.
+/// Длинные списки --extern у cargo и объектных файлов у ld превышают 4 КиБ.
+pub const EXEC_BYTES: usize = 128 * 1024;
+pub const EXEC_ENTRIES: usize = 1024;
+
+pub fn exec_gate(path: &str, argv: &[&[u8]], envp: &[&[u8]]) -> bool {
+    argv.len() <= EXEC_ENTRIES
+        && envp.len() <= EXEC_ENTRIES
+        && core::iter::once(path.as_bytes())
+            .chain(argv.iter().chain(envp).copied())
+            .try_fold(EXEC_BYTES, |left, s| {
+                left.checked_sub(s.len())?.checked_sub(1)
+            })
+            .is_some()
+}
+
 /// Гейт аргументов run-запроса (R7.5).
 pub fn arg_gate(argv: &[&[u8]]) -> bool {
     if argv.len() > 256 {

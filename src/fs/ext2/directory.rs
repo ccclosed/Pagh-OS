@@ -114,6 +114,32 @@ impl Ext2Fs {
         Ok(())
     }
 
+    /// Меняем только имя записи. Родитель остаётся тем же, поэтому у каталога
+    /// сохраняются `..` и счётчики ссылок. Возвращаем ISDIR для уведомлений.
+    pub(super) fn rename_new(&self, parent: u32, old: &str, new: &str) -> Result<bool, FsError> {
+        self.check_new_entry(parent, new)?;
+        let mut tx = Tx::new(self);
+        let dir_inode = tx.read_inode(parent)?;
+        if !dir_inode.is_dir() || matches!(old, "" | "." | "..") {
+            return Err(FsError::NotFound);
+        }
+        for lbn in 0..self.dir_blocks(&dir_inode)? {
+            let Some(blk) = inode::block_for_offset(self, &dir_inode, lbn * BS as u64)? else {
+                continue;
+            };
+            let Some((ino, _)) = dir::find(tx.block(blk as u64)?, old)? else {
+                continue;
+            };
+            let is_dir = tx.read_inode(ino)?.is_dir();
+            dir::remove_from_block(tx.block(blk as u64)?, old)?;
+            // Повторная проверка отсутствия цели под тем же tx_lock.
+            Self::insert_dirent(&mut tx, parent, new, ino)?;
+            tx.commit()?;
+            return Ok(is_dir);
+        }
+        Err(FsError::NotFound)
+    }
+
     /// Создаёт обычный файл или каталог `name` в `parent_ino`. Возвращает номер
     pub fn create(&self, parent_ino: u32, name: &str, is_dir: bool) -> Result<u32, FsError> {
         self.check_new_entry(parent_ino, name)?;

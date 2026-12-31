@@ -36,6 +36,9 @@ pub struct StreamCmsg {
 
 struct PipeState {
     bytes: VecDeque<u8>,
+    /// Только AF_UNIX SOCK_SEQPACKET. Длины непустых записей; их сумма
+    /// равна bytes.len(), число записей ограничено PIPE_CAPACITY.
+    records: Option<VecDeque<usize>>,
     readers: usize,
     writers: usize,
     /// Читающая половина этой стороны закрыта `shutdown(SHUT_RD)`: `read`
@@ -58,6 +61,7 @@ impl PipeState {
     fn new() -> Self {
         Self {
             bytes: VecDeque::new(),
+            records: None,
             readers: 1,
             writers: 1,
             read_shut: false,
@@ -68,6 +72,25 @@ impl PipeState {
             rcv_timeout_ms: 0,
             snd_timeout_ms: 0,
         }
+    }
+    fn next_len(&self) -> usize {
+        self.records
+            .as_ref()
+            .and_then(|q| q.front().copied())
+            .unwrap_or(self.bytes.len())
+    }
+
+    // Короткое чтение пакета отбрасывает только его непрочитанный хвост.
+    fn consume(&mut self, dst: &mut [u8]) {
+        let consumed = self
+            .records
+            .as_mut()
+            .and_then(|q| q.pop_front())
+            .unwrap_or(dst.len());
+        for (b, src) in dst.iter_mut().zip(self.bytes.drain(..consumed)) {
+            *b = src;
+        }
+        self.read_total += consumed as u64;
     }
 }
 
@@ -83,6 +106,7 @@ pub enum PipeReadResult {
 }
 pub enum PipeWriteResult {
     Data(usize),
+    TooLarge,
     WouldBlock,
     Broken,
 }
@@ -116,12 +140,15 @@ impl PipeEndpoint {
     pub fn nonblocking(&self) -> bool {
         self.nonblocking
     }
+    pub fn is_seqpacket(&self) -> bool {
+        self.state.lock().records.is_some()
+    }
     /// MSG_PEEK для локального TCP: оставляет счётчик чтения и очередь целыми.
     pub fn peek(&self, dst: &mut [u8]) -> PipeReadResult {
         let s = self.state.lock();
         if !s.bytes.is_empty() {
-            let n = dst.len().min(s.bytes.len());
-            for (slot, b) in dst.iter_mut().zip(&s.bytes) {
+            let n = dst.len().min(s.next_len());
+            for (slot, b) in dst[..n].iter_mut().zip(&s.bytes) {
                 *slot = *b;
             }
             PipeReadResult::Data(n)
@@ -134,11 +161,8 @@ impl PipeEndpoint {
     pub fn read(&self, dst: &mut [u8]) -> PipeReadResult {
         let mut s = self.state.lock();
         if !s.bytes.is_empty() {
-            let n = core::cmp::min(dst.len(), s.bytes.len());
-            for b in dst.iter_mut().take(n) {
-                *b = s.bytes.pop_front().unwrap();
-            }
-            s.read_total += n as u64;
+            let n = dst.len().min(s.next_len());
+            s.consume(&mut dst[..n]);
             // `read(2)`/`readv(2)` не принимают ancillary data: Linux при
             // Забираем записи из-под лока и отпускаем после него: Drop объекта
             // может отпускать Arc-сокеты и брать лок их очереди.
@@ -172,10 +196,19 @@ impl PipeEndpoint {
             return PipeWriteResult::Data(0);
         }
         let room = PIPE_CAPACITY.saturating_sub(s.bytes.len());
+        if s.records.is_some() && src.len() > PIPE_CAPACITY {
+            return PipeWriteResult::TooLarge;
+        }
         if room == 0 {
             return PipeWriteResult::WouldBlock;
         }
         let n = core::cmp::min(room, src.len());
+        if let Some(records) = &mut s.records {
+            if n < src.len() {
+                return PipeWriteResult::WouldBlock;
+            }
+            records.push_back(n);
+        }
         let pos = s.written_total;
         s.bytes.extend(src[..n].iter().copied());
         s.written_total += n as u64;
@@ -211,7 +244,7 @@ impl PipeEndpoint {
                 break;
             }
         }
-        let avail = s.bytes.len() as u64;
+        let avail = s.next_len() as u64;
         let mut take = core::cmp::min(dst.len() as u64, avail);
         let mut objects: Vec<PassedFd> = Vec::new();
         if let Some(front) = s.cmsgs.front() {
@@ -224,28 +257,13 @@ impl PipeEndpoint {
             }
         }
         let n = take as usize;
-        for b in dst.iter_mut().take(n) {
-            *b = s.bytes.pop_front().unwrap();
-        }
-        s.read_total += n as u64;
+        s.consume(&mut dst[..n]);
         drop(s);
         drop(skipped);
         ScmReadResult::Data(ScmRead { n, objects })
     }
     pub fn write(&self, src: &[u8]) -> PipeWriteResult {
-        let mut s = self.state.lock();
-        if !sock_shutdown::write_alive(s.readers, s.read_shut, s.write_shut) {
-            return PipeWriteResult::Broken;
-        }
-        let room = PIPE_CAPACITY.saturating_sub(s.bytes.len());
-        if room == 0 {
-            return PipeWriteResult::WouldBlock;
-        }
-        let n = core::cmp::min(room, src.len());
-        s.bytes.extend(src[..n].iter().copied());
-        // Обычная запись двигает абсолютную позицию потока ровно так же, как
-        s.written_total += n as u64;
-        PipeWriteResult::Data(n)
+        self.write_scm(src, &mut None)
     }
     pub fn read_ready(&self) -> bool {
         let s = self.state.lock();
@@ -836,10 +854,16 @@ impl FdTable {
         }
     }
 
-    /// `socketpair(AF_UNIX, SOCK_STREAM)`: две перекрёстно связанные ядерные
-    pub fn socketpair(&mut self, nonblocking: bool) -> Result<(u32, u32), Errno> {
-        let q_ab = Arc::new(Spinlock::new(PipeState::new()));
-        let q_ba = Arc::new(Spinlock::new(PipeState::new()));
+    /// Две перекрёстные очереди с одинаковой семантикой в обоих направлениях.
+    pub fn socketpair(&mut self, nonblocking: bool, packet: bool) -> Result<(u32, u32), Errno> {
+        let queue = || {
+            Arc::new(Spinlock::new(PipeState {
+                records: packet.then(VecDeque::new),
+                ..PipeState::new()
+            }))
+        };
+        let q_ab = queue();
+        let q_ba = queue();
         let a = OpenObject::Socket {
             rx: Arc::new(PipeEndpoint {
                 state: Arc::clone(&q_ba),

@@ -115,15 +115,20 @@ impl BlockDevice for VirtioBlkDevice {
     /// Read `buf.len() / 512` sectors starting at sector `block` into `buf`.
     fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()> {
         self.validate(block, buf.len())?;
-        // Serve fully-cached requests from RAM.
-        if cache_fetch(self.name, block, buf) {
+        // Серии ext2 до 128 КиБ при загрузке больших .so вытесняли весь
+        // кэш метаданных каждые 2 МиБ и выделяли Box на каждый сектор.
+        // Запись сквозная: длинное чтение можно отправить прямо устройству.
+        let cacheable = buf.len() <= 4096;
+        if cacheable && cache_fetch(self.name, block, buf) {
             return Ok(buf.len());
         }
         {
             let mut dev = self.inner.lock();
             dev.read_blocks(block as usize, buf).map_err(|_| ())?;
         }
-        cache_store(self.name, block, buf);
+        if cacheable {
+            cache_store(self.name, block, buf);
+        }
         Ok(buf.len())
     }
 

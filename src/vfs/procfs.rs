@@ -924,7 +924,7 @@ impl MapsSnap {
             interp_segments: cs.interp_segments.clone(),
             initial_brk: guard.initial_brk,
             current_brk: guard.current_brk,
-            mmaps: guard.mmaps.clone(),
+            mmaps: guard.mmaps.iter().cloned().collect(),
         }
     }
 }

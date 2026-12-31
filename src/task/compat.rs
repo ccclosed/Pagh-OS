@@ -185,14 +185,8 @@ pub fn install_compat(pid: u64, state: CompatState) {
 
 /// Удалить и вернуть [`CompatState`] процесса `pid`, если он есть. Вызывается
 pub fn current_addr_in_writable_mmap(addr: u64) -> bool {
-    with_current_compat(|cs| {
-        cs.vm
-            .lock()
-            .mmaps
-            .iter()
-            .any(|m| addr >= m.base && addr < m.base + m.pages * 4096 && m.writable)
-    })
-    .unwrap_or(false)
+    with_current_compat(|cs| cs.vm.lock().region_at(addr).is_some_and(|m| m.writable))
+        .unwrap_or(false)
 }
 
 pub fn compat_is_raw(pid: u64) -> bool {

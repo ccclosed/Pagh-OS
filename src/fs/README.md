@@ -21,10 +21,10 @@ write-ahead-log журналом для crash-consistency. Чистая логи
 | `ext2/mod.rs` | Состояние `Ext2Fs`, доступ к блокам, метаданные inode, преобразование ошибок `fs_to_vfs` |
 | `ext2/volume.rs` | Геометрия, форматирование, распознавание, монтирование и восстановление WAL |
 | `ext2/transaction.rs` | `Tx`: рабочий набор блоков, аллокаторы, косвенная адресация, запись данных перед коммитом метаданных |
-| `ext2/directory.rs` | Обход и изменение каталогов, симлинки и хардлинки. Формат одной записи остаётся в `dir.rs` |
+| `ext2/directory.rs` | Обход и изменение каталогов, симлинки и хардлинки. `rename_new` меняет имя файла или каталога на свободное в пределах одного родителя за одну WAL-транзакцию, сохраняя inode, `..` и счётчики ссылок. Формат одной записи остаётся в `dir.rs` |
 | `ext2/file.rs` | Чтение, запись и усечение файлов |
 | `ext2/nodes.rs` | Адаптеры `Ext2Dir`, `Ext2File`, `Ext2Symlink`, `Ext2Opaque` и их общие методы `inode_metadata!` |
-| `ext2/shared.rs` | Кэш `MAP_SHARED` обычных файлов (до 4096 страниц). Ключ включает inode, его поколение и номер страницы. У кэша и PTE отдельные ссылки на кадр; при повторном использовании номера inode новый файл получает свои страницы. `read` и `write` учитывают кэш, `flush_pages` записывает его содержимое на диск. |
+| `ext2/shared.rs` | Кэш `MAP_SHARED` обычных файлов (до 4096 страниц). Ключ включает inode, его поколение и номер страницы. У кэша и PTE отдельные ссылки на кадр; при повторном использовании номера inode новый файл получает свои страницы. `read` и `write` учитывают кэш, `flush_pages` записывает до 64 соседних страниц за транзакцию. |
 | `ext2/structs.rs` | On-disk `#[repr(C)]`-структуры с compile-time фиксацией размеров (`Ext2SuperBlock` 0x88 B, `Ext2GroupDesc` 32 B, `Ext2Inode` 128 B, `JournalSuper` 56 B и др.), магии (`S_IFREG/S_IFDIR/S_IFLNK`), unaligned read/write, CRC32 |
 | `ext2/alloc.rs` | Битмап-примитивы: `alloc_bit`, `set/clear/test_bit`, `count_set_bits`; `alloc_block`/`free_block`/`alloc_inode`/`free_inode` с синком счётчиков sb/GD |
 | `ext2/dir.rs` | Движок каталогов: `iter_entries` (строгая валидация тайлинга `rec_len`), `find`, `init_dot_entries`, `insert_into_block` (расщепление slack донора), `remove_from_block` (слияние `rec_len` с предыдущей), `DirEntry`, `min_rec_len` |

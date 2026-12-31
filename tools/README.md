@@ -12,9 +12,10 @@
 | `build-ppkg.py` | Собирает static musl ELF через rust-lld, проверяет x86-64 и отсутствие `PT_INTERP`; `--test-repo` пишет отдельный `ppkg-test` |
 | `test_ppkg_userspace.py` | Separate-process update/list/show/install и негативные проверки подписанного mini-repo; `--production-binary` доказывает отказ обычного бинарника от тестового ключа |
 | `../tests/test_ppkg_harness.py` | Регрессионные serial-транскрипты ожидания команды `ppkg-userspace`: только новое приглашение после Enter завершает команду, начальное приглашение и эхо ввода игнорируются; входит в host-гейт |
+| `../tests/test_rustc_harness.py` | Host-гейт: проверка уникального вывода hello, порядка этапов сборки и разных BOOTID при повторной загрузке одинакового ELF |
 | `toolchain.sh` | Guard для `build.sh`/`run.sh`: отказывается собирать ненайтовым (stable/дистрибутивным) `cargo` — тот падает с `-Zjson-target-spec` и не называет настоящую причину. `tools/build.py` его не требует |
 | `check_agents_md.py` | Гейт утверждений `AGENTS.md` против дерева (шесть гейтов, канонические entry points, версия/теги, release-notes) в обе стороны; `--probe` ломает каждый класс утверждений в scratch-копии и требует находку на каждую поломку; `--quiet` — только вердикт |
-| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `ppkg-userspace`, `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `coreutils`, `opencode`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
+| `e2e.py` | Кроссплатформенный (Linux/CI, без pwsh) in-guest E2E-драйвер: режимы `ppkg-userspace`, `selftest`, `local-mirror`, `live-update`, `bigindex`, `shell`, `pagh-sh`, `coreutils`, `opencode`, `rustc`, `tcp-shot`, `smoke`, `usb`, `usb-storage`, `rndis`, `scroll`, `desktop`, `termux`, `termwindow`, `groups`, `netperms`; общие флаги `--features`/`--debug`/`--cpu`/`--disk`/`--nvme`/`--timeout`/`--settle`/`--expect`/`--keep-artifacts` |
 | `check_safety.py` | CI-гейт unsafe-политики: сканирует `src/security/`, `src/arch/x86_64/linux/mod.rs`, `src/memory/vmm.rs`, `src/net/tls.rs`, `src/pkg/apt.rs` — каждый `unsafe {` обязан иметь `SAFETY:`-коммент в предыдущих 6 строках, иначе exit 1 |
 | `worktrees.py` | Гигиена worktree по правилу AGENTS.md «после мержа PR ветку удаляют»: таблица всех worktree (state `merged`/`unique`/`dirty`/`detached`, ahead/unique по `git cherry`, число грязных путей), `--prune` (dry-run без `--yes`; не трогает грязные/уникальные/detached и «активные» — тронутые меньше `--min-idle-minutes`, по умолчанию 30), `--self-test` собирает временный репозиторий и проверяет классификатор и правила prune на нём) |
 | `gen_ca_bundle.py` | Генератор trust-anchor бандла TLS-верификатора: скачивает curl/Mozilla CA extract, выбирает корни по subject CN (ISRG Root X1/X2, GTS R1/R4), пишет детерминированный `src/net/ca_bundle.rs` (DER-массивы + метки); сгенерированный файл коммитится, перегенерация — только осознанно |
@@ -205,6 +206,57 @@
   `OVMF_CODE.fd`, напр. `/usr/share/edk2/ovmf/`), `PAGH_DISK` (дефолт `disk.img`),
   `PAGH_QEMU_CPU` (дефолт `max` — **только для `build.py`**: три `e2e_*.ps1` жёстко передают
   `-cpu max`, а `run.sh` читает другое имя `PAGH_CPU`).
+
+## rustc
+
+```sh
+python3 tools/e2e.py rustc
+python3 tools/e2e.py rustc --kernel
+```
+
+Для Linux x86-64 с glibc нужны QEMU/KVM, OVMF, Limine, `debugfs`, `mformat`,
+`mcopy`, GCC с объектами запуска glibc, `ldd`, Bash, Python с `tomllib` и
+`tarfile` с фильтром `data`, запиненный nightly из `rust-toolchain.toml` с
+`rust-src`. Сначала соберите ядро на хосте, чтобы заполнить кэш Cargo.
+По умолчанию VM получает 4096 МиБ памяти, один CPU и временный диск 3 ГиБ.
+OVMF читает загрузочный ESP через virtio-SCSI; единственный диск virtio-blk
+содержит рабочую ext2.
+`--disk`, `--nvme` и `--reuse-scratch-disk` отвергаются. В VM сеть отключена.
+С `--keep-artifacts` отдельный диск с установленным Rust останется в
+`.cache/rustc-<маркер>.img`; путь записывается в отчёт как `guest disk`.
+
+Сначала Pagh форматирует ext2 с WAL. `rustc_e2e.py` переносит в него компилятор,
+Cargo, системные библиотеки, `rust-lld` и входные файлы. `rust_ld.c` — маленькая
+обёртка линкера для Linux-программ: добавляет путь поиска библиотек, `Scrt1.o`
+и интерпретатор для исполняемых файлов. Её собирает GCC на хосте. В госте Bash
+запускает `rustc -Vv`, `cargo -V`, компилирует `/mnt/hello.rs` и исполняет новый
+ELF. Для каждого прогона генерируется уникальная строка, которую должна вывести
+программа. Лог — `serial_rustc.log`, отчёт — `.cache/e2e_rustc_summary.json`.
+
+`--kernel` дополнительно переносит исходники ядра и стандартной библиотеки,
+конфигурацию target, шрифты, записи локального sparse-индекса crates.io и архивы
+из двух `Cargo.lock`. В образ не попадают `target/`, настройки пользователя или
+токены Cargo. Сборка идёт из `/mnt/pagh` с `--offline --locked -j1 --release`,
+`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0` и отдельными флагами
+линкера для Linux-зависимостей (`build.rs`, proc-macro). Флаги целевого ядра
+задаёт `.cargo/config.toml`. В госте `rust-lld` собирает `pagh.elf` из `libpagh.a`
+по `linker.ld`. Лимит времени гостевой сборки — 3600 с, настраивается `--timeout`.
+В JSON `guest cargo and link seconds` измеряет время от `RUSTPROBE cargo` до
+`RUSTPROBE PASS` после линковки. `guest script seconds` включает ещё запуск Bash,
+версии инструментов и сборку с исполнением hello. Оба замера используют монотонные
+часы хоста с опросом serial раз в 250 мс; подготовка образа и перезагрузка исключены.
+
+После успешной линковки драйвер останавливает QEMU, сохраняет `build.log` и
+извлечённый `pagh.elf` в `.cache/rustc-*/`, ставит BOOTID в отдельную копию ELF,
+заново загружает VM и требует `selftest` с нулём ошибок. Конечный serial относится
+к этой загрузке. Подготовка ESP и перезапуск остаются операциями хоста.
+
+Контрольный прогон до смены версии с 2.25.0 на 2.26.0 на QEMU/KVM (1 vCPU, 4096 МиБ, без сети,
+`--kernel --key-delay 0.05 --keep-artifacts`): 214,59 с от старта Cargo
+до готового ELF, 276,2 с за весь E2E с подготовкой и повторной загрузкой.
+На собранном ядре — 149 процедур, 0 ошибок, 4 пропуска (сеть и NVMe).
+Это замер одного прогона. Гостевой Cargo показал 2 мин 49 с: его часы
+зависят от тиков LAPIC, а финальный вызов `rust-lld` идёт после Cargo.
 
 ## mkimage.py — загрузочный носитель для реального ПК
 

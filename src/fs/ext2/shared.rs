@@ -120,29 +120,41 @@ impl Ext2Fs {
             .range((ino, generation, 0)..=(ino, generation, u64::MAX))
             .map(|(key, _)| *key)
             .collect();
-        for key in keys {
+        // Как write_file, объединяем до 64 data-блоков в одну WAL-транзакцию.
+        // Иначе munmap выходного ELF линкера требует барьера на каждые 4 КиБ.
+        // Разреженные серии разделяем: у далёких страниц могут быть разные
+        // косвенные блоки, и метаданные всех страниц не поместятся в журнал.
+        for batch in keys
+            .chunk_by(|a, b| b.2 == a.2 + 1)
+            .flat_map(|run| run.chunks(64))
+        {
             let mut tx = Tx::new(self);
             let mut inode = tx.read_inode(ino)?;
-            let pos = key.2 * BS as u64;
-            if inode.i_generation != generation
-                || inode.i_links_count == 0
-                || pos >= inode.i_size as u64
-                || !inode.is_reg()
-            {
+            if inode.i_generation != generation || inode.i_links_count == 0 || !inode.is_reg() {
                 continue;
             }
-            let n = BS.min((inode.i_size as u64 - pos) as usize);
-            let mut bytes = [0; BS];
-            if !self.read_cached(ino, generation, pos, &mut bytes[..n]) {
-                continue;
+            let mut written = Vec::new();
+            for &key in batch {
+                let pos = key.2 * BS as u64;
+                if pos >= inode.i_size as u64 {
+                    continue;
+                }
+                let n = BS.min((inode.i_size as u64 - pos) as usize);
+                let mut bytes = [0; BS];
+                if !self.read_cached(ino, generation, pos, &mut bytes[..n]) {
+                    continue;
+                }
+                let blk = tx.map_or_alloc(&mut inode, key.2)?;
+                tx.data_block(blk as u64, true)?.copy_from_slice(&bytes);
+                written.push(key);
             }
-            let blk = tx.map_or_alloc(&mut inode, key.2)?;
-            tx.data_block(blk as u64, true)?.copy_from_slice(&bytes);
             tx.write_inode(ino, &inode)?;
             tx.commit()?;
             let mut cache = self.shared.lock();
-            if cache.get(&key).is_some_and(|p| pmm::cow_refs(p.0) == 1) {
-                cache.remove(&key);
+            for key in written {
+                if cache.get(&key).is_some_and(|p| pmm::cow_refs(p.0) == 1) {
+                    cache.remove(&key);
+                }
             }
         }
         self.dev.flush().map_err(|_| FsError::IoError)

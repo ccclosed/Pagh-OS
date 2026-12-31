@@ -55,14 +55,14 @@ LAPIC + I/O APIC, ACPI, вход в syscall и слой совместимост
 | `io.rs` | Чистое планирование `read`/`lseek`/`close_range` |
 | `io_sys.rs` | Эффектные обработчики файлового I/O (FdTable, консоль, VFS/ext2) |
 | `io_sys/` | `ioctl.rs` — устройства и tty, `mount.rs` — USB и statfs, `poll.rs` — poll/select, `vectored.rs` — общий обход iovec с повторной проверкой каждой записи. Диспетчер вызывает их через `io_sys` |
-| `mem.rs` | Чистое планирование `brk`/`mmap`/`munmap`, `prot_to_flags` |
-| `mem_sys.rs` | Эффектные memory-syscall'ы: `handle_user_page_fault` (demand paging для anon mmap/brk), VmRegionSet + VMM/PMM |
+| `mem.rs` | Чистое планирование `brk`/`mmap`/`munmap`, `prot_to_flags`. В `VmRegionSet` непересекающиеся регионы упорядочены по базе (`VecDeque`): first-fit за один проход, поиск страницы и границ пересечения двоичный. `edit_regions` разрезает лишь границы `munmap`/`mprotect`/`MAP_FIXED`, сохраняет смещения в файлах и объединяет соседние приватные анонимные участки с одинаковой защитой (P13). |
+| `mem_sys.rs` | Эффектные memory-syscall'ы: `handle_user_page_fault` (demand paging для anon mmap/brk), VmRegionSet + VMM/PMM. Файловый `MAP_PRIVATE` читает до 128 КиБ за вызов VFS вне `COMPAT_STATES`, копирует по кадрам с учётом коротких чтений и нулевого хвоста за EOF. |
 | `misc.rs` | `getpid`/`uname`/`arch_prctl`/`set_tid_address`/`clock_gettime`/`getrandom`/`exit`/`exit_group`, а также `get[res]{u,g}id`/`set[res]{u,g}id` и `getgroups`/`setgroups` (nr 115/116; читают и меняют `CompatState::creds`, `setgroups` — только `euid == 0`) |
 | `stat.rs` | Кодирование `struct stat` (`LinuxStat`) для `stat`/`fstat`/`newfstatat` |
 | `dirent.rs` | Чистая упаковка `linux_dirent64` для `getdents64` |
 | `epoll_sys.rs` | `clock_getres`, `eventfd2`, `epoll_create1/ctl/wait` |
 | `process_sys.rs` | Процессные syscall'ы: `execve`, `clone`, `fork` (nr 57, тот же COW-путь без аргументов), семейство futex |
-| `unix_sock.rs` | AF_UNIX stream-сокеты: socket/connect/accept/bind/listen/socketpair; реестр слушателей по пути, байтовые очереди; `endpoint_wait_verdict` — пробуждение блокирующего ЧТЕНИЯ (`EBADF`/EOF), `endpoint_write_verdict` — блокирующей ЗАПИСИ (закрытый пишущий fd → `EBADF`); `sys_shutdown` (nr 48) — полузакрытие направления |
+| `unix_sock.rs` | AF_UNIX stream-сокеты: socket/connect/accept/bind/listen/socketpair; `socketpair` также поддерживает ограниченный `SOCK_SEQPACKET` для Rust fork/exec (см. `task/README.md`). Реестр слушателей по пути, байтовые очереди; `endpoint_wait_verdict` — пробуждение блокирующего ЧТЕНИЯ (`EBADF`/EOF), `endpoint_write_verdict` — блокирующей ЗАПИСИ (закрытый пишущий fd → `EBADF`); `sys_shutdown` (nr 48) — полузакрытие направления |
 | `inet_sock.rs` | AF_INET TCP/UDP поверх собственного стека (`net::`) — curl, glibc resolver/DNS; `tcp_apply_shutdown` — `shutdown(SHUT_WR)` шлёт FIN, оставляя сокет принимающим; `bind`/`listen` с порт-гейтом (`< 1024` — только root, `EACCES`) и raw-гейтом `SOCK_RAW` (`EPERM`); резервирование порта в таблице стека (`EADDRINUSE`) |
 | `sock_shutdown.rs` | Чистая политика `shutdown(2)` (nr 48): порядок отказов (`EBADF` → `ENOTSOCK` → `EINVAL` → `ENOTCONN`) и что значит каждый флаг направления для read/write/poll (хост-тестируемая, свойство `p60`) |
 | `rtc.rs` | Чтение CMOS RTC (порты 0x70/0x71) |

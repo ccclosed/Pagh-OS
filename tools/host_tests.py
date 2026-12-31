@@ -34,7 +34,8 @@ def test_shared_crates_and_userspace(host):
 
 
 def main():
-    subprocess.run([sys.executable, str(ROOT / 'tests/test_ppkg_harness.py')], check=True)
+    for test in ('test_ppkg_harness.py', 'test_rustc_harness.py'):
+        subprocess.run([sys.executable, str(ROOT / 'tests' / test)], check=True)
     host = host_triple()
     subprocess.run(['cargo', 'test', '--locked', '--target', host],
                    cwd=ROOT / 'host-tests', check=True)

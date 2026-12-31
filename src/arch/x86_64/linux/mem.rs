@@ -62,9 +62,8 @@ pub fn anonymous_discard_covers(vm: &VmRegionSet, start: u64, end: u64) -> bool 
         let next = if vm.brk_lazy_from <= cursor && cursor < heap_end {
             heap_end
         } else if let Some(r) = vm
-            .mmaps
-            .iter()
-            .find(|r| r.anon && r.backing.is_none() && region_contains_page(r, cursor))
+            .region_at(cursor)
+            .filter(|r| r.anon && r.backing.is_none())
         {
             match r
                 .pages
@@ -224,30 +223,33 @@ pub fn plan_brk(initial: u64, current: u64, requested: u64) -> BrkOutcome {
     }
 }
 
-/// Спланировать размещение нефиксированного `mmap` из `pages` страниц: первый
-pub fn plan_mmap_base(regions: &[MmapRegion], floor: u64, pages: u64, ceiling: u64) -> Option<u64> {
+/// Первая подходящая дыра. Регионы VmRegionSet упорядочены по базе, поэтому
+/// каждый обходим один раз, даже если rustc разместил тысячи соседних mmap.
+pub fn plan_mmap_base<'a>(
+    regions: impl IntoIterator<Item = &'a MmapRegion>,
+    floor: u64,
+    pages: u64,
+    ceiling: u64,
+) -> Option<u64> {
     let span = pages.checked_mul(PAGE_SIZE)?;
     let mut candidate = page_up(floor);
-    loop {
-        let end = candidate.checked_add(span)?;
-        if end > ceiling {
-            return None;
+    for r in regions {
+        if candidate.checked_add(span)? <= r.base {
+            break;
         }
-        match regions.iter().find(|r| {
-            let rend = r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
-            r.base < end && candidate < rend
-        }) {
-            None => return Some(candidate),
-            Some(r) => {
-                let rend = r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
-                candidate = page_up(rend);
-            }
-        }
+        let end = r.base.checked_add(r.pages.checked_mul(PAGE_SIZE)?)?;
+        candidate = candidate.max(page_up(end));
     }
+    (candidate.checked_add(span)? <= ceiling).then_some(candidate)
 }
 
 /// Выровнен ли `[start, start + pages*4096)` по страницам, лежит ли ниже
-pub fn range_is_free(regions: &[MmapRegion], start: u64, pages: u64, ceiling: u64) -> bool {
+pub fn range_is_free<'a>(
+    regions: impl IntoIterator<Item = &'a MmapRegion>,
+    start: u64,
+    pages: u64,
+    ceiling: u64,
+) -> bool {
     if start & (PAGE_SIZE - 1) != 0 {
         return false;
     }
@@ -260,7 +262,7 @@ pub fn range_is_free(regions: &[MmapRegion], start: u64, pages: u64, ceiling: u6
     if end > ceiling {
         return false;
     }
-    regions.iter().all(|r| {
+    regions.into_iter().all(|r| {
         let rend = r.base.saturating_add(r.pages.saturating_mul(PAGE_SIZE));
         !(r.base < end && start < rend)
     })
@@ -287,7 +289,11 @@ pub fn plan_mmap(len: u64, prot: u32, flags: u32, fd: i64, hint_base: u64) -> Mm
 
 /// Спланировать `munmap` `[base, base + len)` относительно набора ранее
 ///   * арифметика числа страниц/диапазона переполняется, или
-pub fn plan_munmap(base: u64, len: u64, regions: &[MmapRegion]) -> MunmapPlan {
+pub fn plan_munmap<'a>(
+    base: u64,
+    len: u64,
+    regions: impl IntoIterator<Item = &'a MmapRegion> + Clone,
+) -> MunmapPlan {
     if base & (PAGE_SIZE - 1) != 0 || len == 0 {
         return MunmapPlan::Reject(Errno::EINVAL);
     }
@@ -295,18 +301,21 @@ pub fn plan_munmap(base: u64, len: u64, regions: &[MmapRegion]) -> MunmapPlan {
         Some(p) => p,
         None => return MunmapPlan::Reject(Errno::EINVAL),
     };
-    // Каждая страница в [base, base + pages*4096) должна быть покрыта каким-то
-    for i in 0..pages {
-        let page = match i
-            .checked_mul(PAGE_SIZE)
-            .and_then(|off| base.checked_add(off))
-        {
-            Some(p) => p,
-            None => return MunmapPlan::Reject(Errno::EINVAL),
-        };
-        if !regions.iter().any(|r| region_contains_page(r, page)) {
+    // Для произвольного (в том числе неотсортированного) списка пропускаем
+    // сразу весь найденный регион. В syscall передаётся только срез пересечений.
+    let Some(end) = base.checked_add(pages * PAGE_SIZE) else {
+        return MunmapPlan::Reject(Errno::EINVAL);
+    };
+    let mut page = base;
+    while page < end {
+        let Some(r) = regions
+            .clone()
+            .into_iter()
+            .find(|r| region_contains_page(r, page))
+        else {
             return MunmapPlan::Reject(Errno::EINVAL);
-        }
+        };
+        page = r.base + r.pages * PAGE_SIZE;
     }
     MunmapPlan::Unmap { base, pages }
 }
@@ -333,8 +342,11 @@ pub struct VmRegionSet {
     pub initial_brk: u64,
     /// Текущий program break (верх региона кучи).
     pub current_brk: u64,
-    /// Анонимные `mmap`-регионы, отображённые сейчас для процесса.
-    pub mmaps: alloc::vec::Vec<MmapRegion>,
+    /// Непересекающиеся регионы по возрастанию базы. Добавлять через insert_region;
+    /// разрезание при mprotect и munmap сохраняет порядок.
+    /// VecDeque сдвигает меньший край: временные стеки в начале адресного
+    /// пространства не заставляют копировать все последующие тысячи регионов.
+    pub mmaps: alloc::collections::VecDeque<MmapRegion>,
     /// Bump-подсказка для базы следующего анонимного `mmap` в пользовательском
     pub mmap_next_hint: u64,
     /// Фиксированная нижняя отметка для размещения нефиксированного `mmap`:
@@ -344,13 +356,107 @@ pub struct VmRegionSet {
 }
 
 impl VmRegionSet {
+    /// Соседние private anonymous области одинаковой защиты эквивалентны
+    /// для refault и COW. У файлов, shared и устройств границы сохраняем.
+    fn merge_at(&mut self, right: usize) -> bool {
+        if right == 0 || right >= self.mmaps.len() {
+            return false;
+        }
+        let a = &self.mmaps[right - 1];
+        let b = &self.mmaps[right];
+        if a.anon
+            && b.anon
+            && a.backing.is_none()
+            && b.backing.is_none()
+            && (a.prot, a.writable, a.nx) == (b.prot, b.writable, b.nx)
+            && a.base + a.pages * PAGE_SIZE == b.base
+        {
+            let pages = b.pages;
+            self.mmaps[right - 1].pages += pages;
+            self.mmaps.remove(right);
+            return true;
+        }
+        false
+    }
+
+    pub fn insert_region(&mut self, region: MmapRegion) {
+        let pos = self.mmaps.partition_point(|r| r.base < region.base);
+        self.mmaps.insert(pos, region);
+        self.merge_at(pos + 1);
+        self.merge_at(pos);
+    }
+
+    /// Только пересечения с [start, end), включая частично покрытые края.
+    pub fn overlaps(&self, start: u64, end: u64) -> impl Iterator<Item = &MmapRegion> + Clone {
+        let first = self
+            .mmaps
+            .partition_point(|r| r.base + r.pages * PAGE_SIZE <= start);
+        let last = if end > start {
+            self.mmaps.partition_point(|r| r.base < end)
+        } else {
+            first
+        };
+        self.mmaps.range(first..last)
+    }
+
+    pub fn region_at(&self, page: u64) -> Option<&MmapRegion> {
+        let n = self.mmaps.partition_point(|r| r.base <= page);
+        self.mmaps
+            .get(n.checked_sub(1)?)
+            .filter(|r| region_contains_page(r, page))
+    }
+
+    /// Разрезаем только один регион на границе операции, сохраняя сдвиг файла.
+    /// Возвращаем индекс первого региона справа от границы или на ней.
+    fn split_at(&mut self, addr: u64) -> usize {
+        let pos = self.mmaps.partition_point(|r| r.base < addr);
+        if let Some(left) = pos.checked_sub(1).and_then(|i| self.mmaps.get_mut(i)) {
+            if region_contains_page(left, addr) {
+                let mut right = left.clone();
+                let shift = addr - left.base;
+                left.pages = shift / PAGE_SIZE;
+                right.base = addr;
+                right.pages -= left.pages;
+                if let Some(b) = &mut right.backing {
+                    b.file_offset = b.file_offset.saturating_add(shift);
+                }
+                self.mmaps.insert(pos, right);
+            }
+        }
+        pos
+    }
+
+    /// Входы выровнены и проверены syscall-слоем. Не клонируем всю карту
+    /// вместе со строками путей на каждый MAP_FIXED, munmap или mprotect.
+    pub fn edit_regions(&mut self, start: u64, end: u64, protection: Option<u32>) {
+        if start >= end {
+            return;
+        }
+        let first = self.split_at(start);
+        let last = self.split_at(end);
+        if let Some(prot) = protection {
+            let (writable, nx) = prot_to_flags(prot);
+            for r in self.mmaps.range_mut(first..last) {
+                r.prot = prot;
+                r.writable = writable;
+                r.nx = nx;
+            }
+            // Справа налево: после удаления индексы слева не меняются.
+            for right in (first..=last).rev() {
+                self.merge_at(right);
+            }
+        } else {
+            self.mmaps.drain(first..last);
+        }
+    }
+
     /// Создать пустой набор регионов для процесса, чей начальный (и текущий)
     pub fn new(initial_brk: u64, mmap_hint_base: u64) -> Self {
         Self {
             private_barrier: false,
             initial_brk,
             current_brk: initial_brk,
-            mmaps: alloc::vec::Vec::new(),
+            mmaps: alloc::collections::VecDeque::new(),
             mmap_next_hint: mmap_hint_base,
             mmap_floor: mmap_hint_base,
             brk_lazy_from: initial_brk & !(PAGE_SIZE - 1),
