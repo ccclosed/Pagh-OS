@@ -870,6 +870,125 @@ pub fn ext2_sparse_indirect_truncate() {
     }
 }
 
+pub fn ext2_sequential_read_limits() {
+    use crate::drivers::{partition::PartitionSlice, BlockDevice};
+
+    struct LargeReads(Arc<MockBlockDevice>);
+    impl BlockDevice for LargeReads {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn read_block(&self, block: u64, buf: &mut [u8]) -> Result<usize, ()> {
+            self.0.read_block(block, buf)
+        }
+        fn write_block(&self, block: u64, buf: &[u8]) -> Result<usize, ()> {
+            self.0.write_block(block, buf)
+        }
+        fn sector_count(&self) -> u64 {
+            self.0.sector_count()
+        }
+        fn sequential_read_len(&self, buf: &[u8]) -> usize {
+            buf.len().min(256 * BS)
+        }
+    }
+
+    let dev = MockBlockDevice::with_fs_blocks(1024);
+    let Some(()) = check_ok(Ext2Fs::format(dev.clone()), "format read test") else {
+        return;
+    };
+    let Some(fs) = check_ok(Ext2Fs::mount_fs(dev.clone()), "mount read test") else {
+        return;
+    };
+    let Ok(node) = fs.root_node().create_file("runs") else {
+        assert_kernel!(false, "create file for sequential reads");
+        return;
+    };
+    // Start at the single-indirect leaf. Another file occupies a block between
+    // two consecutive logical blocks of `runs`; a later logical block is a hole.
+    let start = 12 * BS;
+    let mut expected = vec![0x42; 258 * BS];
+    let other = fs.root_node().create_file("other");
+    assert_kernel!(
+        node.write(start as u64, &expected) == Ok(expected.len())
+            && other.is_ok_and(|file| file.write(0, &[0x99; BS]) == Ok(BS))
+            && node.write((start + expected.len()) as u64, &[0x53; BS]) == Ok(BS)
+            && node.write((start + expected.len() + 2 * BS) as u64, &[0x64; 17]) == Ok(17),
+        "prepare contiguous run, disk discontinuity, hole and partial EOF"
+    );
+    expected.extend_from_slice(&[0x53; BS]);
+    expected.extend_from_slice(&[0; BS]);
+    expected.extend_from_slice(&[0x64; 17]);
+    let mut buf = vec![0x77; expected.len() + 37];
+    dev.take_largest_read();
+    assert_eq_kernel!(
+        node.read(start as u64, &mut buf),
+        Ok(expected.len()),
+        "read to EOF"
+    );
+    assert_eq_kernel!(dev.take_largest_read(), 32 * BS, "default read limit");
+
+    let part = Arc::new(PartitionSlice::new(
+        "read-test".into(),
+        Arc::new(LargeReads(dev.clone())),
+        0,
+        dev.sector_count(),
+        "linux".into(),
+    ));
+    let Some(fs) = check_ok(Ext2Fs::mount_fs(part), "mount device allowing 1 MiB reads") else {
+        return;
+    };
+    let Ok(node) = fs.root_node().lookup("runs") else {
+        assert_kernel!(false, "open file for sequential reads");
+        return;
+    };
+    buf.fill(0x77);
+    dev.take_largest_read();
+    assert_eq_kernel!(
+        node.read(start as u64, &mut buf),
+        Ok(expected.len()),
+        "large reads to EOF"
+    );
+    assert_eq_kernel!(
+        dev.take_largest_read(),
+        256 * BS,
+        "partition forwards 1 MiB read limit"
+    );
+    assert_kernel!(
+        buf[..expected.len()] == expected[..] && buf[expected.len()..] == [0x77; 37],
+        "large reads preserve contents and leave bytes past EOF untouched"
+    );
+
+    let shared = 130 * BS;
+    let Ok(page) = node.pin_file_page(((start + shared) / BS) as u64) else {
+        assert_kernel!(false, "pin shared page inside long run");
+        return;
+    };
+    // SAFETY: the page is pinned and belongs to this private mock filesystem.
+    unsafe { (crate::memory::vmm::phys_to_virt(page.0) as *mut u8).write(0x88) };
+    expected[shared] = 0x88;
+    let end = expected.len() - 5;
+    buf.fill(0x77);
+    dev.take_largest_read();
+    assert_eq_kernel!(
+        node.read((start + 3) as u64, &mut buf[3..end]),
+        Ok(end - 3),
+        "unaligned read inside request"
+    );
+    assert_eq_kernel!(
+        dev.take_largest_read(),
+        129 * BS,
+        "disk run stops before cached page"
+    );
+    assert_kernel!(
+        buf[3..end] == expected[3..end],
+        "read uses the current shared page"
+    );
+    assert_kernel!(
+        buf[..3] == [0x77; 3] && buf[end..].iter().all(|&b| b == 0x77),
+        "read stays inside the requested slice"
+    );
+}
+
 /// Замена содержимого короткой строкой должна убрать старый хвост файла.
 pub fn ext2_replace_contents_truncates() {
     let mnt = match crate::vfs::lookup_path("/mnt") {
