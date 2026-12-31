@@ -104,6 +104,9 @@ mod vfs {
     }
 }
 
+#[path = "../../src/fs/readonly.rs"]
+mod readonly;
+
 #[path = "../../src/fs/exfat/mod.rs"]
 mod exfat;
 

@@ -282,6 +282,9 @@ pub mod pat;
 #[path = "../../src/memory/pte_walk.rs"]
 pub mod pte_walk;
 
+#[path = "../../src/memory/frame_bitmap.rs"]
+pub mod frame_bitmap;
+
 // `dirent` is the pure `getdents64` record packer (Feature: linux-binary-compat).
 // `core` + `alloc` only and self-contained, so the standalone `#[path]` include
 // resolves with no extra wiring (P32).
@@ -455,6 +458,9 @@ pub mod mount_choice;
 // `nvme_io`, no numeric `pNN` name to avoid racing the other issue streams).
 #[path = "../../src/drivers/nvme_prp.rs"]
 pub mod nvme_prp;
+
+#[path = "../../src/drivers/pci/bar.rs"]
+pub mod pci_bar;
 
 // Console scrollback: the ring of rows the framebuffer console has scrolled off,
 // plus the view-offset rules that map a screen row back to a history row. Pure
@@ -667,6 +673,8 @@ pub mod task_stat;
 // They are `#[cfg(test)]` so they compile only under `cargo test`.
 #[cfg(test)]
 mod properties {
+    mod frame_bitmap;
+    mod packages_doc;
     // Shared deterministic test RNG (XorShift-based, rand_core-compatible)
     // extracted from P46; every later TLS property seeds its key generation
     // from this one implementation.
@@ -992,6 +1000,7 @@ mod properties {
     // MMIO/PMM code and cannot run on the host; this is the half that decides
     // which physical pages a command names.
     mod nvme_io;
+    mod pci_bar;
 
     // Fork-COW frame ownership (round-2 audit F-r2-arch-1/2): the release rule
     // and `CowRefs` accounting over a model PMM + address spaces. Pins that a

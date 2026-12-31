@@ -15,7 +15,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pagh_ui::damage::Damage;
-use pagh_ui::protocol::FrameFormat as UiFrameFormat;
 use pagh_ui::shm as ui_shm;
 
 use crate::protocol::{
@@ -454,14 +453,14 @@ impl SurfaceClient {
 
     fn offer_shm(&mut self, width: u32, height: u32) -> io::Result<Option<(ShmFrame, u32)>> {
         let name = format!("pagh-terminal-{}-{}", std::process::id(), self.window_id);
-        let surface =
-            match ui_shm::ShmSurface::create(&name, width, height, UiFrameFormat::Xrgb8888) {
-                Ok(surface) => surface,
-                Err(_) => {
-                    self.shm_capable = false;
-                    return Ok(None);
-                }
-            };
+        let surface = match ui_shm::ShmSurface::create(&name, width, height, FrameFormat::Xrgb8888)
+        {
+            Ok(surface) => surface,
+            Err(_) => {
+                self.shm_capable = false;
+                return Ok(None);
+            }
+        };
         let mapping = match surface.map() {
             Ok(mapping) => mapping,
             Err(_) => {

@@ -347,7 +347,7 @@ IntelliMouse-соглашению (`lines = -delta`). Без инверсии «
   ABI `vtfb` (round trip 24 байт, размер `read`-файла, точный план «заголовок +
   пиксели»). Номер — P67: P66 на `dev` занят очередью `inputd`
   (`drivers::input_ring`), свойство сессии переехало на следующий свободный.
-* **In-QEMU** (`src/test.rs`, модуль `terminal_session_tests`):
+* **In-QEMU** (`src/test/terminal_session_tests.rs`):
   - `offscreen console + per-task routing` — писатель сессии рисует в свои кадры,
     `fb_print!` маршрутизируется по задаче, boot-сетка не меняется, кадры
     возвращаются в PMM;
@@ -387,7 +387,7 @@ IntelliMouse-соглашению (`lines = -delta`). Без инверсии «
   внутристрочная протяжка не меняется, идемпотентность, пустая сетка). Оба
   модуля `core`-only и подключены в host-tests через `#[path]`, то есть
   тестируется ровно тот исходник, который компилирует ядро.
-* **In-QEMU выделение** (`src/test.rs`, модуль `selection_wash_tests`):
+* **In-QEMU выделение** (`src/test/selection_wash_tests.rs`):
   `console::selection is a background wash, area covers all rows` — на живой
   сетке цветная клетка сохраняет `fg` (модель и пиксель), фон подмешивает
   акцент, две разные ANSI-заливки остаются различимыми, прежний плоский

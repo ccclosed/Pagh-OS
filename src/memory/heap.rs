@@ -1,15 +1,12 @@
 // memory/heap.rs — куча ядра / глобальный аллокатор.
-// ПОЧЕМУ НЕ linked_list_allocator: это чистый first-fit список свободных
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use good_memory_allocator::SpinLockedAllocator;
 
-/// Обёртка над galloc, безопасная к прерываниям.
-/// таймер мог вытеснить поток ПОСРЕДИ АЛЛОКАЦИИ, пока тот держал лок кучи.
-/// `Spinlock` ядра (VFS, ext2, консоль, ...), крутился бы на локе кучи с
-/// выключенными прерываниями, а вытесненный владелец никогда бы не
+/// Внутренний лок galloc не маскирует IF. Если таймер вытеснит его владельца,
+/// следующая задача может навсегда застрять на том же локе с выключенным IF.
 struct IrqSafeAllocator {
     inner: SpinLockedAllocator,
 }
@@ -17,37 +14,19 @@ struct IrqSafeAllocator {
 impl IrqSafeAllocator {
     #[inline]
     fn guarded<R>(&self, f: impl FnOnce(&SpinLockedAllocator) -> R) -> R {
-        let were_enabled = crate::arch::cpu::interrupts_enabled();
-        crate::arch::cpu::disable_interrupts();
-        let r = f(&self.inner);
-        if were_enabled {
-            crate::arch::cpu::enable_interrupts();
-        }
-        r
+        crate::arch::cpu::without_interrupts(|| f(&self.inner))
     }
 }
 
-/// Живые байты, выданные успешными аллокациями (размер запроса прибавляется на
+/// Сумма размеров живых запросов без накладных расходов аллокатора.
 static HEAP_USED: AtomicUsize = AtomicUsize::new(0);
 
 /// Вычесть `bytes` из [`HEAP_USED`] без underflow (случайный/двойной free не
 /// должен завернуть счётчик в астрономическое «used»).
 fn heap_used_sub(bytes: usize) {
-    let mut cur = HEAP_USED.load(Ordering::Relaxed);
-    loop {
-        if cur == 0 {
-            return;
-        }
-        match HEAP_USED.compare_exchange_weak(
-            cur,
-            cur.saturating_sub(bytes),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return,
-            Err(now) => cur = now,
-        }
-    }
+    HEAP_USED.update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        used.saturating_sub(bytes)
+    });
 }
 
 // SAFETY: делегирует `SpinLockedAllocator` (корректный `GlobalAlloc`); обёртка
@@ -75,7 +54,7 @@ unsafe impl GlobalAlloc for IrqSafeAllocator {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = self.guarded(|a| a.realloc(ptr, layout, new_size));
         if !new_ptr.is_null() {
-            // При ошибке galloc оставляет исходную аллокацию живой, поэтому
+            // При ошибке galloc оставляет исходную аллокацию живой.
             heap_used_sub(layout.size());
             HEAP_USED.fetch_add(new_size, Ordering::Relaxed);
         }
@@ -99,7 +78,7 @@ pub fn init() {
     let initial_pages = cap_to_available(initial_pages);
     let heap_size = initial_pages * crate::memory::layout::PAGE_SIZE;
 
-    // Отобразить начальные страницы кучи: один физический кадр на страницу,
+    // Отобразить начальные страницы кучи: один физический кадр на страницу.
     let mut addr = heap_base;
     for _ in 0..initial_pages {
         let frame = crate::memory::pmm::alloc_frame()
@@ -113,8 +92,8 @@ pub fn init() {
 
     // Отдать только что отображённый регион аллокатору.
     // SAFETY: регион `[heap_base, heap_base + heap_size)` только что отображён
-    // выше как present + writable и принадлежит исключительно куче. Он валиден
-    // на всё время `'static` (куча ядра никогда не сносится). `init` обязан
+    // выше как present + writable и принадлежит исключительно куче. Загрузка
+    // вызывает init один раз, отображение сохраняется на всё время работы ядра.
     unsafe {
         ALLOCATOR.inner.init(heap_base as usize, heap_size as usize);
     }
@@ -129,7 +108,7 @@ pub fn init() {
 }
 
 /// Урезать `requested` страниц кучи до того, что PMM может отдать при загрузке.
-/// `HEAP_MIN_RESERVE_FRAMES`) всему, что PMM должен обслужить после загрузки.
+/// Оставить четверть свободных кадров (минимум 8 МиБ) для PMM.
 fn cap_to_available(requested: u64) -> u64 {
     let free = crate::memory::pmm::free_frames() as u64;
     let reserve = (free / 4).max(HEAP_MIN_RESERVE_FRAMES);
@@ -148,7 +127,7 @@ fn cap_to_available(requested: u64) -> u64 {
     capped
 }
 
-/// Кадры, недоступные куче на машинах с дефицитом RAM (8 МиБ): собственные
+/// Кадры, недоступные куче на машинах с дефицитом RAM (8 МиБ).
 const HEAP_MIN_RESERVE_FRAMES: u64 = 8 * 1024 * 1024 / crate::memory::layout::PAGE_SIZE;
 
 /// Сообщить учёт кучи ядра как `(size, used, free)` в байтах.

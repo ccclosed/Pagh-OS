@@ -55,7 +55,9 @@ PDP/1 `launch` (type 13) extension. `rust-apps/pagh-terminal` is that second cli
 VT100/ANSI emulator with its own renderer, a PDP/1 client and an `ShmSurface` path
 (memfd handed over with `SCM_RIGHTS`, damage rectangles on the socket), and it is also the
 consumer of the kernel terminal session (`/dev/vtfb1` + `/dev/vtinput1`, see
-`docs/terminal-session.md`). All three are dependency-free crates with their own
+`docs/terminal-session.md`). Files and the compositor share the PNG decoder in
+[`pagh-png`](../crates/pagh-png/README.md). The terminal imports PDP/1 headers,
+input types and pixel conversions from `pagh-ui`. The apps use local crates and have their own
 `[workspace]` and `.cargo/config.toml` (the root config targets bare metal),
 so they build for the host or for static musl:
 

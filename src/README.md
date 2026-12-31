@@ -165,6 +165,8 @@ Sinks: serial всегда, framebuffer условно. Гейты fb-зерка
 `CompatState`; scratch-страница на `0x0000_4000_0000_0000` для user-указателей.
 
 ### `test.rs` — in-QEMU kernel self-test suite (список рутин — `all_tests()`)
+- Реестр, счётчики и общие макросы находятся в `test.rs`, реализации — в
+  [`test/`](test/README.md). Порядок `all_tests()` определяет порядок запуска.
 - `assert_kernel!`/`assert_eq_kernel!` печатают `FAIL: file:line: msg` и продолжают (не аборт).
 - `all_tests() -> Vec<(&'static str, fn())>`; `run_all()` — вызывается вручную командой
   `selftest` в shell, не на буте. Все рутины неразрушающие (восстанавливают PMM, кучу, IF, VFS).

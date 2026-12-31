@@ -1,4 +1,50 @@
-//! Серии смежных блоков ext2 в пределах одного листа карты inode. Ноль означает дыру.
+//! Пути в карте блоков inode и серии смежных блоков в пределах одного листа.
+
+/// `root` — индекс в `i_block`, затем до трёх индексов в блоках указателей.
+/// Прямой блок не требует переходов. Даже при truncate путь помещается на стеке.
+pub(super) struct BlockPath {
+    pub root: usize,
+    slots: [usize; 3],
+    depth: usize,
+}
+
+impl BlockPath {
+    pub fn slots(&self) -> &[usize] {
+        &self.slots[..self.depth]
+    }
+}
+
+/// Один расчёт для чтения, выделения и освобождения блоков. Внутри каждого
+/// поддерева номер блока задаёт цифры по основанию BS / sizeof(u32).
+pub(super) fn block_path<const BS: usize>(mut index: u64) -> Option<BlockPath> {
+    let mut slots = [0; 3];
+    if index < 12 {
+        return Some(BlockPath {
+            root: index as usize,
+            slots,
+            depth: 0,
+        });
+    }
+    index -= 12;
+    let fanout = (BS / 4) as u64;
+    let mut span = 1u64;
+    for depth in 1..=3 {
+        span = span.checked_mul(fanout)?;
+        if index < span {
+            for slot in slots[..depth].iter_mut().rev() {
+                *slot = (index % fanout) as usize;
+                index /= fanout;
+            }
+            return Some(BlockPath {
+                root: 11 + depth,
+                slots,
+                depth,
+            });
+        }
+        index -= span;
+    }
+    None
+}
 
 /// Не заглядывать за границу запроса, листа, дыры или разрыва на диске.
 fn prefix(limit: usize, mut at: impl FnMut(usize) -> u32) -> Option<(u32, usize)> {
@@ -19,54 +65,87 @@ fn prefix(limit: usize, mut at: impl FnMut(usize) -> u32) -> Option<(u32, usize)
 /// `load` читает блок указателей целиком. Все уровни делят один буфер на стеке.
 pub fn lookup<const BS: usize, E>(
     roots: &[u32; 15],
-    mut index: u64,
+    index: u64,
     limit: usize,
     mut load: impl FnMut(u32, &mut [u8; BS]) -> Result<(), E>,
 ) -> Result<Option<(u32, usize)>, E> {
     if limit == 0 {
         return Ok(None);
     }
-    if index < 12 {
-        let start = index as usize;
+    let Some(path) = block_path::<BS>(index) else {
+        return Ok(None);
+    };
+    let Some((&leaf, parents)) = path.slots().split_last() else {
+        let start = path.root;
         return Ok(prefix(limit.min(12 - start), |i| roots[start + i]));
-    }
-    index -= 12;
-    let fanout = (BS / 4) as u64;
-    let mut stride = 1;
+    };
     let mut buf = [0; BS];
     let word = |buf: &[u8; BS], i: usize| {
         let off = i * 4;
         u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
     };
-    for &root in &roots[12..] {
-        let span = stride * fanout;
-        if index < span {
-            let mut block = root;
-            while block != 0 {
-                load(block, &mut buf)?;
-                let slot = (index / stride) as usize;
-                if stride == 1 {
-                    return Ok(prefix(limit.min(fanout as usize - slot), |i| {
-                        word(&buf, slot + i)
-                    }));
-                }
-                block = word(&buf, slot);
-                index %= stride;
-                stride /= fanout;
-            }
+    let mut block = roots[path.root];
+    if block == 0 {
+        return Ok(None);
+    }
+    load(block, &mut buf)?;
+    for &slot in parents {
+        block = word(&buf, slot);
+        if block == 0 {
             return Ok(None);
         }
-        index -= span;
-        stride = span;
+        load(block, &mut buf)?;
     }
-    Ok(None)
+    Ok(prefix(limit.min(BS / 4 - leaf), |i| word(&buf, leaf + i)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::lookup;
+    use super::{block_path, lookup};
+    use proptest::prelude::*;
 
     const BS: usize = 16;
+
+    #[test]
+    fn paths_cross_each_indirect_boundary() {
+        for (index, root, slots) in [
+            (11, 11, &[][..]),
+            (12, 12, &[0]),
+            (15, 12, &[3]),
+            (16, 13, &[0, 0]),
+            (31, 13, &[3, 3]),
+            (32, 14, &[0, 0, 0]),
+            (95, 14, &[3, 3, 3]),
+        ] {
+            let path = block_path::<BS>(index).unwrap();
+            assert_eq!((path.root, path.slots()), (root, slots));
+        }
+        assert!(block_path::<BS>(96).is_none());
+        assert!(block_path::<4096>(u64::MAX).is_none());
+    }
+
+    proptest! {
+        #[test]
+        fn paths_round_trip_in_4k_blocks(index in prop_oneof![
+            0u64..12, 12u64..1036, 1036u64..1_049_612, 1_049_612u64..1_074_791_436, any::<u64>()
+        ]) {
+            if let Some(path) = block_path::<4096>(index) {
+                let (start, depth) = match path.root {
+                    0..=11 => (path.root as u64, 0),
+                    12 => (12, 1),
+                    13 => (1036, 2),
+                    14 => (1_049_612, 3),
+                    _ => unreachable!(),
+                };
+                prop_assert_eq!(path.slots().len(), depth);
+                prop_assert!(path.slots().iter().all(|&s| s < 1024));
+                let offset = path.slots().iter().fold(0u64, |n, &s| n * 1024 + s as u64);
+                prop_assert_eq!(start + offset, index);
+            } else {
+                prop_assert!(index >= 1_074_791_436);
+            }
+        }
+    }
 
     #[test]
     fn direct_runs_stop_at_a_hole_gap_or_request_limit() {

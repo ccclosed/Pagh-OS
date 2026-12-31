@@ -20,7 +20,8 @@ fmap. Реестр схем полноценно работает через г�
 | `pin.rs` | `core`-only план страниц/head/tail и политика прав листа (S4) |
 | `window.rs` | first-fit аллокатор VA IPC-окна сервера (S4) |
 | `capture.rs` | ядерный `capture_user`/`CapturedRange`: populate, пиннинг, bounce, release (S4) |
-| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE, `SYS_SCHEME_CREATE`, `SYS_CALL`, namespace и fmap (S5a–S5d) |
+| `scheme.rs` | объект `Scheme`, реестр, очереди SQE/CQE, `SYS_SCHEME_CREATE`, `SYS_CALL`, fmap и реэкспорт функций пространства имён (S5a–S5d) |
+| `scheme/namespace.rs` | проверка имён, привязки `name → SchemeId` и маршрутизация `NAME:NUMBER` в `SYS_OPENAT` перед обращением к VFS |
 
 `abi.rs` — `core`-only модуль без аллокаций и без разыменования пользовательских
 указателей. Он общий с крейтом `host-tests` (подключается через `#[path]`), поэтому

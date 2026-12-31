@@ -289,7 +289,8 @@ impl TcpSock {
         dst.len().min(self.rx.len())
     }
 
-    /// Drain received bytes into `dst`. Returns bytes copied. Flags a
+    /// Прочитать до `dst.len()` байт и запланировать обновление окна, если
+    /// с последнего объявления освободилось хотя бы четверть буфера.
     pub fn recv_slice(&mut self, dst: &mut [u8]) -> usize {
         let n = core::cmp::min(dst.len(), self.rx.len());
         for slot in dst.iter_mut().take(n) {
@@ -315,6 +316,14 @@ impl TcpSock {
             return;
         }
         self.close_requested = true;
+    }
+
+    /// Принять непрерывный префикс в пределах окна. Одинаково для байтов
+    /// с провода и для сегмента из очереди, у которого закрылась дыра.
+    fn append_received(&mut self, data: &[u8]) {
+        let n = (self.rx_cap - self.rx.len()).min(data.len());
+        self.rx.extend(data[..n].iter().copied());
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(n as u32);
     }
 
     /// Outstanding unacked DATA bytes (excludes a possibly-unacked FIN).
@@ -957,17 +966,21 @@ fn established_input(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, body: &[u8
             | Some(State::FinWait2)
             | Some(State::CloseWait)
     );
-    if alive {
-        if let After::SendAck = after {
-            let ack_no = st.tcp.get(h).unwrap().rcv_nxt;
-            let opts = ack_options_with_sack(st.tcp.get(h).unwrap());
-            let seq = st.tcp.get(h).unwrap().snd_nxt;
-            emit(st, h, seq, ack_no, wire::TCP_ACK, &opts, &[]);
-        }
+    if alive && matches!(after, After::SendAck) {
+        acknowledge_stream(st, h);
     }
 }
 
-/// Process a received ACK: slide the send window, learn the peer window,
+/// Подтвердить текущую границу потока с актуальными блоками SACK.
+/// Вызывающий определяет момент отправки относительно обработки FIN и OOO.
+fn acknowledge_stream(st: &mut Stack, h: usize) {
+    let s = st.tcp.get(h).unwrap();
+    let (seq, ack) = (s.snd_nxt, s.rcv_nxt);
+    let opts = ack_options_with_sack(s);
+    emit(st, h, seq, ack, wire::TCP_ACK, &opts, &[]);
+}
+
+/// Обновить окно отправки и состояние контроля перегрузки по ACK от пира.
 fn process_ack(st: &mut Stack, h: usize, hdr: &wire::TcpHeader, now: u64) {
     let s = st.tcp.get_mut(h).unwrap();
 
@@ -1096,32 +1109,19 @@ fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> 
     let rcv = s.rcv_nxt;
 
     if seq == rcv {
-        // In order: append what fits; anything beyond the buffer is left for
-        let space = s.rx_cap - s.rx.len();
-        let n = core::cmp::min(space, body.len());
-        for &b in body.iter().take(n) {
-            s.rx.push_back(b);
-        }
-        s.rcv_nxt = rcv.wrapping_add(n as u32);
+        s.append_received(body);
         if fin {
             s.peer_fin_seq = Some(seq.wrapping_add(body.len() as u32));
             s.peer_fin_seen = true;
         }
         s.unacked_segs = s.unacked_segs.wrapping_add(1);
-        if s.unacked_segs >= ACK_EVERY_N {
-            s.unacked_segs = 0;
-            s.last_ack_tick = crate::task::scheduler::ticks();
-            let ack_no = s.rcv_nxt;
-            let opts = ack_options_with_sack(s);
-            let snd = s.snd_nxt;
-            drop(s);
-            emit(st, h, snd, ack_no, wire::TCP_ACK, &opts, &[]);
-            After::Nothing
-        } else {
-            After::SendAck
+        if s.unacked_segs < ACK_EVERY_N {
+            return After::SendAck;
         }
+        s.unacked_segs = 0;
+        s.last_ack_tick = crate::task::scheduler::ticks();
     } else if seq_lt(rcv, seq) {
-        // Future segment: store out-of-order if it plausibly fits the flow.
+        // Буферизовать будущий сегмент, если он попадает в окно.
         let off = seq.wrapping_sub(rcv) as usize;
         let buffered =
             s.rx_cap.saturating_sub(s.rx.len()) + s.ooo.iter().map(|(_, d)| d.len()).sum::<usize>();
@@ -1129,32 +1129,20 @@ fn accept_stream(st: &mut Stack, h: usize, seq: u32, body: &[u8], fin: bool) -> 
         {
             s.ooo.push((seq, body.to_vec()));
         }
-        // Duplicate-ACK nudges the peer to fill the gap; SACK blocks tell it
-        let ack_no = s.rcv_nxt;
-        let opts = ack_options_with_sack(s);
-        let snd = s.snd_nxt;
-        drop(s);
-        emit(st, h, snd, ack_no, wire::TCP_ACK, &opts, &[]);
-        After::Nothing
     } else {
-        // Segment starts before rcv_nxt. If it EXTENDS past rcv_nxt this is a
+        // При частичном перекрытии принять только новый хвост.
         let rel = rcv.wrapping_sub(seq) as usize;
         if rel < body.len() {
-            let fin2 = fin; // FIN position is recomputed from the trimmed seq
-            drop(s);
-            return accept_stream(st, h, rcv, &body[rel..], fin2);
+            return accept_stream(st, h, rcv, &body[rel..], fin);
         }
-        // Pure duplicate: re-ACK the current position.
-        let ack_no = s.rcv_nxt;
-        let opts = ack_options_with_sack(s);
-        let snd = s.snd_nxt;
-        drop(s);
-        emit(st, h, snd, ack_no, wire::TCP_ACK, &opts, &[]);
-        After::Nothing
     }
+    // Дубликат, пропуск или очередной ACK_EVERY_N требуют немедленного ACK.
+    acknowledge_stream(st, h);
+    After::Nothing
 }
 
-/// Consume the peer FIN once every preceding byte is delivered, promoting any
+/// Продвинуть границу приёма по отложенным сегментам и учесть FIN только
+/// после всех предшествующих ему байтов.
 fn consume_fin_and_ooo(st: &mut Stack, h: usize) {
     loop {
         let mut progressed = false;
@@ -1182,12 +1170,7 @@ fn consume_fin_and_ooo(st: &mut Stack, h: usize) {
         let nxt = s.rcv_nxt;
         if let Some(pos) = s.ooo.iter().position(|(sq, _)| *sq == nxt) {
             let (_, data) = s.ooo.swap_remove(pos);
-            let space = s.rx_cap - s.rx.len();
-            let n = core::cmp::min(space, data.len());
-            for &b in data.iter().take(n) {
-                s.rx.push_back(b);
-            }
-            s.rcv_nxt = nxt.wrapping_add(n as u32);
+            s.append_received(&data);
             progressed = true;
         }
 
@@ -1466,7 +1449,6 @@ fn timer_step(st: &mut Stack, h: usize, now: u64) {
                 }
                 let seq = s.snd_una.wrapping_add(off as u32);
                 let ack_no = s.rcv_nxt;
-                drop(s);
                 emit(
                     st,
                     h,

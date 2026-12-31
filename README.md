@@ -85,6 +85,8 @@ git clone https://github.com/ccclosed/Pagh-OS && cd Pagh-OS
   `memory` (PMM/VMM/heap),
   `net`, `pkg` (apt), `shell`, `task`, `vfs`, `ipc`, `sync`, `security`, `debug`.
 - `host-tests/` — proptest-набор на хосте для чистой логики, общей с ядром через `#[path]`.
+- `crates/` — общие библиотеки userspace: HTTP/TLS, пакетный менеджер и
+  [декодер PNG](crates/pagh-png/README.md) для Files и композитора.
 - `tools/` — сборщик, in-guest E2E-харнесс (`e2e.py`), генераторы и проверки.
 - `rust-apps/` — userspace-приложения варианта B; `docs/` и `AGENTS.md` — документация.
 

@@ -228,7 +228,7 @@ fn adler32(data: &[u8]) -> u32 {
 ///
 /// `None` — поток повреждён или использует невыразимую форму; вызывающий
 /// (PNG-декодер) в этом случае просто не рисует иконку.
-pub(crate) fn inflate_zlib(zlib: &[u8]) -> Option<Vec<u8>> {
+pub fn inflate_zlib(zlib: &[u8]) -> Option<Vec<u8>> {
     if zlib.len() < 6 {
         return None;
     }

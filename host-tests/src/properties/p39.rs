@@ -24,11 +24,11 @@
 //     bytes through correctly. (xz round-trip over arbitrary docs is therefore
 //     covered by fixtures, not a proptest, because xz4rust is decode-only.)
 
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::apt_index::{parse_packages, PkgRecord};
 use crate::deb::{self, Compression};
+use super::packages_doc::packages_doc_strategy;
 use proptest::prelude::*;
 
 use super::p29_fixtures as fx;
@@ -94,56 +94,6 @@ fn records_eq(a: &PkgRecord, b: &PkgRecord) -> bool {
 
 fn record_lists_eq(a: &[PkgRecord], b: &[PkgRecord]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| records_eq(x, y))
-}
-
-/// Build a random but well-formed `Packages` document from `n` stanzas. Field
-/// presence and ordering vary so the parser's optional-field and
-/// continuation-line handling is exercised. (Copied from p33 — per-file copying
-/// matches the existing property-test style.)
-fn packages_doc_strategy() -> impl Strategy<Value = String> {
-    let name = "[a-z][a-z0-9.+-]{0,12}";
-    let ver = "[0-9]{1,2}\\.[0-9]{1,3}(-[0-9]{1,2})?";
-    let stanza = (
-        name,
-        ver,
-        prop::option::of("[a-z0-9 ,|()>=.:+-]{0,40}"), // Depends
-        prop::option::of("[a-z0-9 ,.+-]{0,30}"),        // Provides
-        prop::option::of(0u64..9_000_000),              // Size
-        any::<bool>(),                                   // include a continuation Description
-    )
-        .prop_map(|(pkg, version, deps, provides, size, desc)| {
-            let mut s = String::new();
-            s.push_str("Package: ");
-            s.push_str(&pkg);
-            s.push('\n');
-            s.push_str("Version: ");
-            s.push_str(&version);
-            s.push('\n');
-            s.push_str("Architecture: amd64\n");
-            s.push_str("Filename: pool/main/x/");
-            s.push_str(&pkg);
-            s.push_str(".deb\n");
-            if let Some(d) = deps {
-                s.push_str("Depends: ");
-                s.push_str(&d);
-                s.push('\n');
-            }
-            if let Some(p) = provides {
-                s.push_str("Provides: ");
-                s.push_str(&p);
-                s.push('\n');
-            }
-            if desc {
-                s.push_str("Description: short\n a continued description line\n another line\n");
-            }
-            if let Some(sz) = size {
-                s.push_str("Size: ");
-                s.push_str(&sz.to_string());
-                s.push('\n');
-            }
-            s
-        });
-    prop::collection::vec(stanza, 0..8).prop_map(|stanzas| stanzas.join("\n"))
 }
 
 /// xz EXAMPLE (fixtures): stream each authoritative `.xz` fixture through

@@ -153,7 +153,7 @@ VFS никогда не проверяет учётные данные. Пров
   ничего не зарезервировал), `SOCK_RAW` = `EPERM`. После `close(2)` на слушателе порт
   снова свободен (`afterclose=0`): без этого фикса закрытый listener навсегда оставлял
   `EADDRINUSE`. Требуется `gcc`/`qemu-img`/`debugfs`.
-* **In-QEMU `src/test.rs`** (`security_tests`, пять рутин): матрица прав, переходы setuid, правила chmod/chown плюс запись mode/owner в ext2, правило прав kill и круговой рейс get/set*id через сисколлы против синтетического `CompatState` (root сбрасывается в 1000/100, затем `setuid(0)`/`setgid(0)` дают `EPERM`). В сумме они не выделяют PMM-кадров, а ext2-тест использует heap-backed мок и удаляет свой файл.
+* **In-QEMU `src/test/security_tests.rs`** (пять проверок базовой модели прав): матрица прав, переходы setuid, правила chmod/chown плюс запись mode/owner в ext2, правило прав kill и круговой рейс get/set*id через сисколлы против синтетического `CompatState` (root сбрасывается в 1000/100, затем `setuid(0)`/`setgid(0)` дают `EPERM`). В сумме они не выделяют PMM-кадров, а ext2-тест использует heap-backed мок и удаляет свой файл.
 * `python3 tools/e2e.py selftest` печатает `SELFTEST SUMMARY: 80 routines, 0 failed checks, 0 skipped`.
 
 ## 6. Чек-лист ревью для новых сисколлов

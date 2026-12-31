@@ -1152,48 +1152,10 @@ impl VfsNode for ExfatNode {
         }
     }
 
-    fn is_read_only(&self) -> bool {
-        true
-    }
+    super::readonly::read_only_node!();
 
     fn fs_magic(&self) -> Option<i64> {
         Some(EXFAT_MAGIC)
-    }
-
-    fn set_mode(&self, _mode: u32) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn set_owner(&self, _uid: u32, _gid: u32) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn write(&self, _offset: u64, _buf: &[u8]) -> VfsResult<usize> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn truncate(&self, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn create_dir(&self, _name: &str) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn create_file(&self, _name: &str) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn remove(&self, _name: &str) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn create_symlink(&self, _name: &str, _target: &[u8]) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn link(&self, _name: &str, _target: &Arc<dyn VfsNode>) -> VfsResult<Arc<dyn VfsNode>> {
-        Err(VfsError::ReadOnly)
     }
 }
 

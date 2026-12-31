@@ -111,7 +111,7 @@ pub fn guest_path_keeps_root(abs: &str) -> bool {
 ### 1.4 Kernel-side читатели
 
 Оболочка (`cat`, `ls`) и selftest'ы идут через `vfs::lookup_path` напрямую
-(`src/shell/commands.rs:217`), то есть видят `/proc/...` независимо от `resolve_path`.
+(`src/shell/commands/files.rs`), то есть видят `/proc/...` независимо от `resolve_path`.
 Нюанс: kernel-side `cat` не умеет следовать симлинкам, поэтому `cat /proc/self/exe`
 напечатает пустоту (DEVIATION-6, необязательная правка — следование по `read_link()`).
 
@@ -1028,7 +1028,7 @@ python3 tools/check_safety.py
 python3 tools/host_tests.py          # + 6 новых property-наборов
 ```
 
-### 8.2 In-QEMU selftest (`src/test.rs`)
+### 8.2 In-QEMU selftest (`src/test/procfs_tests.rs`)
 Новые недеструктивные рутины (`all_tests()` в `src/test.rs`, никаких мутаций
 `COMPAT_STATES`/PMM/IF/VFS и никаких spawn'ов):
 
@@ -1062,7 +1062,7 @@ python3 tools/host_tests.py          # + 6 новых property-наборов
   строка mmap — `08:00 <ino> <offset> /mnt/lxselftest.data`, анонимная — `00:00 0`, у
   `[stack]` нет выдуманного file identity, каждая строка имеет Linux-форму;
 - срез 6 — рутина `procfs::per-thread task directories`: на синтетической группе
-  тредов в реестре (`src/test.rs::procfs_tests::task_tree`, тот же инструмент, что у
+  тредов в реестре (`src/test/procfs_tests.rs::task_tree`, тот же инструмент, что у
   fdinfo/limits) `/proc/<pid>/task` отдаёт ровно живые треды по возрастанию; каждый
   `task/<tid>` — тот же inode, что `/proc/<tid>`; `stat`/`status` каждого треда несут
   собственные `Pid`/`SigPnd`, а `Tgid`/`Threads` — значения группы; `cmdline`
@@ -1272,7 +1272,7 @@ Limit                     Soft Limit           Hard Limit           Units
   строк fdinfo, octal `flags`, round-trip pos/flags/mnt_id/ino, точный заголовок и
   ширина колонок limits, `unlimited` ⇔ `RLIM_INFINITY`, таблица 16 имён и
   непересечение inode'ов fd/fdinfo.
-- in-QEMU: `src/test.rs::procfs_tests::fdinfo_and_limits` — синтетический
+- in-QEMU: `src/test/procfs_tests.rs::fdinfo_and_limits` — синтетический
   `CompatState` с реальным `OpenObject::File` на `/proc/meminfo`: `pos=123`,
   `flags=O_RDONLY|O_CLOEXEC`, `mnt_id` строки `/proc`, `ino` узла; закрытый fd и
   мёртвый pid → `ENOENT`; limits с override `(123,456)` и `(7 MiB, unlimited)` плюс
@@ -1379,7 +1379,7 @@ pid-каталог (алиас), поэтому `stat`/`status`/`cmdline` (и `m
 ### 13.6 Тесты
 
 - host-tests: `properties/procfs_task.rs` (§7.2) — inode-идентичность `task`-каталога.
-- in-QEMU, штатный `selftest` (`src/test.rs::procfs_tests::task_tree`): синтетическая
+- in-QEMU, штатный `selftest` (`src/test/procfs_tests.rs::task_tree`): синтетическая
   группа лидер+2 треда в реестре (реестр — модель тредов); проверяются листинг,
   алиас-inode, per-thread `stat`/`status`/`SigPnd`, `cmdline`, `/proc/self/task`,
   non-leader `/proc/<tid>/task`, ENOENT-матрица; состояние реестра восстанавливается.
@@ -1470,7 +1470,7 @@ pid-каталог (алиас), поэтому `stat`/`status`/`cmdline` (и `m
 - host-property: `properties/procfs_maps.rs` — round-trip dev/ino/offset/path,
   `dev_bytes(0x0800) == (8, 0)`, анонимная строка ровно `… 00:00 0` без хвостового
   пробела.
-- in-QEMU: `src/test.rs::procfs_tests::maps_file_identity` — синтетический
+- in-QEMU: `src/test/procfs_tests.rs::maps_file_identity` — синтетический
   `CompatState` с `image_ino` и file-backed `mmap`: точные колонки образа/mmap,
   `[stack]` без выдуманной identity, Linux-форма каждой строки; состояние реестра
   восстанавливается.
@@ -1543,6 +1543,6 @@ Inter-|   Receive                                                |  Transmit
   инкремент счётчиков.
 - host-property `properties/procfs_maps.rs`: таблица путей стабильна, `dev` = `+24`,
   каталог `+23`, inode'ы уникальны.
-- in-QEMU `src/test.rs::procfs_tests::tree_and_contents`: `/proc/net` — каталог с одним
+- in-QEMU `src/test/procfs_tests.rs::tree_and_contents`: `/proc/net` — каталог с одним
   `dev`, шапки дословно, строка `eth0` = 16 полей, ровно одна строка; без канала —
   только шапки и `SKIP` (не `FAIL`). Маркер `NETDATA` несёт имя и строку для e2e.

@@ -19,6 +19,9 @@ E2E с реальным композитором: `pagh-desktop` из dev (PR #1
 * Рендерер 8×18 (Fira Code) + wide 16×18 (Noto CJK), box drawing/block
   elements, курсор, selection, scrollback/scrollbar, окно для скриншотов.
 * PNG-выгрузка (RGBA8) без зависимостей.
+* Модуль `protocol` реэкспортирует заголовок PDP/1, типы ввода, форматы
+  пикселей и преобразования из `pagh-ui`. У терминала сохранён свой `Message`:
+  набор вариантов и обработка старого `DAMAGE` отличаются от клиента Files.
 * Клиент PDP/1: AF_UNIX, hello/welcome/create/commit/input/configure/focus/
   ping/pong/close, XRGB8888/RGB565, кодирование клавиш и SGR-мыши.
 * `ShmSurface`: memfd/`SCM_RIGHTS` (`shm_offer`/`shm_ready`/`shm_release`),

@@ -8,6 +8,9 @@ description = "Userspace desktop compositor/server for Pagh-OS (PDP/1 protocol, 
 
 [workspace]
 
+[dependencies]
+pagh-png = { path = "../../crates/pagh-png" }
+
 # opt-level=3 для render-крейтов: P1 плана frame time. На "s"/"z" LLVM
 # отключает автовекторизацию и разворот циклов, а горячий путь композитора —
 # это попиксельные циклы blend/тени и построчный copy_row. Ядро (корневой

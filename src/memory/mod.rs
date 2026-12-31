@@ -1,4 +1,5 @@
 pub mod cow;
+mod frame_bitmap;
 pub mod heap;
 pub mod layout;
 pub mod pat;

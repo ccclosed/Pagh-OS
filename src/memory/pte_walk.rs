@@ -1,9 +1,8 @@
-//! Чистая часть обхода таблиц страниц: уровень листа, маска кадра и
+//! Чистая часть обхода таблиц страниц: уровень листа, маска кадра и права.
 
 /// Запись присутствует (x86_64 PTE/PDE/PDPTE/PML4E бит 0).
 pub const PRESENT: u64 = 1 << 0;
-/// Запись huge page: в PD означает 2 МиБ, в PDPT — 1 ГиБ; в PML4/PT бит
-/// зарезервирован и не должен приниматься за лист.
+/// В PD означает 2 МиБ, в PDPT — 1 ГиБ; в PT тот же бит используется PAT.
 pub const HUGE_PAGE: u64 = 1 << 7;
 
 const PAGE_4K_SHIFT: u32 = 12;
@@ -42,8 +41,7 @@ impl LeafLevel {
     }
 }
 
-/// Классифицировать запись как лист: `depth` = 1 для PDPT, 2 для PD, 3 для PT
-/// листом, и вызывающий обязан отвергнуть отображение, а не угадывать размер.
+/// Классифицировать запись как лист: `depth` = 1 для PDPT, 2 для PD, 3 для PT.
 pub const fn leaf_for_entry(depth: u8, huge: bool) -> Option<LeafLevel> {
     match (depth, huge) {
         (3, _) => Some(LeafLevel::Page4K),
@@ -73,4 +71,35 @@ pub fn effective_flags(path: &[u64]) -> Option<u64> {
         effective &= entry;
     }
     Some(effective)
+}
+
+/// Сырые флаги сохраняют программные биты и PAT. Для проверки прав IPC
+/// действует прежнее ограничение: PT с битом 7 не даёт эффективных прав.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeafFlags {
+    pub raw: u64,
+    pub effective: Option<u64>,
+}
+
+/// `read` читает запись по индексу и запоминает адрес следующей таблицы.
+/// Ни на одном пути не вызываем его после листа или отсутствующей записи.
+pub fn walk_flags(virt: u64, mut read: impl FnMut(usize) -> u64) -> Option<LeafFlags> {
+    let mut path = [0; 4];
+    for (depth, shift) in [39, 30, 21, 12].into_iter().enumerate() {
+        let raw = read(((virt >> shift) & 0x1ff) as usize);
+        let huge = raw & HUGE_PAGE != 0;
+        if raw & PRESENT == 0 || (depth == 0 && huge) {
+            return None;
+        }
+        path[depth] = raw;
+        if leaf_for_entry(depth as u8, huge).is_some() {
+            let effective = if depth == 3 && huge {
+                None
+            } else {
+                effective_flags(&path[..=depth])
+            };
+            return Some(LeafFlags { raw, effective });
+        }
+    }
+    None
 }

@@ -3,6 +3,8 @@
 use alloc::vec::Vec;
 use x86_64::instructions::port::Port;
 
+pub(super) mod bar;
+
 /// Legacy PCI-порт CONFIG_ADDRESS.
 const CONFIG_ADDRESS: u16 = 0xCF8;
 /// Legacy PCI-порт CONFIG_DATA.
