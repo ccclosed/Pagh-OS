@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 struct MockInner {
     data: Vec<u8>,
     crash_after: Option<u32>,
+    fail_write: bool,
+    read_count: u64,
     write_count: u32,
     flushes: u32,
     /// Opt-in operation log (see [`MockBlockDevice::record_trace`]).
@@ -31,12 +33,20 @@ pub struct MockBlockDevice {
 }
 
 impl MockBlockDevice {
+    pub fn fail_next_write(&self) {
+        self.inner.lock().fail_write = true;
+    }
+    pub fn reads(&self) -> u64 {
+        self.inner.lock().read_count
+    }
     /// Create a mock backed by `num_sectors` * 512 zeroed bytes.
     pub fn new(num_sectors: usize) -> Arc<MockBlockDevice> {
         Arc::new(MockBlockDevice {
             inner: Spinlock::new(MockInner {
                 data: vec![0u8; num_sectors * 512],
                 crash_after: None,
+                fail_write: false,
+                read_count: 0,
                 write_count: 0,
                 flushes: 0,
                 trace: None,
@@ -150,7 +160,8 @@ impl BlockDevice for MockBlockDevice {
         if buf.is_empty() || buf.len() % 512 != 0 {
             return Err(());
         }
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
+        inner.read_count += 1;
         let start = (block as usize) * 512;
         let end = start + buf.len();
         if end > inner.data.len() {
@@ -168,6 +179,9 @@ impl BlockDevice for MockBlockDevice {
         let start = (block as usize) * 512;
         let end = start + buf.len();
         if end > inner.data.len() {
+            return Err(());
+        }
+        if core::mem::take(&mut inner.fail_write) {
             return Err(());
         }
         inner.write_count += 1;

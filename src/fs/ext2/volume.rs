@@ -413,6 +413,7 @@ impl Ext2Fs {
             journal: Mutex::new(journal),
             tx_lock: Mutex::new(ImageCache::new()),
             shared: Spinlock::new(BTreeMap::new()),
+            metadata: Spinlock::new(MetadataCache::default()),
         }))
     }
 

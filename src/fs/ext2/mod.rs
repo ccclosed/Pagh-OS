@@ -51,6 +51,20 @@ const SUPERBLOCK_OFFSET: usize = 1024;
 
 type ImageCache = ::alloc::collections::VecDeque<(u32, u32, Arc<crate::vfs::image::ImageBytes>)>;
 
+/// Только завершённые чтения одного маунта. Чётная эпоха разрешает публикацию;
+/// нечётная охватывает весь commit, в том числе выход по ошибке записи.
+#[derive(Default)]
+struct MetadataCache {
+    epoch: u64,
+    inodes: BTreeMap<u32, Ext2Inode>,
+    names: BTreeMap<(u32, String), Option<u32>>,
+}
+impl MetadataCache {
+    fn accepts(&self, epoch: u64) -> bool {
+        epoch % 2 == 0 && epoch == self.epoch
+    }
+}
+
 struct Ext2Inner {
     sb: Ext2SuperBlock,
     // Полная таблица групповых дескрипторов (по записи на группу).
@@ -71,6 +85,7 @@ pub struct Ext2Fs {
     // pin_page и инвалидирование до первой записи данных (включая ошибки WAL).
     tx_lock: Mutex<ImageCache>,
     shared: Spinlock<shared::Cache>,
+    metadata: Spinlock<MetadataCache>,
 }
 
 /// Observe the real IF while the long locks are held, including error exits.
@@ -213,12 +228,28 @@ impl Ext2Fs {
     }
 
     pub fn read_inode(&self, ino: u32) -> Result<Ext2Inode, FsError> {
+        let epoch = {
+            let cache = self.metadata.lock();
+            if let Some(inode) = cache.inodes.get(&ino) {
+                return Ok(*inode);
+            }
+            cache.epoch
+        };
         let (block, off) = {
             let inner = self.inner.lock();
             inode_location(&inner.sb, &inner.gds, ino)?
         };
         let buf = self.read_fs_block(block)?;
-        Ok(unsafe { read_struct::<Ext2Inode>(&buf[off..]) })
+        // SAFETY: inode_location проверил слот внутри прочитанного блока.
+        let inode = unsafe { read_struct::<Ext2Inode>(&buf[off..]) };
+        let mut cache = self.metadata.lock();
+        if cache.accepts(epoch) {
+            if cache.inodes.len() >= 1024 {
+                cache.inodes.pop_first();
+            }
+            cache.inodes.insert(ino, inode);
+        }
+        Ok(inode)
     }
 
     /// Гостевая регрессия: `lxrun` прервал писателя, удерживающего tx_lock.

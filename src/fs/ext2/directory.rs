@@ -26,6 +26,31 @@ impl Ext2Fs {
 
     /// Ищет `name` в каталоге `dir_ino` и возвращает номер дочернего inode.
     pub fn lookup_entry(&self, dir_ino: u32, name: &str) -> Result<u32, FsError> {
+        if name.len() > 255 {
+            return self.scan_entry(dir_ino, name);
+        }
+        let key = (dir_ino, String::from(name));
+        let epoch = {
+            let cache = self.metadata.lock();
+            if let Some(hit) = cache.names.get(&key) {
+                return hit.ok_or(FsError::NotFound);
+            }
+            cache.epoch
+        };
+        let result = self.scan_entry(dir_ino, name);
+        if matches!(result, Ok(_) | Err(FsError::NotFound)) {
+            let mut cache = self.metadata.lock();
+            if cache.accepts(epoch) {
+                if cache.names.len() >= 2048 {
+                    cache.names.pop_first();
+                }
+                cache.names.insert(key, result.ok());
+            }
+        }
+        result
+    }
+
+    fn scan_entry(&self, dir_ino: u32, name: &str) -> Result<u32, FsError> {
         let inode = self.read_inode(dir_ino)?;
         if !inode.is_dir() {
             return Err(FsError::NotFound);

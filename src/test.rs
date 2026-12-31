@@ -454,6 +454,10 @@ pub fn all_tests() -> alloc::vec::Vec<(&'static str, fn())> {
             fs_prop_tests::p13_corruption_detected
         ),
         (
+            "fs::ext2 metadata cache and WAL",
+            fs_prop_tests::metadata_cache
+        ),
+        (
             "fs::ext2 operation round-trip (Property 18)",
             fs_prop_tests::p18_fs_op_round_trip
         ),

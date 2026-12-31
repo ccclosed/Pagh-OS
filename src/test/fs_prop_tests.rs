@@ -1707,3 +1707,75 @@ pub fn p23_stale_ring_cannot_resurrect_records() {
         "P23: no stale image was written over the fresh filesystem"
     );
 }
+
+/// Реальные попадания проверяет счётчик I/O, корректность после commit — свежий mount.
+pub fn metadata_cache() {
+    let dev = fresh_formatted();
+    let Some(fs) = check_ok(Ext2Fs::mount_fs(dev.clone()), "cache mount") else {
+        return;
+    };
+    let miss = |name| fs.lookup_entry(2, name) == Err(FsError::NotFound);
+    assert_kernel!(miss("a"), "cache: negative");
+    let before = dev.reads();
+    assert_kernel!(miss("a") && dev.reads() == before, "cache: negative hit");
+    let Some(ino) = check_ok(fs.create(2, "a", false), "cache create") else {
+        return;
+    };
+    let hit = |name| fs.lookup_entry(2, name) == Ok(ino);
+    let size = |n| fs.read_inode(ino).is_ok_and(|i| i.i_size == n);
+    assert_kernel!(hit("a") && size(0), "cache: create invalidates negative");
+    let before = dev.reads();
+    assert_kernel!(
+        hit("a") && size(0) && dev.reads() == before,
+        "cache: name and inode hits"
+    );
+    assert_kernel!(
+        fs.write_file(ino, 0, b"abc") == Ok(3)
+            && size(3)
+            && fs.truncate_file(ino, 1).is_ok()
+            && size(1),
+        "cache: write and truncate"
+    );
+    assert_kernel!(
+        fs.set_inode_mode(ino, 0o600).is_ok()
+            && fs.read_inode(ino).is_ok_and(|i| i.i_mode & 0o777 == 0o600),
+        "cache: mode"
+    );
+    assert_kernel!(
+        miss("b") && fs.root_node().rename_new("a", "b").is_ok() && miss("a") && hit("b"),
+        "cache: rename both names"
+    );
+    assert_kernel!(
+        fs.link(2, "a", ino).is_ok()
+            && hit("a")
+            && fs.unlink(2, "b").is_ok()
+            && miss("b")
+            && hit("a"),
+        "cache: alias survives unlink"
+    );
+    assert_kernel!(fs.unlink(2, "a").is_ok() && miss("a"), "cache: last unlink");
+    let Some(next) = check_ok(fs.create(2, "a", false), "cache recreate") else {
+        return;
+    };
+    assert_kernel!(
+        fs.lookup_entry(2, "a") == Ok(next) && fs.read_inode(next).is_ok_and(|i| i.i_size == 0),
+        "cache: reused inode"
+    );
+    dev.fail_next_write();
+    assert_kernel!(
+        fs.set_inode_mode(next, 0o700).is_err(),
+        "cache: failed commit"
+    );
+    dev.clear_crash();
+    let before = dev.reads();
+    let mode = fs.read_inode(next).map(|i| i.i_mode);
+    assert_kernel!(
+        dev.reads() > before
+            && mode.is_ok()
+            && mode
+                == Ext2Fs::mount_fs(dev.clone())
+                    .and_then(|m| m.read_inode(next))
+                    .map(|i| i.i_mode),
+        "cache: failed commit forces disk read"
+    );
+}
