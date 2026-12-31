@@ -171,7 +171,7 @@ mountinfo/statfs и не смоделированные Linux-файлы per-thr
 - Тесты: `procfs_format.rs` покрыт host-свойствами (`procfs_meminfo`/`procfs_cpuinfo`/
   `procfs_status`/`procfs_cmdline`/`procfs_maps`/`procfs_misc`/`procfs_fdinfo_limits`),
   дерево и тексты — in-QEMU рутинами `procfs::tree, rendered files and ENOENT matrix` и
-  `procfs::fdinfo and limits (slice 5)` в `src/test.rs`.
+  `procfs::fdinfo and limits (slice 5)` в `src/test/procfs_tests.rs` (регистрация в `src/test.rs`).
 
 ### Симлинки и обход путей (контракт `docs/EXT2-LINKS.md` §4/§7)
 - Трейт расширен аддитивно: `is_symlink()`, `read_link() -> Option<String>`, `nlink()`,

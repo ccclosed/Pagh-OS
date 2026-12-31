@@ -674,6 +674,7 @@ pub mod task_stat;
 #[cfg(test)]
 mod properties {
     mod frame_bitmap;
+    mod packages_doc;
     // Shared deterministic test RNG (XorShift-based, rand_core-compatible)
     // extracted from P46; every later TLS property seeds its key generation
     // from this one implementation.
